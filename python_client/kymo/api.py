@@ -266,9 +266,9 @@ class Api:
                 untagged = query([""])
                 if untagged.series:
                     resp, tagged = untagged, False
-        if resp.x_values and (
-            resp.x_values[0] <= -_MAX_EXACT_STEP or resp.x_values[-1] >= _MAX_EXACT_STEP
-        ):
+        # `resp.x_values` is a protobuf getter: bound once, not looked up for every point.
+        x = resp.x_values
+        if x and (x[0] <= -_MAX_EXACT_STEP or x[-1] >= _MAX_EXACT_STEP):
             raise ValueError(
                 f"kymo.Api: {metric_name!r} has steps of magnitude 2**53 or more, which the chart axis cannot return exactly"
             )
@@ -278,9 +278,7 @@ class Api:
                 f"kymo.Api: server returned a banded chart for {metric_name!r}"
             )
         return {
-            s.label if tagged else "": [
-                (int(resp.x_values[c]), v) for c, v in _decode_points(s)
-            ]
+            s.label if tagged else "": [(int(x[c]), v) for c, v in _decode_points(s)]
             for s in resp.series
         }
 
@@ -355,7 +353,7 @@ class Api:
     ) -> Logs:
         """Captured console lines from the named streams, merged as the server orders them: by step (capture time), then stream name.
 
-        ``offset=None`` reads the last ``limit`` lines; ``limit=None`` reads to the end, so with neither it reads the whole stream. ``search`` is a case-insensitive substring filter applied by the server, and indexes then count filtered lines; the server scans the whole stream for every page of a search, so bound ``limit`` on long runs.
+        ``offset=None`` reads the last ``limit`` lines; ``limit=None`` reads to the end, so with neither it reads the whole stream. ``search`` is a case-insensitive substring filter applied by the server, and indexes then count filtered lines; the server scans the whole stream for every page of a search, so bound ``limit`` on long runs. ``total_lines`` comes from the first successful response.
         """
         if isinstance(streams, str):
             raise TypeError("kymo.Api.logs: streams must be a sequence of metric names")
@@ -363,16 +361,20 @@ class Api:
             raise ValueError("kymo.Api.logs: no streams named")
         if (offset is not None and offset < 0) or (limit is not None and limit < 0):
             raise ValueError("kymo.Api.logs: offset and limit must be >= 0")
-        # Without a search, any offset past the end returns the total with no payload read; an in-range probe could trip the window byte cap on an oversized chunk.
         req = pb.QueryTextWindowRequest(
             project_id=project_id,
             run_id=run_id,
             metric_names=streams,
             search=search,
-            line_offset=2**63,
-            line_limit=1,
         )
-        total = self._rpc("QueryTextWindow", req).total_lines
+
+        def probe() -> int:
+            # Without a search, any offset past the end returns the total with no payload read; an in-range probe could trip the window byte cap on an oversized chunk.
+            req.line_offset, req.line_limit = 2**63, 1
+            return self._rpc("QueryTextWindow", req).total_lines
+
+        # The total places a tail and ends a read without a limit, and is all a limit of 0 asks for. A window given by offset and a nonzero limit needs no probe, since its first page brings the total; under a search a probe is one more scan of the whole stream.
+        total = probe() if offset is None or not limit else None
         if offset is None:
             offset = 0 if limit is None else max(0, total - limit)
         # Indexes bound the window, so lines that vanish mid-read leave a gap rather than pull in lines past its end.
@@ -380,28 +382,28 @@ class Api:
         lines = []
         page = _TEXT_WINDOW_LINES
         while offset < end:
-            req.line_offset = offset
-            req.line_limit = min(end - offset, page)
+            size = min(end - offset, page)
+            req.line_offset, req.line_limit = offset, size
             try:
                 resp = self._rpc("QueryTextWindow", req)
             except grpc.RpcError as error:
                 # The server also caps a window's bytes (8 MiB, counting every chunk it overlaps), which long lines reach before 2000 of them.
-                if (
-                    error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
-                    or req.line_limit == 1
-                ):
+                if error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED or size == 1:
                     raise
-                page = req.line_limit // 2
+                page = size // 2
+                if total is None:
+                    # A search is also refused this way over a line too long to assemble, at every page size: the probe is then refused too and its error ends the read, where halving would scan the stream once for each size down to 1.
+                    total = probe()
                 continue
+            if total is None:
+                total = resp.total_lines
             page = min(page * 2, _TEXT_WINDOW_LINES)  # regrow once past the long lines
             lines.extend(
                 LogLine(ln.line_index, ln.metric_name, ln.step, ln.text)
                 for ln in resp.lines
             )
             # A short page is not the end: line_index is the cursor, an empty page (every line vanished mid-read) is a gap to step over, and only the response's total, or a cursor that fails to advance, ends the stream.
-            cursor = (
-                resp.lines[-1].line_index + 1 if resp.lines else offset + req.line_limit
-            )
+            cursor = resp.lines[-1].line_index + 1 if resp.lines else offset + size
             if cursor >= resp.total_lines or cursor <= offset:
                 break
             offset = cursor

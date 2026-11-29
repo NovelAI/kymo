@@ -1,20 +1,19 @@
 use dioxus::prelude::*;
 
-use crate::route::Route;
+use crate::route::{PathId, Route};
 use crate::state::LayoutDiff;
 use crate::util::primary;
 
 /// Reload retries the saved layout with the current bundle. Reset is a
 /// separate destructive fallback for a layout that cannot be recovered.
 #[component]
-pub fn SettingsErrorPage(project_id: String) -> Element {
-    let pid_for_reset = project_id.clone();
-    let reload_route = Route::ProjectPage {
+pub fn SettingsErrorPage(project_id: PathId) -> Element {
+    let project_page = Route::ProjectPage {
         project_id: project_id.clone(),
         chart: None.into(),
-    }
-    .to_string();
-    let pid_display = project_id.clone();
+    };
+    let reload_url = project_page.to_string();
+    let project_id = project_id.0;
 
     rsx! {
         document::Title { "Saved layout error — kymo" }
@@ -23,7 +22,7 @@ pub fn SettingsErrorPage(project_id: String) -> Element {
                 h1 { "Saved layout could not be loaded" }
                 p {
                     "Your saved layout for project "
-                    span { class: "settings-error-pid", "{pid_display}" }
+                    span { class: "settings-error-pid", "{project_id}" }
                     " uses a format this build does not support. This can happen \
                      after upgrading or rolling back across a layout-format change."
                 }
@@ -40,7 +39,7 @@ pub fn SettingsErrorPage(project_id: String) -> Element {
                             if let Some(window) = web_sys::window() {
                                 // A full navigation fetches the current bundle;
                                 // router navigation would reuse this one.
-                                let _ = window.location().replace(&reload_route);
+                                let _ = window.location().replace(&reload_url);
                             }
                         }),
                         "Reload this tab"
@@ -48,14 +47,11 @@ pub fn SettingsErrorPage(project_id: String) -> Element {
                     button {
                         class: "btn btn-ghost",
                         onmousedown: primary(move |_| {
-                            LayoutDiff::clear(&pid_for_reset);
+                            LayoutDiff::clear(&project_id);
                             // `replace`, like the redirect that lands here:
                             // Back must not return to a stale error page
                             // after the reset cleared the corrupt state.
-                            navigator().replace(Route::ProjectPage {
-                                project_id: pid_for_reset.clone(),
-                                chart: None.into(),
-                            });
+                            navigator().replace(project_page.clone());
                         }),
                         "Reset layout"
                     }

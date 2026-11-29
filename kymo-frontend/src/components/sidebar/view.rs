@@ -503,8 +503,8 @@ fn hide_run_menu(ordinal: u64) {
 fn RunLink(project_id: String, run_id: String, children: Element) -> Element {
     let RowContext { chart_focus, .. } = use_context();
     let route = Route::RunPage {
-        project_id,
-        run_id,
+        project_id: PathId(project_id),
+        run_id: PathId(run_id),
         chart: chart_focus().into(),
     };
     let href = router().prefix().unwrap_or_default() + &route.to_string();

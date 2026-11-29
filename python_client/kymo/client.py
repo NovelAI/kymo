@@ -2187,10 +2187,15 @@ def _collect_run_metadata(config: Optional[dict]) -> dict:
     }
 
     # System
+    # The username is left out where there is none to find: under a uid with no passwd entry and no name in LOGNAME, USER, LNAME or USERNAME (a container run as an arbitrary user), getuser() raises KeyError before Python 3.13 and OSError from 3.13 on.
+    try:
+        username = {"username": getpass.getuser()}
+    except Exception:
+        username = {}
     system = {
         "hostname": socket.gethostname(),
         "os": platform.system(),
-        "username": getpass.getuser(),
+        **username,
         "cwd": os.getcwd(),
         "command": shlex.join(sys.argv),
         "python_version": platform.python_version(),

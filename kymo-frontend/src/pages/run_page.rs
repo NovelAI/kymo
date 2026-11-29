@@ -2,14 +2,14 @@ use dioxus::prelude::*;
 
 use crate::components::metric_grid::MetricGrid;
 use crate::grpc::proto::RunLifecycleState;
-use crate::route::{ChartQuery, Route};
+use crate::route::{ChartQuery, PathId, Route};
 use crate::state::app_state::request_refresh;
 use crate::state::trash::{clock_wait_ms, compact_duration, effective_lifecycle};
 use crate::state::{DashboardState, DirectRunLoad};
 use crate::util::{primary, use_clock_tick};
 
 #[component]
-pub fn RunPage(project_id: String, run_id: String, chart: ChartQuery) -> Element {
+pub fn RunPage(project_id: PathId, run_id: PathId, chart: ChartQuery) -> Element {
     let state = use_context::<DashboardState>();
     // ProjectDashboard consumes the route: `direct_run` always describes this run, and `chart` drives its URL→overlay sync. They are props only because route fields are.
     let _ = (project_id, run_id, chart);

@@ -2240,6 +2240,25 @@ print(k > 50, str(late).replace(" ", ""), 0.9 < armed <= 1)
                     client_module._run_metadata.get("config", "absent"), expected
                 )
 
+    def test_init_goes_through_without_a_username(self):
+        # Whichever error getuser() raises in _collect_run_metadata, the run info goes out without the username and init() reaches its last step, starting the poller.
+        collect = client_module._collect_run_metadata
+        for error in (
+            KeyError("getpwuid(): uid not found: 12345"),
+            OSError("No username set in the environment"),
+        ):
+            with (
+                self.subTest(error=error),
+                self._init_without_a_server(mock.Mock(), _collect_run_metadata=collect),
+                mock.patch("getpass.getuser", side_effect=error),
+            ):
+                self._init()
+                client_module._push_run_metadata.assert_called_once_with()
+                self.assertNotIn(
+                    "username", client_module._run_metadata["meta"]["system"]
+                )
+                SystemMetricsPoller.start.assert_called_once_with()
+
     def test_init_refuses_a_missing_or_zero_writer_epoch(self):
         # Every server that serves kymo.Kymo/InitRun allocates one; an absent epoch reads 0.
         for writer_epoch in (None, 0):
@@ -3031,6 +3050,12 @@ class RunMetadataTests(unittest.TestCase):
             shlex.split(metadata["meta"]["system"]["command"]),
             argv,
         )
+
+    def test_a_resolved_username_keeps_its_place(self):
+        with mock.patch("getpass.getuser", return_value="someone"):
+            system = client_module._collect_run_metadata(None)["meta"]["system"]
+        self.assertEqual(system["username"], "someone")
+        self.assertEqual(list(system)[:4], ["hostname", "os", "username", "cwd"])
 
     def test_slurm_metadata_excludes_the_jwt_bearer_token(self):
         token = "sentinel-slurm-secret"

@@ -30,6 +30,12 @@ replacement semantics:
   newer or evicted entry.
 - Physical run deletion purges both numeric-series and text-index entries.
 
+A line can run from one stored chunk into the next, but a line ending cannot:
+the server finds `\n`, `\r\n` and a lone `\r` one chunk at a time. When a
+console drain falls between `print(..., end="\r")` and `print()`, the `\r` and
+the `\n` land in separate chunks and show one blank line. The index and the
+window use the same rule, so line offsets agree.
+
 Search is point-in-time. The committed query belongs to the panel and applies
 to whichever tab is active. Submitting, switching tabs, or scrolling into
 another result band scans the active text stream, but pushed live-data versions

@@ -88,11 +88,19 @@ Known limitations:
   as a proxy's, fails the run instead.
 - String cells over 63,999 characters are truncated. history_scan.jsonl.gz
   rows without _step all land on step 0, keeping one value per metric.
+- When output.log is absent, the importer reads console_log.jsonl.gz. If one
+  line exceeds the point limit (about 4 MiB), the client keeps its tail and
+  prepends a line reporting how many characters it dropped.
 - Run timestamps parse only as YYYY-MM-DDTHH:MM:SS followed by "Z",
   ".ffffffZ", or a numeric offset; console lines only as
   YYYY-MM-DDTHH:MM:SS[.ffffff], with or without the Z. Any other shape falls
   back silently: created_at to the import time, a console line to an earlier
   line's time (0 at the start of the log).
+- Each pass sorts a project's new runs by created_at text, missing values
+  first. W&B's uniform UTC format sorts chronologically; mixed fractional
+  precision or UTC offsets can change that order. The server numbers a run
+  when it is registered, so a run that a parallel local import registers
+  only from its worker (the stack stopped mid-pass) can get a later number.
 - --prefix renames projects, not runs: run ids stay wandb_<slug>_<id>, which
   keeps imported runs apart from a server's own, and run ids are global, so
   the same runs cannot be imported under two prefixes.

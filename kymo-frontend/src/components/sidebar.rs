@@ -16,7 +16,7 @@ use crate::components::icons::{CloseIcon, MoreIcon, TrashIcon};
 use crate::components::uplot_chart::run_color;
 use crate::grpc::proto::{RunInfo, RunStatus, TrashRunOutcome, TrashRunResult};
 use crate::grpc::GrpcClient;
-use crate::route::Route;
+use crate::route::{PathId, Route};
 use crate::state::app_state::request_refresh;
 use crate::state::trash::lookup_trashed_runs;
 use crate::state::DashboardState;

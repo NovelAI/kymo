@@ -39,6 +39,35 @@ impl std::fmt::Display for ChartQuery {
     }
 }
 
+/// A project or run id as one URL path segment. The router derive calls `to_string`, then applies path escaping that leaves `/`, `\` and `%` alone. Its parser splits on `/` and percent-decodes each segment once, and browsers treat path `\` as `/`. Escaping `%` here preserves literal percent sequences; escaping `/` and `\` preserves segment boundaries and prevents a leading separator from naming another host. `FromStr` takes the derive's decoded text. Components use the raw `.0`: with `to_string` private and no `Display`, the escaped form cannot reach a `String` prop or rsx text.
+///
+/// Empty, `.` and `..` ids cannot round-trip as path segments; run creation refuses them. Hosted nginx decodes a path before serving it, so it answers 400 to a reload whose id climbs above the root (project `../x`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathId(pub String);
+
+impl PathId {
+    /// Borrowed when there is nothing to escape, as for nearly every id: the sidebar formats one link per run.
+    fn to_string(&self) -> std::borrow::Cow<'_, str> {
+        if self.0.contains(['%', '/', '\\']) {
+            self.0
+                .replace('%', "%25")
+                .replace('/', "%2F")
+                .replace('\\', "%5C")
+                .into()
+        } else {
+            self.0.as_str().into()
+        }
+    }
+}
+
+impl std::str::FromStr for PathId {
+    type Err = std::convert::Infallible;
+
+    fn from_str(segment: &str) -> Result<Self, Self::Err> {
+        Ok(Self(segment.to_owned()))
+    }
+}
+
 #[derive(Routable, Clone, PartialEq, Debug)]
 pub enum Route {
     #[route("/")]
@@ -52,19 +81,19 @@ pub enum Route {
     // Sits outside DashboardLayout so it can render even when DashboardLayout
     // would itself fail (corrupt saved layout for that project).
     #[route("/trash/settings-error/:project_id")]
-    SettingsErrorPage { project_id: String },
+    SettingsErrorPage { project_id: PathId },
 
     #[nest("/:project_id")]
     #[layout(DashboardLayout)]
     #[route("/?:..chart")]
     ProjectPage {
-        project_id: String,
+        project_id: PathId,
         chart: ChartQuery,
     },
     #[route("/:run_id?:..chart")]
     RunPage {
-        project_id: String,
-        run_id: String,
+        project_id: PathId,
+        run_id: PathId,
         chart: ChartQuery,
     },
     #[end_layout]
@@ -84,20 +113,13 @@ impl Route {
 
     /// The same page with the `?chart=` param set or cleared; identity on routes that have no chart param.
     pub fn with_chart(&self, chart: Option<String>) -> Route {
-        match self.clone() {
-            Route::ProjectPage { project_id, .. } => Route::ProjectPage {
-                project_id,
-                chart: chart.into(),
-            },
-            Route::RunPage {
-                project_id, run_id, ..
-            } => Route::RunPage {
-                project_id,
-                run_id,
-                chart: chart.into(),
-            },
-            other => other,
+        let mut route = self.clone();
+        if let Route::ProjectPage { chart: query, .. } | Route::RunPage { chart: query, .. } =
+            &mut route
+        {
+            *query = chart.into();
         }
+        route
     }
 }
 
@@ -154,7 +176,7 @@ fn NotFound(segments: Vec<String>) -> Element {
 mod route_tests {
     use std::str::FromStr;
 
-    use super::Route;
+    use super::{PathId, Route};
 
     #[test]
     fn trash_route_reserves_the_trash_project_id() {
@@ -162,7 +184,7 @@ mod route_tests {
         assert_eq!(
             Route::from_str("/a-project").unwrap(),
             Route::ProjectPage {
-                project_id: "a-project".to_string(),
+                project_id: PathId("a-project".to_string()),
                 chart: None.into(),
             }
         );
@@ -173,15 +195,15 @@ mod route_tests {
         assert_eq!(
             Route::from_str("/settings-error/a-run").unwrap(),
             Route::RunPage {
-                project_id: "settings-error".to_string(),
-                run_id: "a-run".to_string(),
+                project_id: PathId("settings-error".to_string()),
+                run_id: PathId("a-run".to_string()),
                 chart: None.into(),
             }
         );
         assert_eq!(
             Route::from_str("/trash/settings-error/a-project").unwrap(),
             Route::SettingsErrorPage {
-                project_id: "a-project".to_string(),
+                project_id: PathId("a-project".to_string()),
             }
         );
     }
@@ -190,12 +212,12 @@ mod route_tests {
     #[test]
     fn unfocused_routes_have_no_bare_query_mark() {
         let project = Route::ProjectPage {
-            project_id: "p".to_string(),
+            project_id: PathId("p".to_string()),
             chart: None.into(),
         };
         let run = Route::RunPage {
-            project_id: "p".to_string(),
-            run_id: "r".to_string(),
+            project_id: PathId("p".to_string()),
+            run_id: PathId("r".to_string()),
             chart: None.into(),
         };
         for (route, url) in [(project, "/p/"), (run, "/p/r")] {
@@ -204,6 +226,57 @@ mod route_tests {
             // Older links end in a bare `?` and must open the same page.
             assert_eq!(Route::from_str(&format!("{url}?")).unwrap(), route);
         }
+    }
+
+    #[test]
+    fn ids_format_as_one_path_segment_and_read_back() {
+        // Ids that need escaping format as one segment and read back. The rest format as a `String` segment does, so a link the dashboard wrote for one loads without being rewritten.
+        for (id, segment) in [
+            ("team/alpha", "team%2Falpha"),
+            ("/lead", "%2Flead"),
+            (r"a\b", "a%5Cb"),
+            (r"\lead", "%5Clead"),
+            ("trial%20a", "trial%2520a"),
+            ("a%2Fb/c%", "a%252Fb%2Fc%25"),
+            ("%2e", "%252e"),
+            ("a?b", "a%3Fb"),
+            ("a#b", "a%23b"),
+            ("centrifuge jit", "centrifuge%20jit"),
+            ("caf\u{e9} x", "caf%C3%A9%20x"),
+            ("a b+c&d=e", "a%20b+c&d=e"),
+            ("wandb_run-1.2~x", "wandb_run-1.2~x"),
+        ] {
+            let id = PathId(id.to_owned());
+            let route = Route::RunPage {
+                project_id: id.clone(),
+                run_id: id,
+                chart: None.into(),
+            };
+            let url = format!("/{segment}/{segment}");
+            assert_eq!(route.to_string(), url);
+            assert_eq!(Route::from_str(&url).unwrap(), route, "{url}");
+        }
+        // Other spellings of the same ids read alike: `kymo.run_url()` escapes more characters, and a typed link may use lowercase hex.
+        assert_eq!(
+            Route::from_str("/a%20b%2Bc%26d%3De/r%2f1").unwrap(),
+            Route::RunPage {
+                project_id: PathId("a b+c&d=e".to_owned()),
+                run_id: PathId("r/1".to_owned()),
+                chart: None.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn with_chart_sets_and_clears_the_chart_of_a_dashboard_page() {
+        for path in ["/p/", "/p/r"] {
+            let page = Route::from_str(path).unwrap();
+            let focused = page.with_chart(Some("loss".to_owned()));
+            assert_eq!(focused.to_string(), format!("{path}?chart=loss"));
+            assert_eq!(focused.with_chart(None), page);
+        }
+        let trash = Route::TrashPage {};
+        assert_eq!(trash.with_chart(Some("loss".to_owned())), trash);
     }
 
     #[test]
@@ -218,12 +291,12 @@ mod route_tests {
         ] {
             for route in [
                 Route::ProjectPage {
-                    project_id: "project".to_string(),
+                    project_id: PathId("project".to_string()),
                     chart: Some(value.to_string()).into(),
                 },
                 Route::RunPage {
-                    project_id: "project".to_string(),
-                    run_id: "run".to_string(),
+                    project_id: PathId("project".to_string()),
+                    run_id: PathId("run".to_string()),
                     chart: Some(value.to_string()).into(),
                 },
             ] {
@@ -241,14 +314,14 @@ mod route_tests {
             Some("loss&aux")
         );
         assert!(Route::ProjectPage {
-            project_id: "project".to_string(),
+            project_id: PathId("project".to_string()),
             chart: Some("loss&aux".to_string()).into(),
         }
         .to_string()
         .contains("loss%26aux"));
         assert!(Route::RunPage {
-            project_id: "project".to_string(),
-            run_id: "run".to_string(),
+            project_id: PathId("project".to_string()),
+            run_id: PathId("run".to_string()),
             chart: Some("rate%26raw".to_string()).into(),
         }
         .to_string()

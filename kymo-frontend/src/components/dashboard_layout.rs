@@ -11,7 +11,7 @@ use crate::components::options_panel::DashboardOptionsPanel;
 use crate::components::sidebar::Sidebar;
 use crate::components::uplot_chart::ZoomBridge;
 use crate::grpc::proto::{MetricInfo, RunLifecycleState};
-use crate::route::{focus_chart, Route};
+use crate::route::{focus_chart, PathId, Route};
 use crate::state::app_state::{request_refresh, ExplicitRunKey, ExplicitRunMetadata};
 use crate::state::layout_config::RunRef;
 use crate::state::push::PushBridge;
@@ -142,9 +142,9 @@ fn pending_metadata_lookups(
 
 /// The project routes' layout: one `ProjectDashboard` per project, remounted when the project changes. A history jump from one project straight to another (A, the projects page, B, then back to A from the history menu) keeps the layout instance, and the dashboard's state is created once per mount, so without the remount A's URL would show B's runs and layout and save edits under B. A one-item keyed list, because Dioxus 0.7.9 ignores `key:` on a lone root or on a component nested in elements; `remount_tests` pins this.
 #[component]
-pub fn DashboardLayout(project_id: String) -> Element {
+pub fn DashboardLayout(project_id: PathId) -> Element {
     rsx! {
-        for pid in std::iter::once(project_id) {
+        for pid in std::iter::once(project_id.0) {
             ProjectDashboard { key: "{pid}", project_id: pid }
         }
     }
@@ -164,7 +164,7 @@ fn ProjectDashboard(project_id: String) -> Element {
     let route = use_route::<Route>();
     crate::route::note_route(&route);
     let scope_run = match &route {
-        Route::RunPage { run_id, .. } => Some(run_id.clone()),
+        Route::RunPage { run_id, .. } => Some(run_id.0.clone()),
         _ => None,
     };
     // Panels resolve `RunRef::Selected` through `current_run`, so it follows the route from the first render. `direct_run` restarts with it, so it only ever describes `current_run`: the fetch below writes a record only for the run the route still shows.

@@ -7,7 +7,7 @@ use crate::components::theme_toggle::ThemeToggle;
 use crate::components::user_settings::{UserSettingsButton, UserSettingsPanel};
 use crate::grpc::proto::ListProjectsResponse;
 use crate::grpc::{merge_versions, GrpcClient};
-use crate::route::Route;
+use crate::route::{PathId, Route};
 use crate::state::app_state::request_refresh;
 use crate::state::trash::{extrapolated_now_ms, monotonic_now_ms};
 use crate::util::{is_app_escape, local_storage, local_time, primary, use_clock_tick};
@@ -235,7 +235,7 @@ pub fn ProjectsPage() -> Element {
                                     for (pid, at) in shown {
                                         Link {
                                             key: "{pid}",
-                                            to: Route::ProjectPage { project_id: pid.clone(), chart: None.into() },
+                                            to: Route::ProjectPage { project_id: PathId(pid.clone()), chart: None.into() },
                                             class: "project-row",
                                             span { class: "project-row-name", "{pid}" }
                                             span {

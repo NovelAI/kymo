@@ -8,7 +8,7 @@ use crate::grpc::proto::{
     TrashCursor,
 };
 use crate::grpc::GrpcClient;
-use crate::route::Route;
+use crate::route::{PathId, Route};
 use crate::state::app_state::request_refresh;
 use crate::state::trash::{
     clock_wait_ms, compact_duration, effective_lifecycle, extrapolated_now_ms, lookup_trashed_runs,
@@ -514,8 +514,8 @@ fn trash_row(
                 div { class: "trash-run-title-line",
                     Link {
                         to: Route::RunPage {
-                            project_id: project_id.clone(),
-                            run_id: run_id.clone(),
+                            project_id: PathId(project_id.clone()),
+                            run_id: PathId(run_id.clone()),
                             chart: None.into(),
                         },
                         class: "trash-run-link",
@@ -532,7 +532,7 @@ fn trash_row(
                         span { class: "trash-run-ordinal", "#{ordinal}" }
                     }
                     Link {
-                        to: Route::ProjectPage { project_id: project_id.clone(), chart: None.into() },
+                        to: Route::ProjectPage { project_id: PathId(project_id.clone()), chart: None.into() },
                         class: "trash-run-project fade-overflow",
                         title: "{project_id}",
                         span { "{project_id}" }

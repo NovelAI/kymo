@@ -194,9 +194,12 @@ class LogsTests(unittest.TestCase):
         calls = []
 
         def qtw(req, timeout):
-            calls.append(
-                (req.line_offset, req.line_limit, list(req.metric_names), req.search)
+            self.assertSequenceEqual(
+                req.metric_names,
+                kw.get("streams", ["logs/std_out", "logs/std_err"]),
             )
+            self.assertEqual(req.search, kw.get("search", ""))
+            calls.append((req.line_offset, req.line_limit))
             page = [] if req.line_offset == 2**63 or not pages else pages.pop(0)
             lines = [
                 NS(line_index=i, metric_name="logs/std_out", step=10 + i, text=t)
@@ -213,14 +216,12 @@ class LogsTests(unittest.TestCase):
         lines, calls = self.read(
             10000,
             [page],
-            streams=["logs/std_out", "logs/std_err"],
+            streams=["logs/std_out"],
             search="oom",
             limit=50,
         )
         # the probe sits past every real stream, so it reads no payload; the default window is the tail
-        self.assertEqual([c[:2] for c in calls], [(2**63, 1), (9950, 50)])
-        for _, _, names, search in calls:
-            self.assertEqual((names, search), (["logs/std_out", "logs/std_err"], "oom"))
+        self.assertEqual(calls, [(2**63, 1), (9950, 50)])
         self.assertEqual(lines[0], kymo_api.LogLine(9950, "logs/std_out", 9960, "T0"))
 
     def test_short_page_is_not_the_end(self):
@@ -231,9 +232,7 @@ class LogsTests(unittest.TestCase):
         lines, calls = self.read(4000, pages, limit=4000)
         self.assertEqual([ln.text for ln in lines], [f"L{i}" for i in range(4000)])
         # the server clamps a window and can answer short: the cursor follows line_index, not request arithmetic
-        self.assertEqual(
-            [c[:2] for c in calls[1:]], [(0, 2000), (1500, 2000), (3500, 500)]
-        )
+        self.assertEqual(calls[1:], [(0, 2000), (1500, 2000), (3500, 500)])
 
     def test_skip_ahead_page_moves_the_cursor_without_duplicates(self):
         pages = [
@@ -242,13 +241,13 @@ class LogsTests(unittest.TestCase):
         ]
         lines, calls = self.read(200, pages, limit=200)
         self.assertEqual([ln.index for ln in lines], list(range(100, 200)))
-        self.assertEqual([c[:2] for c in calls[1:]], [(0, 200), (102, 98)])
+        self.assertEqual(calls[1:], [(0, 200), (102, 98)])
 
     def test_explicit_window_ends_at_its_end_across_a_gap(self):
         # lines 100-119 vanished mid-read: the window keeps its gap rather than read lines past index 149
         page = [(120 + i, f"L{120 + i}") for i in range(30)]
         lines, calls = self.read(4000, [page], offset=100, limit=50)
-        self.assertEqual([c[:2] for c in calls[1:]], [(100, 50)])
+        self.assertEqual(calls, [(100, 50)])
         self.assertEqual([ln.index for ln in lines], list(range(120, 150)))
 
     def test_empty_page_is_a_gap(self):
@@ -259,28 +258,50 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(
             [ln.index for ln in lines], [*range(0, 2000), *range(4000, 6000)]
         )
-        self.assertEqual(
-            [c[:2] for c in calls[1:]], [(0, 2000), (2000, 2000), (4000, 2000)]
-        )
+        self.assertEqual(calls[1:], [(0, 2000), (2000, 2000), (4000, 2000)])
 
     def test_no_progress_stops(self):
         # a page that re-anchored behind the cursor cannot advance it
         lines, calls = self.read(100, [[(40, "L40")]], offset=50, limit=50)
-        self.assertEqual(([ln.index for ln in lines], len(calls)), ([40], 2))
+        self.assertEqual(([ln.index for ln in lines], len(calls)), ([40], 1))
 
     def test_whole_stream_and_offset_only_window(self):
         lines, _ = self.read(3, [[(i, f"L{i}") for i in range(3)]])
         self.assertEqual([ln.text for ln in lines], ["L0", "L1", "L2"])
         # with no limit the window ends at the probed total, as Logs.total_lines reports, even while the stream grows
         _, calls = self.read(100, [[(i, f"L{i}") for i in range(40, 100)]], offset=40)
-        self.assertEqual(calls[1][:2], (40, 60))
+        self.assertEqual(calls[1], (40, 60))
 
-    def stream(self, total, seen, refuse):
+    def test_a_limit_of_zero_asks_for_the_total_alone(self):
+        lines, calls = self.read(100, [], offset=40, limit=0)
+        self.assertEqual((lines, calls), ([], [(2**63, 1)]))
+
+    def test_window_given_by_offset_and_limit_sends_no_probe(self):
+        # its first page brings the total, where a probe under a search would scan the whole stream once more
+        page = [(20 + i, f"M{i}") for i in range(5)]
+        lines, calls = self.read(30, [page], search="oom", offset=20, limit=5)
+        self.assertEqual(calls, [(20, 5)])
+        self.assertEqual([ln.index for ln in lines], list(range(20, 25)))
+        # past the end too: an empty page, and the total with it
+        lines, calls = self.read(30, [], offset=99, limit=5)
+        self.assertEqual((lines, calls), ([], [(99, 5)]))
+
+    def test_shrinking_stream_keeps_the_first_page_total(self):
+        # so a caller can tell the lines it asked for and did not get
+        replies = [
+            NS(total_lines=5000, lines=[pb.TextLine(line_index=1999)]),
+            NS(total_lines=2500, lines=[pb.TextLine(line_index=2499)]),
+        ]
+        api = offline_api(NS(QueryTextWindow=mock.Mock(side_effect=replies)))
+        logs = api.logs("p", "r", offset=0, limit=5000)
+        self.assertEqual(
+            (logs.total_lines, [ln.index for ln in logs.lines]), (5000, [1999, 2499])
+        )
+
+    def stream(self, total, seen, refuse, **kw):
         # a stream that holds still; the server refuses the windows `refuse` picks for its 8 MiB cap, which 2000 long lines can exceed
         def qtw(req, timeout):
             seen.append((req.line_offset, req.line_limit))
-            if req.line_offset == 2**63:
-                return NS(total_lines=total, lines=[])
             if refuse(req):
                 raise RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED)
             end = min(total, req.line_offset + req.line_limit)
@@ -290,7 +311,7 @@ class LogsTests(unittest.TestCase):
             ]
             return NS(total_lines=total, lines=lines)
 
-        return offline_api(NS(QueryTextWindow=qtw)).logs("p", "r")
+        return offline_api(NS(QueryTextWindow=qtw)).logs("p", "r", **kw)
 
     def test_oversized_window_halves_its_page(self):
         seen = []
@@ -298,7 +319,7 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(len(logs.lines), 600)
         self.assertEqual([limit for _, limit in seen], [1, 600, 300, 300])
         with self.assertRaises(RpcError):
-            self.stream(1, [], lambda req: True)
+            self.stream(1, [], lambda req: req.line_offset == 0)
 
     def test_page_regrows_after_the_long_lines(self):
         # only the window over the long lines is refused; later pages grow back toward the server's cap
@@ -310,6 +331,33 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(
             seen[1:], [(0, 2000), (0, 1000), (0, 500), (500, 1000), (1500, 1500)]
         )
+
+    def test_refused_first_page_of_an_unprobed_window_probes_once(self):
+        # refused twice: the probe follows the first refusal only
+        seen = []
+        logs = self.stream(
+            8,
+            seen,
+            lambda req: req.line_offset == 0 and req.line_limit > 2,
+            offset=0,
+            limit=8,
+        )
+        self.assertEqual((logs.total_lines, len(logs.lines)), (8, 8))
+        self.assertEqual(seen, [(0, 8), (2**63, 1), (0, 4), (0, 2), (2, 4), (6, 2)])
+
+    def test_a_refused_probe_ends_the_read(self):
+        # a search over a line too long for the server to assemble is refused at every size: the probe is refused too, and ends the read there
+        seen = []
+        with self.assertRaises(RpcError):
+            self.stream(600, seen, lambda req: True, search="oom", offset=0, limit=600)
+        self.assertEqual(seen, [(0, 600), (2**63, 1)])
+
+    def test_a_refused_one_line_window_ends_the_read_without_a_probe(self):
+        # one line cannot be halved
+        seen = []
+        with self.assertRaises(RpcError):
+            self.stream(1, seen, lambda req: True, offset=0, limit=1)
+        self.assertEqual(seen, [(0, 1)])
 
     def test_bad_arguments_are_refused_before_any_request(self):
         # a bare string: protobuf would split it into one-letter stream names and the server would answer an empty stream
@@ -326,7 +374,7 @@ class LogsTests(unittest.TestCase):
         lines, calls = self.read(
             3, [[(i, f"L{i}") for i in range(3)]], limit=sys.maxsize
         )
-        self.assertEqual(calls[1][:2], (0, 2000))
+        self.assertEqual(calls[1], (0, 2000))
         self.assertEqual(len(lines), 3)
 
 

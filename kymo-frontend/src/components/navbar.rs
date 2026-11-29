@@ -5,7 +5,7 @@ use crate::components::icons::{
 };
 use crate::components::sidebar::RunStatusIcon;
 use crate::components::theme_toggle::ThemeToggle;
-use crate::route::Route;
+use crate::route::{PathId, Route};
 use crate::state::{DashboardState, PanelTarget, SectionConfig, UserConfigState};
 use crate::util::{confirm, is_app_escape, primary, unique_id};
 
@@ -54,7 +54,7 @@ pub fn Navbar() -> Element {
             if on_run_page {
                 Link {
                     to: Route::ProjectPage {
-                        project_id: project_id.clone(),
+                        project_id: PathId(project_id.clone()),
                         chart: chart_focus.clone().into(),
                     },
                     class: "navbar-current",

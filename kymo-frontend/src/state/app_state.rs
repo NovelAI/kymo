@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 
 use crate::grpc::proto::{RunInfo, RunLifecycleState, RunRecord, RunStatus};
 use crate::grpc::GrpcClient;
-use crate::route::Route;
+use crate::route::{PathId, Route};
 use crate::state::layout_config::{
     local_bases, DisplayType, LayoutDiff, LoadResult, MetricBinding, OptionOverride,
     OptionsBaseline, RectConfig, RectOptions, SectionConfig, ViewContext, MAX_SECTION_COLUMNS,
@@ -48,7 +48,7 @@ pub fn load_diff_or_route(project_id: &str, context: &str) -> Option<LayoutDiff>
                 "[layout] corrupt saved diff for {project_id} ({context}): {msg}"
             ));
             navigator().replace(Route::SettingsErrorPage {
-                project_id: project_id.to_string(),
+                project_id: PathId(project_id.to_string()),
             });
             None
         }
