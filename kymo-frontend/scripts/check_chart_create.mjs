@@ -478,31 +478,42 @@ test("an envelope's lone bucket is a bar from its min to its max, or a dot when 
 });
 
 const vendor = readFileSync(new URL("../assets/vendor/uPlot.iife.min.js", import.meta.url), "utf8");
+// A minified name, for a RegExp built around it: rolldown's names can hold a $.
+const esc = name => name.replace(/\$/g, "\\$");
 
 // The narrowed range reads uPlot's stroked range as the window widened to the nearest sample outside it on each side (or to the column's end).
 test("vendored uPlot builds a series' paths over the window widened to its nearest samples outside", () => {
-  assert.match(vendor, /let (\w+)=\w+\((\w+)-1,0,(\w+)-1\),(\w+)=\w+\((\w+)\+1,0,\3-1\);for\(;null==(\w+)\[\1\]&&\1>0;\)\1--;for\(;null==\6\[\4\]&&\3-1>\4;\)\4\+\+;return\[\1,\4\]\}\(\w+\[(\w+)\]\);\w+\._paths=\w+\.paths\(\w+,\7,(\w+)\[0\],\8\[1\]\)/);
+  const [, outer] = vendor.match(/function ([\w$]+)\(([\w$]+),([\w$]+),([\w$]+),([\w$]+)\)\{let ([\w$]+)=[\w$]+\(\3-1,0,\5-1\),([\w$]+)=[\w$]+\(\4\+1,0,\5-1\);for\(;\2\[\6\]==null&&\6>0;\)\6--;for\(;\2\[\7\]==null&&\7<\5-1;\)\7\+\+;return\[\6,\7\]\}/);
+  assert.match(vendor, new RegExp(`let ([\\w$]+)=[\\w$]+==2\\?\\[0,[\\w$]+\\[([\\w$]+)\\]\\[0\\]\\.length-1\\]:${esc(outer)}\\([\\w$]+\\[\\2\\],[\\w$]+,[\\w$]+,[\\w$]+\\);([\\w$]+)\\._paths=\\3\\.paths\\([\\w$]+,\\2,\\1\\[0\\],\\1\\[1\\]\\)`));
 });
 
 // A series that draws nothing is hidden (create_js.rs).
 test("vendored uPlot builds paths for shown series only, and scans only them for a scale's range", () => {
-  assert.match(vendor, /forEach\(\((\w+),(\w+)\)=>\{if\(\2>0&&\1\.show&&\(\w+\(\2,!1\),\w+\(\2,!0\),null==\1\._paths\)\)/);
+  assert.match(vendor, /forEach\(\(([\w$]+),([\w$]+)\)=>\{if\(\2>0&&\1\.show&&\([\w$]+\(\2,!1\),[\w$]+\(\2,!0\),\1\._paths==null\)\)/);
   assert.match(vendor, /let (\w+)=\w+\[\w+\];\1\.show&&\1\.scan&&\1\.scale==\w+&&\w+\(/);
 });
 
 // A line's dot names no fill: its series' stroke fills it.
 test("vendored uPlot fills a point of width 0 with its series' stroke", () => {
-  assert.match(vendor, /(\w+)\.points=\w+\(\{\},\{size:\w+,width:\w+\(1,\.2\*\w+\),stroke:\1\.stroke,/);
-  assert.match(vendor, /_stroke:(\w+)=\w+\._stroke,_fill:(\w+)=\w+\._fill,_width:(\w+)=\w+\.width\}=\w+\._paths;.{0,200}?null==\2&&\(\2=\3>0\?"#fff":\1\)/);
+  assert.match(vendor, /([\w$]+)\.points=[\w$]+\(\{\},\{shape:1,size:([\w$]+),width:[\w$]+\(1,\2\*\.2\),stroke:\1\.stroke,/);
+  assert.match(vendor, /_stroke:([\w$]+)=([\w$]+)\._stroke,_fill:([\w$]+)=\2\._fill\}=\2\._paths;.{0,80}?let ([\w$]+)=[\w$]+\(\2\.width\*[\w$]+,3\).{0,120}?\3\?\?=\4>0\?`#fff`:\1/);
 });
 
 // The three uPlot internals an axis pull's exit re-fits the y gutter on (create.js), as assets/vendor/README.md lists them.
 test("vendored uPlot lays an axis out at its size function's answer over its last labels, keeps a redraw's layout request, and drops a queued commit on destroy", () => {
-  assert.match(vendor, /let (\w+)=\w+\((\w+)\.size\(\w+,0==\w+\?null:\2\._values,\w+\)\);\w+=\w+\|\|\1!=\2\._size,\2\._size=\1/);
-  const [, , , flag] = vendor.match(/\.redraw=\((\w+),(\w+)\)=>\{if\((\w+)=\3\|\|\2\|\|!1/);
-  assert.match(vendor, new RegExp(`${flag}\\)\\{let (\\w+)=(\\w+)\\(\\);${flag}=!1;`));
-  const [, destroyed, queued] = vendor.match(/\.destroy=function\(\)\{(\w+)\|\|\(\1=!0,(\w+)=!1/);
-  assert.match(vendor, new RegExp(`let (\\w+)=${queued}=\\(\\)=>\\{${queued}==\\1&&(\\w+)\\(\\)\\}.{0,40}function \\2\\(\\)\\{if\\(${destroyed}\\)return;`));
+  assert.match(vendor, /let ([\w$]+)=[\w$]+\(([\w$]+)\.size\([\w$]+,[\w$]+==0\?null:\2\._values,[\w$]+\)\);[\w$]+\|\|=\1!=\2\._size,\2\._size=\1/);
+  const [, , , flag] = vendor.match(/\.redraw=\(([\w$]+),([\w$]+)\)=>\{if\(([\w$]+)=\3\|\|\2\|\|!1/);
+  assert.match(vendor, new RegExp(`${esc(flag)}\\)\\{let ([\\w$]+)=([\\w$]+)\\(\\);${esc(flag)}=!1;`));
+  const [, destroyed, queued] = vendor.match(/\.destroy=function\(\)\{([\w$]+)\|\|\(\1=!0,([\w$]+)=!1/);
+  const [, , commit] = vendor.match(new RegExp(`let ([\\w$]+)=${esc(queued)}=\\(\\)=>\\{${esc(queued)}==\\1&&([\\w$]+)\\(\\)\\}`));
+  assert.match(vendor, new RegExp(`function ${esc(commit)}\\(\\)\\{if\\(${esc(destroyed)}\\)return;`));
+});
+
+// highlight.js lifts the hovered run by flagging its columns _focus: uPlot paints a series, or a band group, with a shown _focus member after all the others, but only when focus.promote is set.
+test("create.js asks for focus promotion, and vendored uPlot paints a series or band group with a shown _focus member last when asked", () => {
+  assert.deepEqual({ ...page().create("c", [0, 10]).opts.focus }, { alpha: 1, promote: true });
+  const [, focus] = vendor.match(/let ([\w$]+)=[\w$]+\.focus=[\w$]+\(\{alpha:\.3,promote:!1\},[\w$]+\.focus,[\w$]+\.focus\)/);
+  assert.match(vendor, new RegExp(`let ([\\w$]+)=${esc(focus)}\\.promote\\?2:1;for\\(let ([\\w$]+)=0;\\2<\\1;\\2\\+\\+\\)for\\(let ([\\w$]+)=1;\\3<([\\w$]+)\\.length;\\3\\+\\+\\)\\{let ([\\w$]+)=[\\w$]+\\[\\3\\]\\|\\|\\3,([\\w$]+)=!1;if\\(\\1==2\\)for\\(let ([\\w$]+)=\\3;\\7<=\\5&&!\\6;\\7\\+\\+\\)\\6=\\4\\[\\7\\]\\.show&&!!\\4\\[\\7\\]\\._focus;if\\(\\6==\\(\\2==1\\)\\)`));
 });
 
 test("vendored uPlot draws a series' points when its points.show returns a mark", () => {
@@ -815,7 +826,7 @@ test("every log x axis ticks at real values its labels fit between, zoomed or no
   assert.deepEqual(ticked(shifted, 1000001, 1000011), ["1,000,000", "1,000,005", "1,000,010"]);
   assert.deepEqual(ticked(shifted, 2101, 2201), ["2,100", "2,120", "2,140", "2,160", "2,180", "2,200"]);
   assert.deepEqual(ticked(shifted, 1, 2e6 + 1), ["0", "100", "10k", "1M"]);
-  // kymo's tick functions at any magnitude: these FLOPs were all blank, and these learning rates read only 1e-4. The vendored uPlot itself still asks for no splits from 1e17 up (assets/vendor/README.md).
+  // kymo's tick functions at any magnitude: these FLOPs were all blank, and these learning rates read only 1e-4.
   const flops = p.create("flops", [3e20, 7e20], { axis: "custom", logX: true });
   assert.deepEqual(ticked(flops, 3e20, 7e20), ["400000000T", "600000000T"]);
   assert.deepEqual(ticked(flops, 2e-5, 9e-4), ["2e-5", "5e-5", "1e-4", "2e-4", "5e-4"]);

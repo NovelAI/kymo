@@ -274,11 +274,10 @@ let xSplits=function(u,axisIdx,smin,smax){
   }
   return out.map(function(v){return v+S});
 };
-// Limit: from 1e17 in magnitude up, the vendored uPlot accepts no increment, so no axis gets ticks there (an upstream bug; see assets/vendor/README.md).
-// A log axis's one increment, Infinity, fits any window below that, so uPlot calls xSplits (it skips the call when none fits); its labels bypass uPlot's log filter.
+// A log axis's one increment, Infinity, fits any window, so uPlot calls xSplits (it skips the call when none fits); its labels bypass uPlot's log filter.
 let xTicks={splits:xSplits,incrs:[Infinity],filter:function(u,s){return s}};
 if(!isLogX){
-  // A linear axis picks its ticks when uPlot asks for its increments: it returns the one picked, which a spacing of 1 always lets through, and splits hands over the ticks picked (or, called directly for another increment, places that one's). Limit: uPlot also refuses an increment under 5 whose decimals and the window's integer digits pass 17, so a custom-x window narrower than about 1e-15 of its magnitude, or than 1e-15 below 1, gets no ticks.
+  // A linear axis picks its ticks when uPlot asks for its increments: it returns the one picked, which a spacing of 1 always lets through, and splits hands over the ticks picked (or, called directly for another increment, places that one's). Limit: uPlot refuses an increment no larger than half an ulp of the window's magnitude, so a window only a few ulps wide (under about 1e-15 of its magnitude) gets no ticks.
   let ticksAt=isWallTime?wallSplits:multiples;
   xTicks={
     space:1,
@@ -396,7 +395,8 @@ let u=new uPlot({
   padding:[8,12,0,0],
   legend:{show:false},
   // _focus is our z-order signal (uPlot paints a series or band group with a _focus member last); alpha:1 keeps uPlot's native focus from ALSO dimming, so series.alpha stays entirely ours.
-  focus:{alpha:1},
+  // promote:true turns that last-painting on (off by default in uPlot).
+  focus:{alpha:1,promote:true},
   // x auto IS the zoom policy: it gates setData's re-range (uPlot consults it nowhere else that matters in mode 1). Declaring it on the scale keeps every setData caller a plain setData(data) — passing resetScales=false instead skips the commit and freezes the zoomed chart until the next interaction.
   // Unzoomed, every live flush re-ranges x to the full extent — the chart follows a growing run. A fixed client-side zoom (__kymo_userzoom true: set by a selection or an axis pull, cleared by the configured reset click) keeps its window but still commits, so new points landing inside it paint on the flush that delivers them. A following zoom (__kymo_userzoom 'follow': a selection to the right edge of a chart that showed its newest point, or a left-half axis pull on a window ending exactly at it) re-ranges like an unzoomed chart, its start pinned by the x range wrapped below. While an axis pull holds the chart, the pull decides, on step charts too: a following one re-ranges, any other keeps its window.
   scales:{x:{time:false,distr:__KYMO_X_DISTR__,...(isLogX?{range:logXRange}:{}),auto:u=>{let pull=pulling();return pull?pull.follow:u.__kymo_userzoom!==true;}},...__KYMO_SYNC_SCALE__,y:{distr:__KYMO_Y_DISTR__,range:__KYMO_Y_DISTR__===3?yNiceLog:yNice}},

@@ -239,8 +239,6 @@ pub(super) fn build_create_js(id: &str, cfg: &ChartJsConfig) -> String {
         })
         .collect();
 
-    // Vendored uPlot's font parser accepts integer `Npx` only. Round each
-    // size here rather than emitting a decimal that it would mis-parse.
     let axis_font_size = cfg.font_size.scale_px(12);
     // Tick and gap geometry stays fixed; only the label contribution grows.
     let x_axis_size = 11 + axis_font_size;
