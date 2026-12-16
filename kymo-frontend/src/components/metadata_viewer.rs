@@ -201,7 +201,7 @@ fn render_rows(
     depth: usize,
     mut collapsed: Signal<BTreeSet<String>>,
 ) -> Element {
-    let indent = depth as f32 * 12.0;
+    let indent = 8 + depth * 12;
 
     rsx! {
         for key_node in keys {
@@ -215,7 +215,7 @@ fn render_rows(
                             td {
                                 class: "metadata-key-cell",
                                 role: "rowheader",
-                                style: "padding-left: {indent + 16.0}px;",
+                                style: "padding-left: {indent + 16}px;",
                                 "{key}"
                             }
                             for (column, tint) in columns.iter().zip(tints) {
@@ -235,14 +235,14 @@ fn render_rows(
                     let toggle_path = path.clone();
 
                     rsx! {
-                        tr { class: "metadata-row metadata-branch",
+                        tr { class: "metadata-row",
                             td {
                                 class: "metadata-key-cell metadata-branch-cell",
                                 role: "rowheader",
-                                style: "padding-left: {indent}px;",
                                 button {
                                     r#type: "button",
                                     class: "metadata-branch-toggle",
+                                    style: "padding-left: {indent}px;",
                                     aria_expanded: !is_collapsed,
                                     onmousedown: primary(move |_| {
                                         let mut set = collapsed.write();

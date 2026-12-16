@@ -551,7 +551,7 @@ def checks(page, url):
     page.goto(f"{url.rstrip('/')}/{PROJECT}/", wait_until="domcontentloaded")
     expect(page.get_by_text("Loading metrics...")).to_be_visible(timeout=20_000)
     expect(add_section).to_be_disabled()
-    runs_filter = page.get_by_placeholder("Filter runs...", exact=True)
+    runs_filter = page.get_by_placeholder("Filter runs", exact=True)
     runs_filter.fill("scroll")
     fixture.release_metrics()
     expect(page.locator(".text-stream-line").first).to_be_visible(timeout=20_000)
@@ -568,7 +568,7 @@ def checks(page, url):
     section = named_section(page, name)
     header = section.locator(".section-header")
     naming_height = header.evaluate("e => e.getBoundingClientRect().height")
-    assert name.evaluate("e => getComputedStyle(e).outlineStyle") == "none"
+    expect(name).to_have_css("outline-width", "1px")
     name.fill("  My training panels  ")
     name.press("Enter")
     expect(name).to_have_count(0)
@@ -878,6 +878,33 @@ def checks(page, url):
     expect(faded.locator(".section-name")).to_have_text(label)
     height = header.evaluate("e => e.getBoundingClientRect().height")
     assert abs(height - naming_height) < 0.01, (naming_height, height)
+
+    print("paging: Previous and Next count from a typed page number", flush=True)
+    pager = page.locator(".section-pagination").first
+    number = pager.get_by_role("spinbutton", name="Jump to page")
+    previous, following = (
+        pager.get_by_title(f"{w} page") for w in ("Previous", "Next")
+    )
+    pages = int(number.get_attribute("max"))
+    assert pages > 3, pages
+    for typed, button, want in (
+        (3, following, 4),
+        (3, previous, 2),
+        (pages, following, pages),
+    ):
+        number.fill("1")
+        number.press("Enter")
+        number.fill(str(typed))
+        # An end button is aria-disabled, which Playwright won't click unforced.
+        button.click(force=True)
+        expect(number).to_have_value(str(want))
+    expect(following).to_have_attribute("aria-disabled", "true")
+    previous.focus()
+    for left in range(pages - 1, 0, -1):
+        page.keyboard.press("Enter")
+        expect(number).to_have_value(str(left))
+    expect(previous).to_have_attribute("aria-disabled", "true")
+    expect(previous).to_be_focused()
     assert not fixture.errors, f"unexpected fixture RPCs: {fixture.errors}"
 
 

@@ -190,7 +190,7 @@ fn HelpButton() -> Element {
     rsx! {
         button {
             id: "kymo-help",
-            class: "navbar-action navbar-help icon-button",
+            class: "navbar-action icon-button",
             aria_label: "Explain controls",
             aria_pressed: "false",
             // Its own note, true pinned or not, so that pinning moves no other note.

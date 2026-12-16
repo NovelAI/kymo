@@ -1114,7 +1114,7 @@ fn BindingRow(
             div { class: "binding-row-header",
                 span { class: "binding-label", "Source {index + 1}" }
                 button {
-                    class: "binding-remove",
+                    class: "btn-link binding-remove",
                     aria_label: "{remove_label}",
                     onmousedown: primary(move |_| on_remove.call(())),
                     "Remove"

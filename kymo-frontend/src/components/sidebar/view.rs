@@ -334,7 +334,7 @@ pub fn Sidebar() -> Element {
                     class: "sidebar-filter",
                     "data-help": crate::help::RUN_FILTER,
                     "data-help-within": ":focus",
-                    placeholder: "Filter runs...",
+                    placeholder: "Filter runs",
                     disabled: in_trash_mode && *trash_busy.read(),
                     value: "{filter}",
                     oninput: move |e: Event<FormData>| {
@@ -568,9 +568,7 @@ fn RunRow(
     let visibility_label = format!("{display_name} visible on charts");
     let status = run.status();
     let row_class = if in_trash_mode && is_pending_trash {
-        "sidebar-run sidebar-run-trash sidebar-run-trash-selected"
-    } else if in_trash_mode {
-        "sidebar-run sidebar-run-trash"
+        "sidebar-run sidebar-run-trash-selected"
     } else {
         "sidebar-run"
     };

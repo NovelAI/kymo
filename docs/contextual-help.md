@@ -60,7 +60,7 @@ This inventory covers the Projects page, project and run dashboards, settings, T
 | Filter runs input | Skip | — | Placeholder identifies the ordinary filtering action. | `src/components/sidebar/view.rs:336` |
 | Run filter's extra matching fields | Conditional | Matches names, IDs, #numbers | Searchable IDs/numbers are hidden. Shown while the filter is focused. | `src/components/sidebar/view.rs:176` |
 | Header Trash icon | Explain | Delete runs | A trash can alone. Also its title. It starts a selection mode, whose footer says what to do; nothing is trashed until “Move N runs to Trash”. | `src/components/sidebar/view.rs:316` |
-| Run overflow `…` trigger | Explain | More actions | Three dots alone. Also its title; its accessible name adds the run’s (“More actions for {name}”). The trigger shows only while its row is hovered or the trigger is focused (always on devices without hover), so every row shows its dots while notes show, for the note to point at. | `src/components/sidebar/view.rs:752`; `assets/kymo.css:503–529` |
+| Run overflow `…` trigger | Explain | More actions | Three dots alone. Also its title; its accessible name adds the run’s (“More actions for {name}”). The trigger shows only while its row is hovered or the trigger is focused (always on devices without hover), so every row shows its dots while notes show, for the note to point at. | `src/components/sidebar/view.rs:752`; `.run-overflow-trigger` in `assets/kymo.css` |
 | Copy run name | Skip | — | Menu label fully describes the action. | `src/components/sidebar/view.rs:769` |
 | Rename menu item | Skip | — | Menu label fully describes the action. | `src/components/sidebar/view.rs:780` |
 | Inline rename's save/cancel behavior | Skip | — | Conventional inline editing does not need another annotation; retain validation and keyboard behavior. | `src/components/sidebar.rs:715` |
@@ -78,7 +78,7 @@ This inventory covers the Projects page, project and run dashboards, settings, T
 | Clicking or dragging whole rows to select for Trash | Existing copy | — | Already present in the selection footer. | `src/components/sidebar/view.rs:371`; `src/components/sidebar/view.rs:596` |
 | Select all / Select all listed / Select none | Skip | — | Labels describe ordinary selection actions. | `src/components/sidebar.rs:398` |
 | Trash-mode `selected/total` counter | Conditional | Selected for Trash / total runs | The same ratio means something else in this mode. | `src/components/sidebar/view.rs:239`; `src/components/sidebar/view.rs:293` |
-| Circle and row marking while selecting for Trash | Conditional | Red circle: selected for Trash | A selected row's circle is filled and ringed in red whether or not the run is shown. | `src/components/sidebar/view.rs:659`; `assets/kymo.css:1915` |
+| Circle and row marking while selecting for Trash | Conditional | Red circle: selected for Trash | A selected row's circle is filled and ringed in red whether or not the run is shown. | `src/components/sidebar/view.rs:659`; `.sidebar-run-trash-selected .run-marker` in `assets/kymo.css` |
 | Selected-outside-filter count | Skip | — | Existing “selected outside filter” text already resolves the ambiguity. | `src/components/sidebar/view.rs:375` |
 | Cancel `×` | Skip | — | A × beside the selection count: conventional. | `src/components/sidebar/view.rs:303` |
 | Move N runs to Trash | Skip | — | Text includes both action and scope; no additional tooltip is needed. | `src/components/sidebar/view.rs:390` |
@@ -143,7 +143,7 @@ Shape and colour alone say a run’s state, so each glyph carries a note naming 
 | Revert | Explain | Undo changes since opening | “Revert” alone does not identify its baseline: the opening snapshot, not inherited defaults. Also its title. | `src/components/options_panel.rs:81`; `src/components/options_editor.rs:273`; `src/components/section_editor.rs:107` |
 | Disabled Revert | Skip | — | The disabled state says there is nothing to revert. Revert’s own note shows either way, as its title does. | `src/components/options_panel.rs:80` |
 | Close × | Skip | — | Closing is conventional; the live-editing note explains persistence. | `src/components/options_panel.rs:89` |
-| Settings panel’s left resize edge | Explain | Drag to resize | An unlabelled edge conceals a useful gesture. Dashboard panels only: the edge is hidden in the user Settings panel on the Projects page. | `src/components/options_panel.rs:67`; `src/util/width_drag.js`; `assets/kymo.css:1244` |
+| Settings panel’s left resize edge | Explain | Drag to resize | An unlabelled edge conceals a useful gesture. Dashboard panels only: the edge is hidden in the user Settings panel on the Projects page. | `src/components/options_panel.rs:67`; `src/util/width_drag.js`; `.options-panel-resize` in `assets/kymo.css` |
 | Panel title and target subtitle | Skip | — | They already identify the editor and the object being changed. | `src/components/options_panel.rs:69` |
 | Collapsible editor groups: Plots, Smoothing, Image Gallery, Metadata | Skip | — | Their headings, chevrons, and expanded state communicate ordinary disclosure behavior. | `src/components/options_editor.rs:289` |
 | Edited/reset dot ● | Explain | Reset to parent value | Looks passive but resets the field; “parent” (the level the field inherits from) distinguishes it from Revert’s snapshot. Also its title and accessible name. | `src/components/options_editor.rs:26–30` |
@@ -204,7 +204,7 @@ Shape and colour alone say a run’s state, so each glyph carries a note naming 
 | Gallery Mode: Interleaved | Conditional | One grid per image index | The grouping is not stated by the single-word label. Shown while this mode is selected, as above. | `src/components/binding_editor.rs:500`; `src/components/cdn_gallery.rs:1484` |
 | Metadata: Diff only (hide keys identical across runs) | Existing copy | — | The parenthetical already provides the full explanation. | `src/components/binding_editor.rs:523` |
 
-The Smoothing select shows the selected algorithm’s hint in a box beside the panel while the pointer is over it (`assets/kymo.css:1300`); that box is the explanation, and is mouse-only.
+The Smoothing select shows the selected algorithm’s hint in a box beside the panel while the pointer is over it (`.smoothing-hover-hint` in `assets/kymo.css`); that box is the explanation, and is mouse-only.
 
 ### Browser-wide user settings
 
@@ -241,12 +241,12 @@ The Smoothing select shows the selected algorithm’s hint in a box beside the p
 | Section title / panel count | Skip | — | Identifying content. Both sit inside the header toggle above and add no separate action. | `src/components/section.rs:277–280` |
 | Section grip | Explain | Drag to reorder | Grip shape does not teach the drag. Also its title. | `src/components/section.rs:182–201` |
 | Section + icon | Explain | Add panel | A plus alone. Also its title. | `src/components/section.rs:283–288` |
-| Empty-section + Add panel | Skip | — | Already explicit visible action text; do not duplicate the plus-icon hint. | `src/components/section.rs:383–390` |
-| Section gear | Explain | Configure section | A gear alone. Also its title. | `src/components/section.rs:290–309` |
-| Section trash can | Explain | Remove section and panels; keep logged data | The same trash icon deletes runs elsewhere; layout-only scope and contained panels matter. Also its title; “Delete section” is its accessible name. | `src/components/section.rs:312–325`; `src/state/app_state.rs:603` |
-| Section Previous / Next page arrows | Skip | — | Familiar arrows beside a page number. | `src/components/section.rs:335–342,366–373` |
-| Section page-number input | Skip | — | A page number in a field between the arrows: ordinary form behavior. | `src/components/section.rs:345–364` |
-| New section’s inline name input | Skip | — | Appears focused after creation and is labelled “Section name”; ordinary Enter/blur/Esc behavior. | `src/components/section.rs:203–267` |
+| Empty-section + Add panel | Skip | — | Already explicit visible action text; do not duplicate the plus-icon hint. | `.section-empty` in `src/components/section.rs` |
+| Section gear | Explain | Configure section | A gear alone. Also its title. | `SECTION_SETTINGS` in `src/components/section.rs` |
+| Section trash can | Explain | Remove section and panels; keep logged data | The same trash icon deletes runs elsewhere; layout-only scope and contained panels matter. Also its title; “Delete section” is its accessible name. | `SECTION_TRASH` in `src/components/section.rs`; `src/state/app_state.rs:603` |
+| Section Previous / Next page arrows | Skip | — | Familiar arrows beside a page number. | `.section-pagination` in `src/components/section.rs` |
+| Section page-number input | Skip | — | A page number in a field between the arrows: ordinary form behavior. | `.section-page-input` in `src/components/section.rs` |
+| New section’s inline name input | Skip | — | Appears focused after creation and is labelled “Section name”; ordinary Enter/blur/Esc behavior. | `.section-name-input` in `src/components/section.rs` |
 | Chart title | Conditional | Double-click to rename | Text lacks an edit icon; the gesture is otherwise invisible. Not on a maximized chart the layout no longer holds, which cannot be renamed. | `src/components/metric_rect.rs:394–407` |
 | Chart-title rename input | Existing copy | — | Existing “Label (empty = auto)” placeholder explains the non-obvious blank value locally; ordinary Enter/blur/Esc behavior. | `src/components/metric_rect.rs:359–389` |
 | Chart maximize icon | Explain | Maximize | An icon alone. Also its title; its shortcuts are covered by the maximized-view row. | `src/components/metric_rect.rs:413–423` |

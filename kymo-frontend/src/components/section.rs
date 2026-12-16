@@ -13,6 +13,7 @@ use crate::state::{
 use crate::util::{
     blur_target, confirm, editor_trigger_id, focus_later, focus_on_mount, is_app_escape,
     page_has_focus, press_target, primary, refocus_if_dropped, reveal_renamed_section,
+    set_if_changed,
 };
 
 /// Greedy row-pack: each rect consumes its `column_span` units of the current
@@ -45,7 +46,7 @@ fn pack_into_pages(rects: &[RectConfig], max_columns: u32, rows_per_page: u32) -
 /// empty or otherwise invalid value leaves the current page alone.
 fn page_index_from_input(input: &str, total_pages: usize) -> Option<usize> {
     let page = input.trim().parse::<usize>().ok()?;
-    Some(page.clamp(1, total_pages.max(1)) - 1)
+    Some(page.clamp(1, total_pages) - 1)
 }
 
 #[component]
@@ -98,6 +99,15 @@ pub fn Section(
     let page = (*current_page.read()).min(total_pages - 1);
     let show_pagination = total_pages > 1;
     let page_input_style = format!("width: calc({}ch + 6px);", total_pages.to_string().len());
+    // Previous and Next act on press, before the blur that commits a typed page number, so they blur the field first.
+    let step_page = move |by: isize| {
+        let _ = js_sys::eval("document.querySelector('.section-page-input:focus')?.blur()");
+        let page = (*current_page.peek()).min(total_pages - 1);
+        set_if_changed(
+            current_page,
+            page.saturating_add_signed(by).min(total_pages - 1),
+        );
+    };
 
     // Every panel's content sizes itself by the section's chart height (kymo.css), so a height change changes no panel props.
     let grid_style = format!(
@@ -341,11 +351,9 @@ pub fn Section(
                         button {
                             class: "section-action icon-button",
                             title: "Previous page",
-                            onmousedown: primary(move |_| {
-                                if page > 0 {
-                                    current_page.set(page - 1);
-                                }
-                            }),
+                            // Not `disabled`: keyboard focus stays on the button that reaches the end.
+                            aria_disabled: page == 0,
+                            onmousedown: primary(move |_| step_page(-1)),
                             CaretLeftIcon {}
                         }
                         span { class: "section-page-label",
@@ -372,11 +380,8 @@ pub fn Section(
                         button {
                             class: "section-action icon-button",
                             title: "Next page",
-                            onmousedown: primary(move |_| {
-                                if page + 1 < total_pages {
-                                    current_page.set(page + 1);
-                                }
-                            }),
+                            aria_disabled: page + 1 == total_pages,
+                            onmousedown: primary(move |_| step_page(1)),
                             CaretRightIcon {}
                         }
                     }

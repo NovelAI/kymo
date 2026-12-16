@@ -394,7 +394,6 @@ test("a live sidebar name change refreshes group membership, including Trash row
   const f = fixture("true");
   const source = row({ id: "a", name: "resume" });
   const trash = row({ id: "b", name: "other" });
-  trash.classList.add("sidebar-run-trash");
   f.sidebar.push(source, trash);
   const chart = f.chart("one", ["b", "c"], ["other", "resume"]);
   f.window.__kymo_setHl("a", "resume");
@@ -413,7 +412,6 @@ test("chart highlights mirror into every matching sidebar row, including Trash w
     const f = fixture(setting);
     const chart = f.chart("one", ["a", "b", "c"], ["resume", "resume", "other"]);
     f.sidebar.push(row({ id: "a", name: "resume" }), row({ id: "a", name: "resume" }), row({ id: "b", name: "resume" }), row({ id: "c", name: "other" }));
-    for (const node of f.sidebar.slice(1)) node.classList.add("sidebar-run-trash");
     f.window.__kymo_setHl("a", "resume");
     f.flush();
     assertHighlight(chart, setting === "true" ? [0, 1] : [0]);
