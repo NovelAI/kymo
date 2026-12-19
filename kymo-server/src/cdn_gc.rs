@@ -1265,7 +1265,7 @@ fn unix_seconds(time: SystemTime) -> u32 {
 mod tests {
     use super::*;
     use crate::cdn::{content_key, hosted_key_pattern};
-    use crate::clickhouse::CdnGcIndexComparison;
+    use crate::clickhouse::{CdnGcIndexComparison, EXPECTED_DURABLE_PART_SETTINGS};
     use serde_json::json;
 
     use ::clickhouse::test::{handlers, status, Mock};
@@ -1685,10 +1685,20 @@ mod tests {
             (Config::local(), &files, true, false, true),
         ] {
             let mock = Mock::new();
-            mock.add(handlers::record_ddl()); // the ack log
-            mock.add(handlers::provide(vec![1u32])); // its start row
-            for _ in 0..4 {
-                mock.add(handlers::record_ddl()); // the collector's other tables
+            // Each of the collector's tables is created and then made to fsync its parts, before anything writes to it: the ack log's start row is read only after.
+            let mut ddl = Vec::new();
+            for table in [
+                "mkdb2.cdn_acks",
+                "mkdb2.cdn_manifest_children",
+                "mkdb2.cdn_gc_scratch",
+                "mkdb2.cdn_gc_index_checks",
+                "mkdb2.cdn_gc_question",
+            ] {
+                let create = mock.add(handlers::record_ddl());
+                ddl.push((table, create, mock.add(handlers::record_ddl())));
+                if table == "mkdb2.cdn_acks" {
+                    mock.add(handlers::provide(vec![1u32])); // its start row
+                }
             }
             if asks {
                 // The mock fails the test if a handler goes unused.
@@ -1699,6 +1709,17 @@ mod tests {
                 start(config, media.clone(), ch, ActivityTracker::disabled())
                     .await
                     .unwrap();
+            for (table, create, durable) in ddl {
+                let create = create.query().await;
+                assert!(
+                    create.contains(&format!("CREATE TABLE IF NOT EXISTS {table} ")),
+                    "{create}"
+                );
+                assert_eq!(
+                    durable.query().await,
+                    format!("ALTER TABLE {table} MODIFY SETTING {EXPECTED_DURABLE_PART_SETTINGS}")
+                );
+            }
             assert_eq!(
                 (collector.deletes.is_some(), uploads.acks.is_some()),
                 (deletes, acks)

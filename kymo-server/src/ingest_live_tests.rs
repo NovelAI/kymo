@@ -847,7 +847,7 @@ async fn mixed_payload_reads(fixture: &mut Fixture, run: &str) -> Result<()> {
     Ok(())
 }
 
-/// QueryCdnKeys for a gallery of `runs` runs by `metrics` metrics, through a client that sends `use_skip_indexes_if_final = 1` and `max_query_size = 65536` with every request, which the statement's own values must replace. Each ref gets its current keys once, in request order. The last ref repeats the first, and the second names a metric past the length ingest has taken since July, whose keys earlier ingest stored.
+/// QueryCdnKeys for a gallery of `runs` runs by `metrics` metrics, through a client that sends `max_query_size = 65536` with every request, which the statement's own value must replace. Each ref gets its current keys once, in request order. The last ref repeats the first, and the second names a metric past the length ingest has taken since July, whose keys earlier ingest stored.
 async fn gallery_cdn_keys(
     fixture: &mut Fixture,
     run: &str,
@@ -914,12 +914,7 @@ async fn gallery_cdn_keys(
     assert_eq!(parts, 2, "the key and the number replacing it share a part");
 
     let query = crate::query::QueryService::new(
-        Arc::new(
-            fixture
-                .ch
-                .with_session_setting("use_skip_indexes_if_final", "1")
-                .with_session_setting("max_query_size", "65536"),
-        ),
+        Arc::new(fixture.ch.with_session_setting("max_query_size", "65536")),
         fixture.pg.clone(),
         fixture.bumps.clone(),
         fixture.gates.clone(),

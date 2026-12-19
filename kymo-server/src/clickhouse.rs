@@ -39,6 +39,36 @@ const CDN_MANIFEST_CHILDREN_TABLE: &str = "mkdb2.cdn_manifest_children";
 const CDN_GC_SCRATCH_TABLE: &str = "mkdb2.cdn_gc_scratch";
 const CDN_GC_INDEX_CHECKS_TABLE: &str = "mkdb2.cdn_gc_index_checks";
 const CDN_GC_QUESTION_TABLE: &str = "mkdb2.cdn_gc_question";
+// Codecs: DoubleDelta+ZSTD on the monotonic Int64s (step/timestamp_ms/
+// inserted_at) and Gorilla+ZSTD on the float value — ~3-4x smaller than
+// the previous uncompressed Float64 layout.
+/// `metrics`' columns, engine and keys, for [`ChClient::ensure_table`]; the legacy migration creates `metrics_v2` from them too.
+const METRICS_DEFINITION: &str = "(
+    project_id   LowCardinality(String),
+    run_id       LowCardinality(String),
+    metric_name  LowCardinality(String),
+    tag          LowCardinality(String) DEFAULT '',
+    step         Int64 CODEC(DoubleDelta, ZSTD(1)),
+    timestamp_ms Int64 DEFAULT 0 CODEC(DoubleDelta, ZSTD(1)),
+    value        Nullable(Float32) CODEC(Gorilla, ZSTD(1)),
+    cdn_key      Nullable(String) CODEC(ZSTD(3)),
+    text_data    Nullable(String) CODEC(ZSTD(3)),
+    inserted_at  DateTime64(3) DEFAULT now64(3) CODEC(DoubleDelta, ZSTD(1)),
+    INDEX idx_inserted_at inserted_at TYPE minmax GRANULARITY 1,
+    INDEX idx_cdn_key cdn_key TYPE minmax GRANULARITY 1
+) ENGINE = ReplacingMergeTree(inserted_at)
+ORDER BY (project_id, run_id, metric_name, tag, step)
+PARTITION BY project_id
+SETTINGS index_granularity = 8192";
+/// fsync before a part counts as written: inserts, merges, mutations and the part directory.
+/// On 2026-12-18 a full NFS volume left committed parts with empty column files, which merges turned into default values (ClickHouse #143954). Our reading is that the write errors surfaced only after commit; fsync is meant to fail the write instead, untested on NFS.
+/// On prod it raised insert p99 from about 0.37 s to 0.64 s, with no failed inserts. Every table kymo creates gets it ([`ChClient::ensure_table`]): the collector's scratch and question decide deletions too.
+const DURABLE_PART_SETTINGS: &str =
+    "fsync_after_insert = 1, fsync_part_directory = 1, min_compressed_bytes_to_fsync_after_merge = 1";
+/// The same settings spelled out again, so tests notice the production constant weakening.
+#[cfg(test)]
+pub(crate) const EXPECTED_DURABLE_PART_SETTINGS: &str =
+    "fsync_after_insert = 1, fsync_part_directory = 1, min_compressed_bytes_to_fsync_after_merge = 1";
 /// How long a recorded index check stands. A fault the fingerprint can't see (index marks written since by merges or `MATERIALIZE INDEX`, data the check never held, a changed server profile) keeps passes trusting the index until then, so this bounds how long such a fault can drop references; each re-check costs one unindexed read.
 const INDEX_CHECK_DAYS: u32 = 7;
 /// A dedup upload waits on this insert; its failure fails the upload into the client spool.
@@ -92,131 +122,91 @@ fn is_retryable_schema_error(error: &anyhow::Error) -> bool {
 }
 
 fn validate_metrics_schema_shape(columns: &[SchemaColumn], table: &SchemaTable) -> Result<()> {
-    for (name, expected_type) in [
-        ("project_id", "LowCardinality(String)"),
-        ("run_id", "LowCardinality(String)"),
-        ("metric_name", "LowCardinality(String)"),
-        ("tag", "LowCardinality(String)"),
-        ("step", "Int64"),
-        ("timestamp_ms", "Int64"),
-        ("value", "Nullable(Float32)"),
-        ("cdn_key", "Nullable(String)"),
-        ("text_data", "Nullable(String)"),
-        ("inserted_at", "DateTime64(3)"),
-    ] {
-        let actual = columns
-            .iter()
-            .find(|column| column.name == name)
-            .map(|column| column.column_type.as_str());
-        anyhow::ensure!(
-            actual == Some(expected_type),
-            "mkdb2.metrics column {name:?} must have type {expected_type}, found {actual:?}"
-        );
-    }
-    for (name, expected_expression) in [("tag", "''"), ("timestamp_ms", "0")] {
-        let column = columns
-            .iter()
-            .find(|column| column.name == name)
-            .expect("required column checked above");
-        anyhow::ensure!(
-            column.default_kind == "DEFAULT"
-                && normalized_key(&column.default_expression) == expected_expression,
-            "mkdb2.metrics column {name:?} must default to {expected_expression}, found {:?} {:?}",
-            column.default_kind,
-            column.default_expression
-        );
-    }
-    let inserted_at = columns
-        .iter()
-        .find(|column| column.name == "inserted_at")
-        .expect("required column checked above");
-    anyhow::ensure!(
-        inserted_at.default_kind == "DEFAULT"
-            && normalized_key(&inserted_at.default_expression) == "now64(3)",
-        "mkdb2.metrics.inserted_at must default to now64(3), found {:?} {:?}",
-        inserted_at.default_kind,
-        inserted_at.default_expression
-    );
-    anyhow::ensure!(
-        table.engine == "ReplacingMergeTree"
-            && normalized_expression(&table.engine_full)
-                .starts_with("ReplacingMergeTree(inserted_at)"),
-        "mkdb2.metrics must use ReplacingMergeTree(inserted_at), found {:?}",
-        table.engine_full
-    );
-    anyhow::ensure!(
-        normalized_key(&table.sorting_key) == "project_id,run_id,metric_name,tag,step",
-        "mkdb2.metrics has unexpected sorting key {:?}",
-        table.sorting_key
-    );
-    anyhow::ensure!(
-        normalized_key(&table.partition_key) == "project_id",
-        "mkdb2.metrics has unexpected partition key {:?}",
-        table.partition_key
-    );
-    Ok(())
+    validate_metric_table_shape(
+        METRICS_TABLE,
+        &[
+            ("project_id", "LowCardinality(String)"),
+            ("run_id", "LowCardinality(String)"),
+            ("metric_name", "LowCardinality(String)"),
+            ("tag", "LowCardinality(String)"),
+            ("step", "Int64"),
+            ("timestamp_ms", "Int64"),
+            ("value", "Nullable(Float32)"),
+            ("cdn_key", "Nullable(String)"),
+            ("text_data", "Nullable(String)"),
+            ("inserted_at", "DateTime64(3)"),
+        ],
+        "inserted_at",
+        columns,
+        table,
+    )
 }
 
 fn validate_rich_metrics_schema_shape(columns: &[SchemaColumn], table: &SchemaTable) -> Result<()> {
-    for (name, expected_type) in [
-        ("project_id", "LowCardinality(String)"),
-        ("run_id", "LowCardinality(String)"),
-        ("metric_name", "LowCardinality(String)"),
-        ("tag", "LowCardinality(String)"),
-        ("step", "Int64"),
-        ("timestamp_ms", "Int64"),
-        ("cdn_key", "String"),
-        ("mutation_version", "UInt64"),
-        ("inserted_at", "DateTime64(3)"),
-    ] {
-        let actual = columns
-            .iter()
-            .find(|column| column.name == name)
-            .map(|column| column.column_type.as_str());
+    validate_metric_table_shape(
+        RICH_METRICS_TABLE,
+        &[
+            ("project_id", "LowCardinality(String)"),
+            ("run_id", "LowCardinality(String)"),
+            ("metric_name", "LowCardinality(String)"),
+            ("tag", "LowCardinality(String)"),
+            ("step", "Int64"),
+            ("timestamp_ms", "Int64"),
+            ("cdn_key", "String"),
+            ("mutation_version", "UInt64"),
+            ("inserted_at", "DateTime64(3)"),
+        ],
+        "mutation_version",
+        columns,
+        table,
+    )
+}
+
+/// The metric table `name` has `column_types`, the `tag`, `timestamp_ms` and `inserted_at` defaults, ReplacingMergeTree on `version`, and the shared sort and partition keys.
+fn validate_metric_table_shape(
+    name: &str,
+    column_types: &[(&str, &str)],
+    version: &str,
+    columns: &[SchemaColumn],
+    table: &SchemaTable,
+) -> Result<()> {
+    let find = |wanted: &str| columns.iter().find(|column| column.name == wanted);
+    for &(column, expected_type) in column_types {
+        let actual = find(column).map(|column| column.column_type.as_str());
         anyhow::ensure!(
             actual == Some(expected_type),
-            "mkdb2.rich_metrics column {name:?} must have type {expected_type}, found {actual:?}"
+            "{name} column {column:?} must have type {expected_type}, found {actual:?}"
         );
     }
-    for (name, expected_expression) in [("tag", "''"), ("timestamp_ms", "0")] {
-        let column = columns
-            .iter()
-            .find(|column| column.name == name)
-            .expect("required column checked above");
+    for (column, expected_expression) in [
+        ("tag", "''"),
+        ("timestamp_ms", "0"),
+        ("inserted_at", "now64(3)"),
+    ] {
+        let found = find(column).expect("required column checked above");
         anyhow::ensure!(
-            column.default_kind == "DEFAULT"
-                && normalized_key(&column.default_expression) == expected_expression,
-            "mkdb2.rich_metrics column {name:?} must default to {expected_expression}, found {:?} {:?}",
-            column.default_kind,
-            column.default_expression
+            found.default_kind == "DEFAULT"
+                && normalized_key(&found.default_expression) == expected_expression,
+            "{name} column {column:?} must default to {expected_expression}, found {:?} {:?}",
+            found.default_kind,
+            found.default_expression
         );
     }
-    let inserted_at = columns
-        .iter()
-        .find(|column| column.name == "inserted_at")
-        .expect("required column checked above");
-    anyhow::ensure!(
-        inserted_at.default_kind == "DEFAULT"
-            && normalized_key(&inserted_at.default_expression) == "now64(3)",
-        "mkdb2.rich_metrics.inserted_at must default to now64(3), found {:?} {:?}",
-        inserted_at.default_kind,
-        inserted_at.default_expression
-    );
     anyhow::ensure!(
         table.engine == "ReplacingMergeTree"
             && normalized_expression(&table.engine_full)
-                .starts_with("ReplacingMergeTree(mutation_version)"),
-        "mkdb2.rich_metrics must use ReplacingMergeTree(mutation_version), found {:?}",
+                .starts_with(&format!("ReplacingMergeTree({version})")),
+        "{name} must use ReplacingMergeTree({version}), found {:?}",
         table.engine_full
     );
     anyhow::ensure!(
         normalized_key(&table.sorting_key) == "project_id,run_id,metric_name,tag,step",
-        "mkdb2.rich_metrics has unexpected sorting key {:?}",
+        "{name} has unexpected sorting key {:?}",
         table.sorting_key
     );
     anyhow::ensure!(
         normalized_key(&table.partition_key) == "project_id",
-        "mkdb2.rich_metrics has unexpected partition key {:?}",
+        "{name} has unexpected partition key {:?}",
         table.partition_key
     );
     Ok(())
@@ -704,32 +694,7 @@ impl ChClient {
         // `migrate_to_tagged_schema` below early-returns (tag is already in the
         // sort key). The ALTER statements that follow are no-ops on a fresh DB
         // and only matter when migrating an older non-tagged table in place.
-        //
-        // Codecs: DoubleDelta+ZSTD on the monotonic Int64s (step/timestamp_ms/
-        // inserted_at) and Gorilla+ZSTD on the float value — ~3-4x smaller than
-        // the previous uncompressed Float64 layout.
-        self.client
-            .query(
-                "CREATE TABLE IF NOT EXISTS mkdb2.metrics (
-                    project_id   LowCardinality(String),
-                    run_id       LowCardinality(String),
-                    metric_name  LowCardinality(String),
-                    tag          LowCardinality(String) DEFAULT '',
-                    step         Int64 CODEC(DoubleDelta, ZSTD(1)),
-                    timestamp_ms Int64 DEFAULT 0 CODEC(DoubleDelta, ZSTD(1)),
-                    value        Nullable(Float32) CODEC(Gorilla, ZSTD(1)),
-                    cdn_key      Nullable(String) CODEC(ZSTD(3)),
-                    text_data    Nullable(String) CODEC(ZSTD(3)),
-                    inserted_at  DateTime64(3) DEFAULT now64(3) CODEC(DoubleDelta, ZSTD(1)),
-                    INDEX idx_inserted_at inserted_at TYPE minmax GRANULARITY 1,
-                    INDEX idx_cdn_key cdn_key TYPE minmax GRANULARITY 1
-                ) ENGINE = ReplacingMergeTree(inserted_at)
-                ORDER BY (project_id, run_id, metric_name, tag, step)
-                PARTITION BY project_id
-                SETTINGS index_granularity = 8192",
-            )
-            .execute()
-            .await?;
+        self.ensure_table(METRICS_TABLE, METRICS_DEFINITION).await?;
 
         // The series cache's incremental reads filter on inserted_at; the
         // minmax skip index is what lets them skip the granules of already-
@@ -801,10 +766,26 @@ impl ChClient {
         Ok(())
     }
 
-    async fn ensure_rich_metrics_schema(&self) -> Result<()> {
+    /// Creates `table` from `definition` (what its CREATE says after the name) unless it exists, then gives it [`DURABLE_PART_SETTINGS`] before anything writes to it. An identical `MODIFY SETTING` only rewrites the table's metadata, so every boot applies it and tables created before it get it too.
+    async fn ensure_table(&self, table: &str, definition: &str) -> Result<()> {
         self.client
-            .query(
-                "CREATE TABLE IF NOT EXISTS mkdb2.rich_metrics (
+            .query(&format!("CREATE TABLE IF NOT EXISTS {table} {definition}"))
+            .execute()
+            .await
+            .with_context(|| format!("creating {table}"))?;
+        self.client
+            .query(&format!(
+                "ALTER TABLE {table} MODIFY SETTING {DURABLE_PART_SETTINGS}"
+            ))
+            .execute()
+            .await
+            .with_context(|| format!("making {table} fsync its parts"))
+    }
+
+    async fn ensure_rich_metrics_schema(&self) -> Result<()> {
+        self.ensure_table(
+            RICH_METRICS_TABLE,
+            "(
                     project_id      LowCardinality(String),
                     run_id          LowCardinality(String),
                     metric_name     LowCardinality(String),
@@ -818,31 +799,41 @@ impl ChClient {
                 ORDER BY (project_id, run_id, metric_name, tag, step)
                 PARTITION BY project_id
                 SETTINGS index_granularity = 8192",
-            )
-            .execute()
-            .await?;
+        )
+        .await?;
 
+        let (columns, table) = self.schema_of(RICH_METRICS_TABLE).await?;
+        validate_rich_metrics_schema_shape(&columns, &table)
+    }
+
+    /// `table`'s columns and definition, for its shape check.
+    async fn schema_of(&self, table: &str) -> Result<(Vec<SchemaColumn>, SchemaTable)> {
+        let (database, name) = table.split_once('.').expect("table names are qualified");
         let columns = self
             .client
             .query(
                 "SELECT name, type AS column_type, default_kind, default_expression
                  FROM system.columns
-                 WHERE database = 'mkdb2' AND table = 'rich_metrics'",
+                 WHERE database = ? AND table = ?",
             )
+            .bind(database)
+            .bind(name)
             .fetch_all::<SchemaColumn>()
             .await
-            .context("reading mkdb2.rich_metrics columns")?;
-        let table = self
+            .with_context(|| format!("reading {table} columns"))?;
+        let definition = self
             .client
             .query(
                 "SELECT engine, engine_full, sorting_key, partition_key
                  FROM system.tables
-                 WHERE database = 'mkdb2' AND name = 'rich_metrics'",
+                 WHERE database = ? AND name = ?",
             )
+            .bind(database)
+            .bind(name)
             .fetch_one::<SchemaTable>()
             .await
-            .context("reading mkdb2.rich_metrics table definition")?;
-        validate_rich_metrics_schema_shape(&columns, &table)
+            .with_context(|| format!("reading {table} table definition"))?;
+        Ok((columns, definition))
     }
 
     async fn ensure_rich_metric_registry_outbox(&self) -> Result<()> {
@@ -926,26 +917,7 @@ impl ChClient {
     }
 
     async fn validate_metrics_schema(&self) -> Result<()> {
-        let columns = self
-            .client
-            .query(
-                "SELECT name, type AS column_type, default_kind, default_expression
-                 FROM system.columns
-                 WHERE database = 'mkdb2' AND table = 'metrics'",
-            )
-            .fetch_all::<SchemaColumn>()
-            .await
-            .context("reading final mkdb2.metrics schema")?;
-        let table = self
-            .client
-            .query(
-                "SELECT engine, engine_full, sorting_key, partition_key
-                 FROM system.tables
-                 WHERE database = 'mkdb2' AND name = 'metrics'",
-            )
-            .fetch_one::<SchemaTable>()
-            .await
-            .context("reading final mkdb2.metrics table definition")?;
+        let (columns, table) = self.schema_of(METRICS_TABLE).await?;
         validate_metrics_schema_shape(&columns, &table)
             .context("mkdb2.metrics schema validation failed after migrations")
     }
@@ -959,16 +931,17 @@ impl ChClient {
         target: &str,
         view: &str,
     ) -> Result<()> {
-        let table_ddl = format!(
-            "CREATE TABLE IF NOT EXISTS {target} (
+        self.ensure_table(
+            target,
+            "(
                 project_id   LowCardinality(String),
                 run_id       LowCardinality(String),
                 metric_name  LowCardinality(String),
                 metric_type  UInt8
             ) ENGINE = ReplacingMergeTree(metric_type)
-            ORDER BY (project_id, run_id, metric_name)"
-        );
-        self.client.query(&table_ddl).execute().await?;
+            ORDER BY (project_id, run_id, metric_name)",
+        )
+        .await?;
 
         // Keep the 1/2/3 precedence aligned with registry_reconcile's strict
         // decoder and PgStore::register_run_metrics's upgrade order.
@@ -1140,27 +1113,7 @@ impl ChClient {
         tracing::info!("Migrating mkdb2.metrics to tagged schema (adding tag to ORDER BY)");
 
         // Create new table with tag in the sort key
-        self.client
-            .query(
-                "CREATE TABLE IF NOT EXISTS mkdb2.metrics_v2 (
-                    project_id   LowCardinality(String),
-                    run_id       LowCardinality(String),
-                    metric_name  LowCardinality(String),
-                    tag          LowCardinality(String) DEFAULT '',
-                    step         Int64 CODEC(DoubleDelta, ZSTD(1)),
-                    timestamp_ms Int64 DEFAULT 0 CODEC(DoubleDelta, ZSTD(1)),
-                    value        Nullable(Float32) CODEC(Gorilla, ZSTD(1)),
-                    cdn_key      Nullable(String) CODEC(ZSTD(3)),
-                    text_data    Nullable(String) CODEC(ZSTD(3)),
-                    inserted_at  DateTime64(3) DEFAULT now64(3) CODEC(DoubleDelta, ZSTD(1)),
-                    INDEX idx_inserted_at inserted_at TYPE minmax GRANULARITY 1,
-                    INDEX idx_cdn_key cdn_key TYPE minmax GRANULARITY 1
-                ) ENGINE = ReplacingMergeTree(inserted_at)
-                ORDER BY (project_id, run_id, metric_name, tag, step)
-                PARTITION BY project_id
-                SETTINGS index_granularity = 8192",
-            )
-            .execute()
+        self.ensure_table("mkdb2.metrics_v2", METRICS_DEFINITION)
             .await?;
 
         // Copy existing data. Must match every column in metrics_v2 —
@@ -1692,7 +1645,7 @@ impl ChClient {
     }
 
     /// One chunk's statement. Each `IN` list is one bound array: the crate binds a `?` by scanning its statement for the first unbound one, so binding each ref's values separately takes time quadratic in the refs.
-    /// `use_skip_indexes_if_final = 0` keeps `idx_cdn_key` out of the FINAL read, where pruning by it could hide the newer row that supersedes a media row, and `max_query_size` is the size [`cdn_key_chunks`] cuts for. Both ride the request's URL, like [`COMPLETE_READ_SETTINGS`], so no profile or version changes them. A `SETTINGS` clause would not do: the crate sends SQL over 8 KiB as a POST with `readonly=1`, under which ClickHouse refuses a clause that changes a setting.
+    /// `max_query_size` is the size [`cdn_key_chunks`] cuts for. It rides the request's URL, like [`COMPLETE_READ_SETTINGS`] (whose `use_skip_indexes_if_final = 0` keeps `idx_cdn_key` out of this FINAL read), so no profile or version changes it. A `SETTINGS` clause would not do: the crate sends SQL over 8 KiB as a POST with `readonly=1`, under which ClickHouse refuses a clause that changes a setting.
     fn cdn_keys_query(
         &self,
         refs: &[&(String, String, String)],
@@ -1728,7 +1681,6 @@ impl ChClient {
             .bind(refs)
             .bind(step_min)
             .bind(step_max)
-            .with_option("use_skip_indexes_if_final", "0")
             .with_option("max_query_size", MAX_QUERY_BYTES.to_string())
     }
 
@@ -1975,74 +1927,66 @@ impl ChClient {
     /// The collector's tables. `cdn_acks` holds dedup acks for twice the grace, so the grace can grow without an ALTER; `''` rows never expire: the newest is the log's start time, which delete mode waits on, and boot writes one only if none exists.
     pub async fn ensure_cdn_gc_schema(&self, grace_days: u64, now: u32) -> Result<()> {
         let ttl_days = 2 * grace_days;
-        self.client
-            .query(&format!(
-                "CREATE TABLE IF NOT EXISTS {CDN_ACKS_TABLE} (
+        self.ensure_table(
+            CDN_ACKS_TABLE,
+            &format!(
+                "(
                     key      String,
                     acked_at DateTime
                 ) ENGINE = ReplacingMergeTree(acked_at)
                 ORDER BY key
                 TTL acked_at + INTERVAL {ttl_days} DAY DELETE WHERE key != ''"
-            ))
-            .execute()
-            .await
-            .context("creating the CDN ack log")?;
+            ),
+        )
+        .await?;
         if self.cdn_ack_log_start().await?.is_none() {
             self.record_cdn_ack("", now).await?;
         }
         // One row per parsed root and links version, holding all its children (empty for a leaf). Keys are content addresses, so a root is fetched again only under a new links version. The version is in the sort key so rows of different versions never collapse into each other: an image rolled back across a bump must still find its own.
-        self.client
-            .query(&format!(
-                "CREATE TABLE IF NOT EXISTS {CDN_MANIFEST_CHILDREN_TABLE} (
-                    parent        String,
-                    links_version UInt32,
-                    children      Array(String)
-                ) ENGINE = ReplacingMergeTree
-                ORDER BY (parent, links_version)"
-            ))
-            .execute()
-            .await
-            .context("creating the CDN manifest-children cache")?;
+        self.ensure_table(
+            CDN_MANIFEST_CHILDREN_TABLE,
+            "(
+                parent        String,
+                links_version UInt32,
+                children      Array(String)
+            ) ENGINE = ReplacingMergeTree
+            ORDER BY (parent, links_version)",
+        )
+        .await?;
         // Per-pass working set, truncated at each pass start. `kind` is `inventory` (the bucket listing), `ref` (referenced keys), `indexed_ref` (the indexed scan's, while its index is checked), `unparsed` (roots awaiting a manifest parse), `candidate` (deletable keys), or `approved` (the candidates an approved question named).
-        self.client
-            .query(&format!(
-                "CREATE TABLE IF NOT EXISTS {CDN_GC_SCRATCH_TABLE} (
-                    kind    LowCardinality(String),
-                    key     String,
-                    size    UInt64,
-                    created DateTime
-                ) ENGINE = MergeTree
-                ORDER BY (kind, key)"
-            ))
-            .execute()
-            .await
-            .context("creating the CDN collector's scratch table")?;
+        self.ensure_table(
+            CDN_GC_SCRATCH_TABLE,
+            "(
+                kind    LowCardinality(String),
+                key     String,
+                size    UInt64,
+                created DateTime
+            ) ENGINE = MergeTree
+            ORDER BY (kind, key)",
+        )
+        .await?;
         // Root-scan fingerprints (`cdn_gc_index_fingerprint`) under which a check passed (`Collector::check_index`).
-        self.client
-            .query(&format!(
-                "CREATE TABLE IF NOT EXISTS {CDN_GC_INDEX_CHECKS_TABLE} (
-                    fingerprint String,
-                    checked_at  DateTime
-                ) ENGINE = ReplacingMergeTree(checked_at)
-                ORDER BY fingerprint"
-            ))
-            .execute()
-            .await
-            .context("creating the CDN collector's index checks")?;
+        self.ensure_table(
+            CDN_GC_INDEX_CHECKS_TABLE,
+            "(
+                fingerprint String,
+                checked_at  DateTime
+            ) ENGINE = ReplacingMergeTree(checked_at)
+            ORDER BY fingerprint",
+        )
+        .await?;
         // The local question over the ceiling, at most one row (`ChClient::cdn_gc_ask`): its candidates when asked, kept until Keep or, after Delete, its pass withdraws it.
-        self.client
-            .query(&format!(
-                "CREATE TABLE IF NOT EXISTS {CDN_GC_QUESTION_TABLE} (
-                    id      UInt64,
-                    keys    Array(String),
-                    bytes   UInt64,
-                    ceiling UInt64
-                ) ENGINE = MergeTree
-                ORDER BY tuple()"
-            ))
-            .execute()
-            .await
-            .context("creating the CDN collector's question")?;
+        self.ensure_table(
+            CDN_GC_QUESTION_TABLE,
+            "(
+                id      UInt64,
+                keys    Array(String),
+                bytes   UInt64,
+                ceiling UInt64
+            ) ENGINE = MergeTree
+            ORDER BY tuple()",
+        )
+        .await?;
         Ok(())
     }
 
@@ -2430,8 +2374,8 @@ impl ChClient {
     }
 }
 
-/// Every reader takes a result as complete and current, so no server profile may shorten one or answer from an older snapshot: the caches would store a partial series as whole, under a watermark above the missing rows, and the CDN collector would delete reachable objects. Every overflow mode throws instead of `break`, `limit` and `offset` are 0, and the query cache is off (ClickHouse's defaults). Every client carries these (`ChClient::configured`).
-const COMPLETE_READ_SETTINGS: [(&str, &str); 14] = [
+/// Every reader takes a result as complete and current, so no server profile may shorten one or answer from an older snapshot: the caches would store a partial series as whole, under a watermark above the missing rows, and the CDN collector would delete reachable objects. Every overflow mode throws instead of `break`, `limit` and `offset` are 0, and the query cache, the query condition cache and skip indexes under FINAL are off: 25.3's defaults, though newer ClickHouse turns the last two on. Every client carries these (`ChClient::configured`).
+const COMPLETE_READ_SETTINGS: [(&str, &str); 16] = [
     ("read_overflow_mode", "throw"),
     ("read_overflow_mode_leaf", "throw"),
     ("set_overflow_mode", "throw"),
@@ -2446,6 +2390,10 @@ const COMPLETE_READ_SETTINGS: [(&str, &str); 14] = [
     ("limit", "0"),
     ("offset", "0"),
     ("use_query_cache", "0"),
+    // New in 25.3, so an older server fails every statement (self-hosting.md states the minimum); on by default from 25.4. It skips granules on an earlier query's say-so, which the collector's index check couldn't see, and ClickHouse keeps fixing wrong results in it (several in 26.9–26.12 alone).
+    ("use_query_condition_cache", "0"),
+    // Off on 25.3, on by default from 25.6 (with an exact mode). Pruning by a skip index under FINAL can hide the newer row that supersedes an older one, as `idx_cdn_key` can in `cdn_keys_query`.
+    ("use_skip_indexes_if_final", "0"),
 ];
 
 /// ClickHouse's default `max_query_size`: it refuses longer SQL (Code 62). QueryCdnKeys pins it per query.
@@ -2488,13 +2436,11 @@ fn escaped_len(text: &str) -> usize {
 }
 
 /// The GC's heavy statements, on top of [`COMPLETE_READ_SETTINGS`]: a memory cap fails the statement rather than the server (a ClickHouse OOM takes concurrent ingest with it), and two threads keep full scans off the dashboards' cores. The scratch table's sort key would make each `IN` set be built twice, once more for index analysis that prunes nothing here, which doubles set memory. Sync inserts: scratch batches are large, one part each.
-const CDN_GC_SETTINGS: [(&str, &str); 5] = [
+const CDN_GC_SETTINGS: [(&str, &str); 4] = [
     ("use_index_for_in_with_subqueries", "0"),
     ("async_insert", "0"),
     ("max_memory_usage", "4294967296"), // 4 GiB
     ("max_threads", "2"),
-    // New in 25.3, so an older server fails every GC statement (self-hosting.md states the minimum); on by default from 25.4. It skips granules on an earlier query's say-so, which a check of the index couldn't see.
-    ("use_query_condition_cache", "0"),
 ];
 
 /// The CDN collector's referenced-roots SELECT; its `?`s are the scratch kind and the hosted key pattern. `idx_cdn_key` limits its metrics half to granules holding a non-NULL `cdn_key`, and ClickHouse reads a part without the index whole, so the key set should be the same with or without it; the collector trusts that only once it has checked it (`Collector::check_index`). Deliberately no `force_data_skipping_indices`: ClickHouse 25.3 accepts it while no part has the index materialized, so it cannot catch the unmaterialized case, and it fails the statement once the index is missing from the table definition, which would block every pass over an optimization.
@@ -3105,6 +3051,8 @@ mod schema_tests {
             ("async_insert_max_data_size", max_data_size.as_str()),
             ("materialized_views_ignore_errors", "0"),
             ("use_query_cache", "0"),
+            ("use_query_condition_cache", "0"),
+            ("use_skip_indexes_if_final", "0"),
         ];
         for (name, value) in pinned.into_iter().chain(COMPLETE_READ_SETTINGS) {
             let pair = format!("{name}={value}");
@@ -3200,6 +3148,7 @@ mod schema_tests {
             val: 1,
         }]));
         let create = mock.add(::clickhouse::test::handlers::record_ddl());
+        let durable = mock.add(::clickhouse::test::handlers::record_ddl());
         let copy = mock.add(::clickhouse::test::handlers::record_ddl());
         let rename = mock.add(::clickhouse::test::handlers::record_ddl());
         let drop_old = mock.add(::clickhouse::test::handlers::record_ddl());
@@ -3208,6 +3157,11 @@ mod schema_tests {
         client.migrate_to_tagged_schema().await.unwrap();
 
         assert!(create.query().await.contains("CREATE TABLE IF NOT EXISTS"));
+        // The copy writes only once the new table fsyncs its parts.
+        assert_eq!(
+            durable.query().await,
+            format!("ALTER TABLE mkdb2.metrics_v2 MODIFY SETTING {EXPECTED_DURABLE_PART_SETTINGS}")
+        );
         let copy_query = copy.query().await;
         assert!(copy_query.contains("metric_name, tag,"));
         assert!(!copy_query.contains("'' AS tag"));
@@ -3491,6 +3445,77 @@ mod registry_outbox_tests {
             .query(&format!("DROP DATABASE IF EXISTS {database} SYNC"))
             .execute()
             .await?;
+        Ok(())
+    }
+
+    /// Every table a booted server has fsyncs its parts ([`DURABLE_PART_SETTINGS`]), including after a boot over tables that lack the settings, as tables created before them do.
+    #[tokio::test]
+    #[ignore = "requires KYMO_LIVE_TEST_CLICKHOUSE_URL"]
+    async fn live_boot_makes_every_table_fsync_its_parts() -> Result<()> {
+        let _suite_guard = crate::pg::live_database_suite_gate().lock().await;
+        let url = crate::pg::live_test_url("KYMO_LIVE_TEST_CLICKHOUSE_URL")?;
+        let ch = ChClient::new(&url)?;
+        let settings: Vec<&str> = EXPECTED_DURABLE_PART_SETTINGS.split(", ").collect();
+        let names: Vec<&str> = settings
+            .iter()
+            .map(|s| s.split(" = ").next().unwrap())
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as u32;
+        // 30 days: the collector's grace, as `cdn_gc::start` passes it.
+        let boot = || async {
+            ch.ensure_schema().await?;
+            ch.ensure_cdn_gc_schema(30, now).await
+        };
+        // Every MergeTree table in mkdb2 with its `engine_full`, so one created without `ChClient::ensure_table` counts too; kymo creates 8.
+        let tables = async || -> Result<Vec<(String, String)>> {
+            let tables = ch
+                .client
+                .query(
+                    "SELECT name, engine_full FROM system.tables
+                     WHERE database = 'mkdb2' AND engine LIKE '%MergeTree'",
+                )
+                .fetch_all::<(String, String)>()
+                .await?;
+            anyhow::ensure!(tables.len() >= 8, "mkdb2 holds only {tables:?}");
+            Ok(tables)
+        };
+        // Whole `name = value` entries of the SETTINGS clause, so `= 1` can't match `= 1000000`.
+        let entries = |engine: &str| -> Vec<String> {
+            engine
+                .split_once(" SETTINGS ")
+                .map(|(_, list)| list.split(", ").map(str::to_owned).collect())
+                .unwrap_or_default()
+        };
+        let durable = |engine: &str| {
+            let entries = entries(engine);
+            settings.iter().all(|s| entries.iter().any(|e| e == s))
+        };
+
+        boot().await?;
+        for (table, engine) in tables().await? {
+            anyhow::ensure!(durable(&engine), "{table} after the first boot: {engine}");
+            ch.client
+                .query(&format!(
+                    "ALTER TABLE mkdb2.{table} RESET SETTING {}",
+                    names.join(", ")
+                ))
+                .execute()
+                .await?;
+        }
+        for (table, engine) in tables().await? {
+            anyhow::ensure!(
+                entries(&engine)
+                    .iter()
+                    .all(|e| !names.iter().any(|n| e.starts_with(&format!("{n} = ")))),
+                "{table} kept a setting through RESET: {engine}"
+            );
+        }
+        boot().await?;
+        for (table, engine) in tables().await? {
+            anyhow::ensure!(durable(&engine), "{table} after the second boot: {engine}");
+        }
         Ok(())
     }
 }
