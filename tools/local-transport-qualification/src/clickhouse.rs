@@ -191,7 +191,10 @@ fn pinned_client_for_url(
     let hyper = HyperClient::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(2))
         .build(connector);
-    let mut client = Client::with_http_client(hyper).with_url(url);
+    // The LZ4 pin of kymo-server's `ChClient::configured`.
+    let mut client = Client::with_http_client(hyper)
+        .with_url(url)
+        .with_option("network_compression_method", "LZ4");
     if let Some((user, password)) = credentials {
         client = client.with_user(user).with_password(password);
     }
@@ -199,7 +202,9 @@ fn pinned_client_for_url(
 }
 
 fn plaintext_client(port: u16, credentials: Option<(&str, &str)>) -> Client {
-    let mut client = Client::default().with_url(format!("http://localhost:{port}"));
+    let mut client = Client::default()
+        .with_url(format!("http://localhost:{port}"))
+        .with_option("network_compression_method", "LZ4");
     if let Some((user, password)) = credentials {
         client = client.with_user(user).with_password(password);
     }

@@ -623,7 +623,9 @@ impl ChClient {
             .with_option(
                 "async_insert_max_data_size",
                 ASYNC_INSERT_MAX_DATA_SIZE_BYTES.to_string(),
-            );
+            )
+            // The crate decodes only LZ4, and from 26.9 ClickHouse compresses `compress=1` responses with ZSTD by default.
+            .with_option("network_compression_method", "LZ4");
         let client = COMPLETE_READ_SETTINGS
             .into_iter()
             .fold(client, |client, (name, value)| {
@@ -3050,6 +3052,7 @@ mod schema_tests {
             ("wait_for_async_insert", "1"),
             ("async_insert_max_data_size", max_data_size.as_str()),
             ("materialized_views_ignore_errors", "0"),
+            ("network_compression_method", "LZ4"),
             ("use_query_cache", "0"),
             ("use_query_condition_cache", "0"),
             ("use_skip_indexes_if_final", "0"),
@@ -3516,6 +3519,58 @@ mod registry_outbox_tests {
         for (table, engine) in tables().await? {
             anyhow::ensure!(durable(&engine), "{table} after the second boot: {engine}");
         }
+        Ok(())
+    }
+
+    /// Through a client that asks for compressed responses, as non-test builds do (`test-util` makes this build's default none): rows decode, an error after rows have streamed fails the read rather than ending it, and an immediate error's message comes through.
+    #[tokio::test]
+    #[ignore = "requires KYMO_LIVE_TEST_CLICKHOUSE_URL"]
+    async fn live_compressed_responses_decode_rows_and_errors() -> Result<()> {
+        let _suite_guard = crate::pg::live_database_suite_gate().lock().await;
+        let url = crate::pg::live_test_url("KYMO_LIVE_TEST_CLICKHOUSE_URL")?;
+        let client = ChClient::new(&url)?
+            .client
+            .with_compression(clickhouse::Compression::Lz4);
+
+        let rows = client
+            .query("SELECT number, toString(number) FROM numbers(200000) ORDER BY number")
+            .fetch_all::<(u64, String)>()
+            .await?;
+        anyhow::ensure!(
+            rows.len() == 200_000
+                && rows
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (n, s))| *n == i as u64 && *s == i.to_string()),
+            "compressed rows decoded wrong: {} rows",
+            rows.len()
+        );
+
+        let mut late = client
+            .query(
+                "SELECT number FROM numbers(2000000) WHERE throwIf(number = 1500000) = 0
+                 SETTINGS max_threads = 1",
+            )
+            .fetch::<u64>()?;
+        anyhow::ensure!(
+            late.next().await?.is_some(),
+            "no rows before the late error"
+        );
+        while let Ok(row) = late.next().await {
+            anyhow::ensure!(row.is_some(), "a late error ended the read as if complete");
+        }
+
+        let error = client
+            .query("SELECT throwIf(1)")
+            .fetch_all::<u8>()
+            .await
+            .expect_err("throwIf(1) must fail");
+        anyhow::ensure!(
+            error
+                .to_string()
+                .contains("FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"),
+            "the error's message did not come through: {error}"
+        );
         Ok(())
     }
 }
