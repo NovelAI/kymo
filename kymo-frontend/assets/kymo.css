@@ -155,7 +155,7 @@ input[type="range"]:focus::-moz-range-thumb {
 :where(a, button, input, video, audio):focus-visible { outline-offset: 1px; }
 /* :focus, since Firefox doesn't count a mouse click on a select as :focus-visible. */
 :where(select, input:not([type="checkbox"], [type="range"], [type="color"])):focus { outline: 1px solid var(--text-headings); outline-offset: -1px; }
-.project-row, .run-details-link, .run-overflow-trigger, .run-overflow-menu button, .metric-rect button, .field-reset-dot { outline-offset: -2px; }
+.project-row, .run-details-link, .run-overflow-trigger, .run-kept-clear, .run-overflow-menu button, .metric-rect button, .field-reset-dot { outline-offset: -2px; }
 /* Focused only by script. */
 [tabindex="-1"] { outline: none; }
 
@@ -363,28 +363,45 @@ input::placeholder { color: var(--text-placeholder); }
 .options-panel-resize { left: 0; }
 .sidebar-resize:hover, .options-panel-resize:hover { background: var(--bg3); }
 
-.sidebar-meta { font-size: var(--font-size-11); color: var(--text-disabled); }
+.sidebar-meta { font-size: var(--font-size-11); color: var(--text-disabled); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: end; }
 
 .sidebar-actions {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
     padding: 0.2667rem var(--spacing-md);
     gap: 0.2667rem;
     border-bottom: 1px solid var(--bg3);
 }
-.sidebar-actions > .btn-link { min-height: 1.6rem; }
-
-.sidebar-actions-end {
-    display: flex;
+.sidebar-actions > .btn-link { min-height: 1.6rem; text-align: start; }
+/* A marker click or drag and the header's action leave the header's size alone, so the rows stay under the pointer. The label and the count each share a grid cell with a hidden twin (data-width: the label's other wording, the widest count), so the cell fits whichever is larger, wrapped or not; while a run is kept outside bulk mode, .sidebar-kept-slot holds the padlock's place. */
+.sidebar-actions [data-width] {
+    display: inline-grid;
     align-items: center;
-    gap: 0.2667rem;
-    flex-shrink: 0;
+}
+.sidebar-actions [data-width] > *,
+.sidebar-actions [data-width]::after {
+    grid-area: 1 / 1;
+}
+.sidebar-actions [data-width]::after {
+    content: attr(data-width);
+    visibility: hidden;
 }
 
-.sidebar-trash-trigger,
-.sidebar-trash-cancel {
+/* At the right of its line, its own on a wrapped header (so the padlock's empty place sits in the free space); alone on its line and still too wide (the narrowest sidebar, large text, a long count), it wraps its own items rather than pushing Trash out of the sidebar. */
+.sidebar-actions-end {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.2667rem;
+    min-width: 0;
+    margin-left: auto;
+}
+
+:where(.sidebar-actions-end) .icon-button,
+.sidebar-kept-slot {
+    flex: none;
     width: 1.6rem;
     height: 1.6rem;
     font-size: var(--font-size-14);
@@ -432,8 +449,7 @@ input::placeholder { color: var(--text-placeholder); }
 /* Offscreen rows skip style, layout and paint, which dominate a large project's run list. */
 /* Containment would clip the hovered row's name pop-out (and trap its fixed position) and a focused control's ring, so hovered and focused rows stay uncontained. */
 .sidebar-run:not(:hover, :focus-within) { content-visibility: auto; contain-intrinsic-size: auto 1lh; }
-/* Hover, or chart hover mirrored into the run list (toggled by
-   __kymo_setHl): same look either way. */
+/* Hover, or chart hover or the kept run mirrored into the run list (toggled by highlight.js): same look either way. */
 .sidebar-run:hover, .sidebar-run-hl, .sidebar-run:focus-visible { --row-bg: var(--bg2); }
 .sidebar-run.sidebar-run-trash-selected { --row-bg: var(--bg3); }
 .sidebar-run-hl .run-name-host { color: var(--text-headings); }
@@ -459,6 +475,17 @@ input::placeholder { color: var(--text-placeholder); }
     align-self: stretch;
 }
 .run-details-link:hover .run-name-host { color: var(--text-headings); }
+/* A narrow kept row keeps at least a line of its link (status and the start of the name); the padlock gives way past the row's edge, under the ⋯ (whose menu still clears it), and the row clips it, so the list never scrolls sideways (the name's pop-out is fixed, so it isn't clipped). Limit: at 10% of a 720px window at 24px text the padlock is clipped whole, a tab stop that shows nothing; the header's count overflows there already. */
+.sidebar-run:has(> .run-kept-clear) { grid-template-columns: auto minmax(1lh, 1fr) auto; overflow: clip; }
+/* The kept run's padlock, a button that clears it: the row's third column, left of where its ⋯ shows (the ⋯'s width and inset), so the name fades before both. It stacks as the ⋯ does (the rules below; a grid item takes z-index without position). */
+.run-kept-clear {
+    z-index: 60;
+    width: 1.6rem;
+    height: 1.6rem;
+    margin-right: calc(1.6rem + var(--spacing-xs));
+    background: var(--row-bg);
+    font-size: var(--font-size-14);
+}
 
 .run-overflow-trigger {
     /* Centred by auto margins, not a transform: Firefox resolves the row popovers' anchor() against the untransformed box. */
@@ -479,14 +506,18 @@ input::placeholder { color: var(--text-placeholder); }
 /* The expanded name paints above the button but lets the pointer through,
    so reaching the button's hit area can bring it above the text. */
 .run-overflow-trigger:hover,
-.run-overflow-trigger:focus-visible {
+.run-overflow-trigger:focus-visible,
+.run-kept-clear:hover,
+.run-kept-clear:focus-visible {
     z-index: 62;
 }
 @media (hover: none) {
     .run-overflow-trigger { opacity: 1; z-index: 62; }
+    .run-kept-clear { z-index: 62; }
 }
 /* While contextual help's notes show, so its note has dots to point at. */
 :root[data-kymo-help] .run-overflow-trigger { opacity: 1; z-index: 62; }
+:root[data-kymo-help] .run-kept-clear { z-index: 62; }
 
 /* Native label semantics: any click on the label toggles visibility, so its
    padding and stretched height ARE the enlarged hitbox. Split the original
@@ -1902,9 +1933,11 @@ input::placeholder { color: var(--text-placeholder); }
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning) 70%, transparent);
 }
 
+/* Sized in em like the 1em icons of the other items with a leading glyph, and centred in the same 1em, so it scales with them and their labels start in one column. */
 .run-menu-color-swatch {
-    width: 9px;
-    height: 9px;
+    width: 0.75em;
+    height: 0.75em;
+    margin-inline: 0.125em;
     border: 1px solid color-mix(in srgb, currentColor 55%, transparent);
     border-radius: 50%;
     flex-shrink: 0;
@@ -1932,7 +1965,8 @@ input::placeholder { color: var(--text-placeholder); }
     width: 100%;
     display: flex;
     align-items: center;
-    gap: var(--spacing-sm);
+    /* Icons sit close to their labels; a warning keeps its line's gap. */
+    gap: var(--spacing-sm) var(--spacing-xs);
     padding: 6px var(--spacing-sm);
     color: var(--text-main);
     font-size: var(--font-size-12);

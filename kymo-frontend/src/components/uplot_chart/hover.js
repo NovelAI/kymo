@@ -24,6 +24,8 @@ function updateHover(u){
   // Each series keeps its exact-column sample when present; its fallback uses the nearest sampled data x, including non-finite markers. The lookup cache expires with u.data.
   let pointIndex=u.data.__kymo_pointIndex||(u.data.__kymo_pointIndex=createHoverPointLookup(u.data,lineBase,nanBase,nanCols));
   let vals=[],idxs=[],hot=-1,hotD=1e9;
+  // While a run is kept (highlight.js), only its series compete for the dot, or its name group's with the same-name setting.
+  let keptMatch=window.__kymo_keptMatch;
   // Markers sit markR+markGap CSS px inside their border (bottom, or top for +∞) — the cursor-space mirror of the draw hook's device-px placement.
   let ph=u.bbox.height/devicePixelRatio,markerYT=markR+markGap,markerY=ph-markerYT,sy=u.scales.y;
   if(isSrc||!hit)for(let i=0;i<labels.length;i++){
@@ -32,7 +34,7 @@ function updateHover(u){
     let v=pi>=0?u.data[lineBase+i][pi]:null;
     vals.push(v);
     // Borrowed points add readouts; only the hovered column drives highlighting.
-    if(isSrc&&pi===idx){
+    if(isSrc&&pi===idx&&(!keptMatch||keptMatch(runIds[i],runNames[i]))){
       // A marker-only sample, or a below-scale value on log y, is measured at its slot's hollow marker when the slot has one, so the run stays selectable; every other value is measured where uPlot puts it.
       let nk=v==null||sy.distr===3&&v<sy.min&&nanCols>0?u.data[nanBase+i][pi]:0;
       let py=nk?(nk===2?markerYT:markerY):u.valToPos(v,'y');

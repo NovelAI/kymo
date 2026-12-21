@@ -12,7 +12,16 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect, sync_playwright
 
 from fences_common import encode_response, render_turn, request_frame
-from text_scroll_fences import METRICS, Fixture, PRIMARY, PROJECT, RUNS, pb
+from text_scroll_fences import (
+    LOGS_PATCH,
+    METRICS,
+    Fixture,
+    PRIMARY,
+    PROJECT,
+    RUNS,
+    pb,
+    seed_storage,
+)
 from user_settings_fences import options_panel, panel_body
 
 
@@ -58,7 +67,11 @@ class CreationFixture(Fixture):
                         run_id=ref.run_id,
                         seg_starts=[0],
                         seg_lens=[100],
-                        values=[float(i * 7 % 13) for i in range(100)],
+                        # Each run 20 above the one before, so highlight_fences.py can tell their samples apart.
+                        values=[
+                            float(i * 7 % 13 + 20 * RUNS.index(ref.run_id))
+                            for i in range(100)
+                        ],
                     )
                     for ref in refs
                 ],
@@ -499,44 +512,19 @@ def chart_press_while_naming(page, fixture):
         raise AssertionError("the drag zoomed nothing")
 
 
+def seed_once(page, logs_patch: dict) -> None:
+    """Every run shown and the log section's settings, seeded once per tab: a reload reads what the app saved."""
+    storage = seed_storage(logs_patch)
+    page.add_init_script(f"""if (!sessionStorage.seeded) {{
+        for (const [key, value] of Object.entries({json.dumps(storage)})) localStorage.setItem(key, value);
+        sessionStorage.seeded = 'yes';
+    }}""")
+
+
 def checks(page, url):
     fixture = CreationFixture()
-    page.route_web_socket(
-        re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)"), fixture.connect
-    )
-    page.route(
-        "**/alerts",
-        lambda route: route.fulfill(content_type="application/json", body="[]"),
-    )
-    # dx's development shell may inject an external Inter stylesheet. The dashboard itself uses bundled fonts; keep startup independent of Google.
-    page.route(
-        "https://fonts.googleapis.com/**",
-        lambda route: route.fulfill(content_type="text/css", body=""),
-    )
-    storage = {
-        f"kymo_selected_runs_v2_{PROJECT}": json.dumps(RUNS),
-        STORAGE_KEY: json.dumps(
-            {
-                "format_version": 1,
-                "section_overrides": [
-                    {
-                        "key": "logs",
-                        "patch": {
-                            "collapsed": False,
-                            "priority": 100,
-                            "max_columns": 2,
-                            "rows_per_page": 0,
-                            "chart_height": 280,
-                        },
-                    }
-                ],
-            }
-        ),
-    }
-    page.add_init_script(f"""if (!sessionStorage.creationSeeded) {{
-        for (const [key, value] of Object.entries({json.dumps(storage)})) localStorage.setItem(key, value);
-        sessionStorage.creationSeeded = 'yes';
-    }}""")
+    fixture.serve(page)
+    seed_once(page, LOGS_PATCH)
     add_section = page.get_by_title("Add a section", exact=True)
     name = page.get_by_role("textbox", name="Section name", exact=True)
     panel = options_panel(page, "Chart settings")

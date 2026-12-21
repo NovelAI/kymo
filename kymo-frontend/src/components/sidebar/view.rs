@@ -1,5 +1,7 @@
 use super::*;
-use crate::util::{focus_on_mount, is_app_escape, TOP_LAYER_SELECTOR};
+use crate::util::{
+    focus_is_within, focus_later, focus_on_mount, is_app_escape, TOP_LAYER_SELECTOR,
+};
 use dioxus::core::{current_scope_id, Runtime};
 
 /// A run's liveness glyph: shape tells the kind of state, CSS color its severity.
@@ -92,8 +94,25 @@ pub fn Sidebar() -> Element {
     };
     let sidebar_pick_bridge = crate::util::js_bridge::use_bridge("sidebar_pick");
 
+    // Equal targets notify no one, so a run-list refresh that leaves the kept run's id and name alone doesn't call keepHl again.
+    let kept_target = use_memo(move || {
+        let kept = state.kept_run.read();
+        kept_highlight(kept.as_deref()?, &state.runs.read())
+    });
+    use_effect(move || {
+        let args = kept_target.read().as_ref().map_or_else(
+            || "null".to_string(),
+            |(run_id, name)| format!("{},{}", js_string(run_id), js_string(name)),
+        );
+        let _ = js_sys::eval(&format!("window.__kymo_keepHl({args})"));
+    });
+    // A run page or leaving the project unmounts the run list, which fires no mouseleave, but highlight.js is the window's: release the kept run and any hover its rows left. A chart under the pointer may take the hover back until its own teardown.
+    use_drop(|| {
+        let _ = js_sys::eval("window.__kymo_keepHl(null)");
+    });
+
     // Filtering and run updates replace rows; Trash mode changes their classes.
-    // Reapply JS hover classes after those Dioxus renders.
+    // Reapply highlight.js's classes after those Dioxus renders.
     use_effect(move || {
         let _ = filter.read();
         let _ = state.runs.read();
@@ -231,12 +250,29 @@ pub fn Sidebar() -> Element {
         focus_run_overflow_trigger(orphan.ordinal);
     }
     let selected = state.selected_runs.read();
+    let kept_run = state.kept_run.read();
+    let kept_id = kept_run.as_deref();
     let pending_count = pending_trash.len();
     let active_selected_count = if in_trash_mode {
         pending_count
     } else {
         selected.len()
     };
+    let header_padlock_label =
+        header_kept_run(kept_id, filtered_run_ids, &selected, &runs).map(|run| {
+            format!(
+                "{} on {}",
+                crate::help::CLEAR_KEPT_HIGHLIGHT,
+                sidebar_run_label(run, show_run_ordinals)
+            )
+        });
+    let (select_all, clear_all) = selection_action_labels(in_trash_mode, !filter.read().is_empty());
+    let (action_label, action_twin) = if active_selected_count == 0 {
+        (select_all, clear_all)
+    } else {
+        (clear_all, select_all)
+    };
+    let bulk_move_pending = in_trash_mode && *trash_busy.read();
     let action_feedback_text = action_feedback.read().clone();
     let trash_feedback_text = trash_feedback.read().clone();
     let toast_text = if in_trash_mode {
@@ -259,7 +295,7 @@ pub fn Sidebar() -> Element {
     rsx! {
         // util/width_drag.js sizes this box with an inline flex-basis mid-drag, so Dioxus must never set a style on it.
         div {
-            class: if in_trash_mode && *trash_busy.read() {
+            class: if bulk_move_pending {
                 "sidebar sidebar-trash-mode sidebar-trash-busy"
             } else if in_trash_mode {
                 "sidebar sidebar-trash-mode"
@@ -270,8 +306,9 @@ pub fn Sidebar() -> Element {
             div { class: "sidebar-actions",
                 button {
                     class: "btn-link",
-                    disabled: (active_selected_count == 0 && filtered_run_ids.is_empty())
-                        || (in_trash_mode && *trash_busy.read()),
+                    disabled: (active_selected_count == 0 && filtered_run_ids.is_empty()) || bulk_move_pending,
+                    // The label a click flips to holds the button's size (kymo.css, `[data-width]`).
+                    "data-width": action_twin,
                     onmousedown: primary(move |_| {
                         set_if_changed(paint, None);
                         let listed_run_ids = &listed.read().run_ids;
@@ -283,15 +320,35 @@ pub fn Sidebar() -> Element {
                             all_or_none_selection(&mut state.selected_runs.write(), listed_run_ids);
                         }
                     }),
-                    {selection_action_label(active_selected_count, !filter.read().is_empty(), in_trash_mode)}
+                    span { "{action_label}" }
                 }
                 div { class: "sidebar-actions-end",
+                    if let Some(label) = header_padlock_label {
+                        button {
+                            id: "sidebar-kept-clear",
+                            // icon-button first: help shows one note for both padlocks (a family is its text and first class).
+                            class: "icon-button sidebar-kept-clear",
+                            // The note stays generic; the title and accessible name include the run's name, as the header stands apart from its row.
+                            title: "{label}",
+                            aria_label: "{label}",
+                            "data-help": crate::help::CLEAR_KEPT_HIGHLIGHT,
+                            // Disabled with its focus heir, the run filter.
+                            disabled: bulk_move_pending,
+                            onmousedown: primary(move |e| clear_kept(e, state.kept_run, paint, "sidebar-filter")),
+                            LockIcon {}
+                        }
+                    } else if kept_id.is_some() && !in_trash_mode {
+                        // The padlock's place, held while a run is kept, so a marker click that hides or shows the kept run leaves the header's size alone. A bulk-mode click picks runs and leaves the markers alone, so bulk mode holds no place.
+                        span { class: "sidebar-kept-slot" }
+                    }
                     span {
                         class: "sidebar-meta",
                         "data-help": if in_trash_mode { crate::help::COUNTER_TRASH } else { crate::help::COUNTER_SHOWN },
+                        // The widest count holds the count's size (kymo.css, `[data-width]`).
+                        "data-width": "{runs.len()}/{runs.len()}",
                         aria_live: "polite",
                         aria_atomic: "true",
-                        "{active_selected_count}/{runs.len()}"
+                        span { "{active_selected_count}/{runs.len()}" }
                     }
                     if in_trash_mode {
                         button {
@@ -331,11 +388,12 @@ pub fn Sidebar() -> Element {
 
             div { class: "sidebar-filter-row",
                 input {
+                    id: "sidebar-filter",
                     class: "sidebar-filter",
                     "data-help": crate::help::RUN_FILTER,
                     "data-help-within": ":focus",
                     placeholder: "Filter runs",
-                    disabled: in_trash_mode && *trash_busy.read(),
+                    disabled: bulk_move_pending,
                     value: "{filter}",
                     oninput: move |e: Event<FormData>| {
                         set_if_changed(paint, None);
@@ -362,6 +420,7 @@ pub fn Sidebar() -> Element {
                         run: run.clone(),
                         is_selected: selected.contains(&run.run_id),
                         is_pending_trash: pending_trash.contains(&run.run_id),
+                        is_kept: kept_id == Some(run.run_id.as_str()),
                         in_trash_mode,
                         show_run_ordinals,
                         renaming: active_rename.as_ref().filter(|target| target.run_id == run.run_id).cloned(),
@@ -486,6 +545,24 @@ impl RowContext {
     }
 }
 
+/// A padlock's press clears the keep and ends any drag, as the header's padlock or its place leaving can rewrap the header under the held pointer. Focus on either padlock (a keyboard press, usually) would go with the removed buttons, so it moves to `heir`; focus anywhere else stays where it was.
+fn clear_kept(
+    e: Event<MouseData>,
+    mut kept_run: Signal<Option<String>>,
+    paint: Signal<Option<SelectionPaint>>,
+    heir: &str,
+) {
+    e.prevent_default();
+    let had_focus = ["run-kept-clear", "sidebar-kept-clear"]
+        .into_iter()
+        .any(focus_is_within);
+    set_if_changed(paint, None);
+    kept_run.set(None);
+    if had_focus {
+        focus_later(&[heir]);
+    }
+}
+
 /// Hide a row's overflow menu, which hands focus back to its ⋯ when focus was inside.
 fn hide_run_menu(ordinal: u64) {
     if let Some(menu) = web_sys::window().and_then(|window| {
@@ -530,6 +607,7 @@ fn RunRow(
     run: Rc<RunInfo>,
     is_selected: bool,
     is_pending_trash: bool,
+    is_kept: bool,
     in_trash_mode: bool,
     show_run_ordinals: bool,
     renaming: Option<RenameRunTarget>,
@@ -567,6 +645,14 @@ fn RunRow(
     let visibility_title = if is_selected { "Hide run" } else { "Show run" };
     let visibility_label = format!("{display_name} visible on charts");
     let status = run.status();
+    // The status and name, in the Trash-mode span or the run link.
+    let status_and_name = rsx! {
+        RunStatusIcon { status }
+        // The shared host stays in flow while its pointer-transparent name pops out on hover.
+        span { class: "run-name-host fade-overflow", "data-help": show_run_ordinals.then_some(crate::help::RUN_NUMBER),
+            span { class: "run-name", "{display_name}" }
+        }
+    };
     let row_class = if in_trash_mode && is_pending_trash {
         "sidebar-run sidebar-run-trash-selected"
     } else {
@@ -615,7 +701,7 @@ fn RunRow(
                     toggle_membership(pick, &run_id_key);
                 }
             },
-            // In normal mode hover highlights this run on every chart.
+            // In normal mode hover highlights this run on every chart, unless a run is kept.
             // Trash mode keeps hover local to the deletion-selection row.
             onmouseenter: move |e: Event<MouseData>| {
                 if !e.held_buttons().contains(MouseButton::Primary)
@@ -702,12 +788,7 @@ fn RunRow(
                 }
             }
             if in_trash_mode {
-                span { class: "run-details",
-                    RunStatusIcon { status }
-                    span { class: "run-name-host fade-overflow", "data-help": show_run_ordinals.then_some(crate::help::RUN_NUMBER),
-                        span { class: "run-name", "{display_name}" }
-                    }
-                }
+                span { class: "run-details", {status_and_name} }
             } else {
                 if let Some(target) = renaming {
                     span { class: "run-details",
@@ -735,11 +816,17 @@ fn RunRow(
                         }
                     }
                 } else {
-                    RunLink { project_id: run.project_id.clone(), run_id: run.run_id.clone(),
-                        RunStatusIcon { status }
-                        // The shared host stays in flow while its pointer-transparent name pops out on hover.
-                        span { class: "run-name-host fade-overflow", "data-help": show_run_ordinals.then_some(crate::help::RUN_NUMBER),
-                            span { class: "run-name", "{display_name}" }
+                    RunLink { project_id: run.project_id.clone(), run_id: run.run_id.clone(), {status_and_name} }
+                    // The kept run's padlock (the run menu's Keep highlighted) clears it, left of where the ⋯ shows; like the ⋯, it gives way to an inline rename.
+                    if is_kept {
+                        button {
+                            id: "run-kept-clear",
+                            class: "icon-button run-kept-clear",
+                            title: crate::help::CLEAR_KEPT_HIGHLIGHT,
+                            aria_label: format!("{} on {display_name}", crate::help::CLEAR_KEPT_HIGHLIGHT),
+                            "data-help": crate::help::CLEAR_KEPT_HIGHLIGHT,
+                            onmousedown: primary(move |e| clear_kept(e, state.kept_run, paint, &format!("run-overflow-trigger-{ordinal}"))),
+                            LockIcon {}
                         }
                     }
                 }
@@ -817,6 +904,23 @@ fn RunRow(
                             aria_hidden: "true",
                         }
                         "Change color…"
+                    }
+                    button {
+                        onmousedown: primary({
+                            let run_id = run.run_id.clone();
+                            move |_| {
+                                hide_run_menu(ordinal);
+                                // A keep change ends any drag: the header's padlock or its place can rewrap the header under the held pointer.
+                                set_if_changed(paint, None);
+                                state.kept_run.set((!is_kept).then(|| run_id.clone()));
+                            }
+                        }),
+                        LockIcon {}
+                        if is_kept {
+                            "Clear highlight"
+                        } else {
+                            "Keep highlighted"
+                        }
                     }
                     div { class: "run-overflow-divider" }
                     button {

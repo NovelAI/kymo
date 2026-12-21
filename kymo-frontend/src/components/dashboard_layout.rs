@@ -12,7 +12,7 @@ use crate::components::sidebar::Sidebar;
 use crate::components::uplot_chart::ZoomBridge;
 use crate::grpc::proto::{MetricInfo, RunLifecycleState};
 use crate::route::{focus_chart, PathId, Route};
-use crate::state::app_state::{request_refresh, ExplicitRunKey, ExplicitRunMetadata};
+use crate::state::app_state::{find_run, request_refresh, ExplicitRunKey, ExplicitRunMetadata};
 use crate::state::layout_config::RunRef;
 use crate::state::push::PushBridge;
 use crate::state::visibility::{retry_cannot_heal, retry_visible, retry_visible_run, RETRY_WAIT};
@@ -561,6 +561,17 @@ fn ProjectDashboard(project_id: String) -> Element {
         }
     });
 
+    // A kept run that leaves the run list (moved to Trash here or in another tab) is no longer kept, so a restore brings it back unkept. The effect sits in the dashboard, not the run list, so a run page, which has none, clears it too.
+    use_effect(move || {
+        let gone = state
+            .kept_run
+            .read()
+            .as_deref()
+            .is_some_and(|run_id| find_run(&state.runs.read(), run_id).is_none());
+        if gone {
+            state.kept_run.set(None);
+        }
+    });
     rsx! {
         div {
             class: "app-shell",

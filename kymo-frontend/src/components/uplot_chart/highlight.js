@@ -1,16 +1,17 @@
 (()=>{
 if(window.__kymo_setHl)return;
 
-let hoverName=null,highlightByName=false,framePending=false;
+// group: the highlighted run's name while same-name grouping is on, else null.
+let hoverName=null,group=null,framePending=false;
 // setHl's chartId limits dimming and lifting to the hovered chart, so a run change there repaints one canvas; null (sidebar hover) covers every chart. Tooltip and sidebar rows follow the run everywhere.
 let scope=null;
+// The run menu's Keep highlighted (keepHl): while a run is kept, hover neither moves nor clears the highlight. __kymo_keptMatch is matches while a run is kept and null otherwise; hover.js gates the dot with it.
+window.__kymo_keptMatch=null;
 
 function nameKey(name){return typeof name==='string'?name:null;}
-function groupName(){return highlightByName?hoverName:null;}
 function matches(rid,name){
   let hot=window.__kymo_hlrun;
   if(hot==null)return false;
-  let group=groupName();
   return group!==null?name===group:rid===hot;
 }
 // Tooltip rows use series indices, keeping raw identities out of their HTML.
@@ -28,7 +29,6 @@ function retagSidebar(){
   for(let row of sidebar.querySelectorAll('.sidebar-run-hl'))row.classList.remove('sidebar-run-hl');
   let rid=window.__kymo_hlrun;
   if(rid==null)return;
-  let group=groupName();
   let attr=group!==null?'data-run-name':'data-run-id';
   let value=group!==null?group:rid;
   for(let row of sidebar.querySelectorAll('.sidebar-run['+attr+'="'+window.CSS.escape(value)+'"]'))row.classList.add('sidebar-run-hl');
@@ -39,8 +39,9 @@ window.__kymo_applyHl=function(c){
   // Retag rebuilt tooltips even when the canvas already has the final selection.
   if(tp&&tp.style.display!=='none')window.__kymo_retagRows(tp,m.runs,m.names);
   let rid=scope===null||window.__kymo_charts[scope]===c?window.__kymo_hlrun||null:null;
-  let group=groupName();
   let present=rid!==null&&(group!==null?m.names.includes(group):m.runs.includes(rid));
+  // A kept run absent from this chart leaves it undimmed; a hovered one dims it.
+  if(!present&&window.__kymo_keptMatch)rid=null;
   // Different selections absent from this chart have identical pixels.
   let eff=rid===null?'':present?selectionKey(rid,group):'#';
   if(c.__kymo_hleff===eff)return;
@@ -75,26 +76,38 @@ function updateHl(rid,name,refreshSidebar,chartId){
   chartId=rid===null?null:chartId||null;
   let byName=document.documentElement.getAttribute('data-kymo-highlight-same-name')==='true';
   // Keep the prior mode until after comparison so a setting-only flip changes the selection.
-  let previous=selectionKey(window.__kymo_hlrun||null,groupName());
-  let changed=previous!==selectionKey(rid,byName?name:null);
+  let previous=selectionKey(window.__kymo_hlrun||null,group);
+  let nextGroup=byName?name:null;
+  let changed=previous!==selectionKey(rid,nextGroup);
   // A scope change alone also repaints; applyHl's cache skips charts whose lift is unchanged.
   let moved=chartId!==scope;
   // Keep the latest member so disabling grouping restores its raw ID.
   window.__kymo_hlrun=rid;
   hoverName=name;
-  highlightByName=byName;
+  group=nextGroup;
   scope=chartId;
   if(changed||refreshSidebar)retagSidebar();
   if(changed||moved)scheduleCharts();
 }
 window.__kymo_setHl=function(rid,name,chartId){
-  updateHl(rid,name,false,chartId);
+  if(!window.__kymo_keptMatch)updateHl(rid,name,false,chartId);
+};
+// Keep rid's highlight on every chart; null releases it and clears what hover had highlighted.
+window.__kymo_keepHl=function(rid,name){
+  window.__kymo_keptMatch=rid?matches:null;
+  updateHl(rid,name,false,null);
+  // Keeping the hovered run or a namesake can leave both selection and scope unchanged, yet the charts without that group must still undim; updateHl schedules only on a change to either.
+  scheduleCharts();
+  // Re-read the dot and readout of the chart the pointer rests on (after a release, hover takes it), without publishing to its peers, whose marked rows the scheduled frame retags. A chart rebuilt for the change starts with no cursor, as every rebuild does.
+  let src=window.__kymo_hoversrc&&window.__kymo_charts[window.__kymo_hoversrc];
+  if(src)src.setCursor(src.cursor,true,false);
 };
 // Refresh settings and names, and restamp sidebar rows after a render.
 window.__kymo_refreshHl=function(freshChart){
   let rid=window.__kymo_hlrun;
   let name=hoverName;
-  if(rid!=null){
+  // A kept run's name comes from keepHl, which follows renames.
+  if(rid!=null&&!window.__kymo_keptMatch){
     function chartName(c){
       let m=c&&c.__kymo_hl,i=m?m.runs.indexOf(rid):-1;
       return i>=0?nameKey(m.names[i]):null;
@@ -112,6 +125,7 @@ window.__kymo_refreshHl=function(freshChart){
     }
     if(resolved!==null)name=resolved;
   }
-  updateHl(rid,name,true,scope);
+  // A new chart leaves the run list's rows as they were: they change only with the selection.
+  updateHl(rid,name,!freshChart,scope);
 };
 })();

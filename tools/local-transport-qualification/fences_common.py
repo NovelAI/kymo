@@ -71,6 +71,19 @@ def drag_chart_height(page, rect, dy: float) -> str:
     return rect.evaluate(CHART_HEIGHT)
 
 
+def press_menu_item(row, name: str) -> None:
+    """Open run row `row`'s ⋯ menu, press its item `name`, and wait for the menu to close."""
+    row.hover()
+    row.locator(".run-overflow-trigger").click()
+    item = row.locator(".run-overflow-menu:popover-open").get_by_role(
+        "button", name=name, exact=True
+    )
+    # A row's :hover and :focus-within don't extend to its open top-layer menu, so moving onto the menu turns the row content-visibility: auto, and WebKit then gives the menu no box until the next frame; click() alone presses in that frame, so hover first and let click()'s stability check wait it out.
+    item.hover()
+    item.click()
+    row.page.locator(".run-overflow-menu:popover-open").wait_for(state="detached")
+
+
 def render_turn(page) -> None:
     """Wait two animation frames; this is not an RPC-drain or idle barrier."""
     page.evaluate(

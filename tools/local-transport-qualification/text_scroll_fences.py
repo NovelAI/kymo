@@ -32,6 +32,29 @@ from user_settings_fences import close_settings, open_settings, set_font_size
 
 PROJECT = "text-scroll-e2e"
 RUNS = ("scroll-run-a", "scroll-run-b", "scroll-run-live")
+# The log section's settings the fences start from.
+LOGS_PATCH = {
+    "collapsed": False,
+    "priority": 100,
+    "max_columns": 2,
+    "rows_per_page": 0,
+    "chart_height": 280,
+}
+
+
+def seed_storage(logs_patch: dict = LOGS_PATCH) -> dict:
+    """The localStorage the fences start from: every run shown, and the log section's settings."""
+    return {
+        f"kymo_selected_runs_v2_{PROJECT}": json.dumps(RUNS),
+        f"kymo_layout_diff_{PROJECT}": json.dumps(
+            {
+                "format_version": 1,
+                "section_overrides": [{"key": "logs", "patch": logs_patch}],
+            }
+        ),
+    }
+
+
 LIVE = RUNS[2]
 PRIMARY = "logs/00-primary"
 SIBLING = "logs/01-sibling"
@@ -60,12 +83,29 @@ class Fixture:
         self.totals = {}
         self.sockets = []
         self.runs = list(RUNS)
+        # A run's name, where it isn't its id.
+        self.names = {}
         self.versions = {run: 1 for run in RUNS}
         self.reject_next = {}
         self.rejected_lines = {}
         self.text_revisions = {}
         self.wide_rows = {}
         self.rejections = []
+
+    def serve(self, page: Page) -> None:
+        """Answer `page`'s RPC socket from this fixture, with no alerts and an empty Google Fonts stylesheet."""
+        page.route_web_socket(
+            re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)"), self.connect
+        )
+        page.route(
+            "**/alerts",
+            lambda route: route.fulfill(content_type="application/json", body="[]"),
+        )
+        # dx's development shell may inject an external Inter stylesheet. The dashboard itself uses bundled fonts; keep startup independent of Google.
+        page.route(
+            "https://fonts.googleapis.com/**",
+            lambda route: route.fulfill(content_type="text/css", body=""),
+        )
 
     def connect(self, socket: WebSocketRoute) -> None:
         self.sockets.append(socket)
@@ -90,7 +130,7 @@ class Fixture:
                     pb.RunInfo(
                         project_id=PROJECT,
                         run_id=run,
-                        run_name=run,
+                        run_name=self.names.get(run, run),
                         ordinal=len(self.runs) - i,
                         created_at_ms=1_700_000_000_000,
                         status=(
@@ -658,28 +698,8 @@ def horizontal_scrollbar(
 
 
 def prepare(page: Page, fixture: Fixture, url: str) -> None:
-    storage = {
-        f"kymo_selected_runs_v2_{PROJECT}": json.dumps(RUNS),
-        f"kymo_layout_diff_{PROJECT}": json.dumps(
-            {
-                "format_version": 1,
-                "section_overrides": [
-                    {
-                        "key": "logs",
-                        "patch": {
-                            "collapsed": False,
-                            "priority": 100,
-                            "max_columns": 2,
-                            "rows_per_page": 0,
-                            "chart_height": 280,
-                        },
-                    }
-                ],
-            }
-        ),
-    }
     page.add_init_script(
-        f"for (const [key, value] of Object.entries({json.dumps(storage)})) localStorage.setItem(key, value);"
+        f"for (const [key, value] of Object.entries({json.dumps(seed_storage())})) localStorage.setItem(key, value);"
     )
     page.add_init_script(
         """(() => {
@@ -707,19 +727,7 @@ def prepare(page: Page, fixture: Fixture, url: str) -> None:
             };
         })()"""
     )
-    page.route_web_socket(
-        re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)"), fixture.connect
-    )
-    page.route(
-        "**/alerts",
-        lambda route: route.fulfill(content_type="application/json", body="[]"),
-    )
-    # dx's development shell may inject an external Inter stylesheet. The
-    # dashboard itself uses bundled fonts; keep startup independent of Google.
-    page.route(
-        "https://fonts.googleapis.com/**",
-        lambda route: route.fulfill(content_type="text/css", body=""),
-    )
+    fixture.serve(page)
     project_url = f"{url.rstrip('/')}/{PROJECT}/"
 
     def configure_standalone_dx(route) -> None:

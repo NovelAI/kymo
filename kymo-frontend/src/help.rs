@@ -22,6 +22,7 @@ pub const REVERT: &str = "Undo changes since opening";
 pub const REORDER: &str = "Drag to reorder";
 pub const MAXIMIZE: &str = "Maximize";
 pub const MORE_ACTIONS: &str = "More actions";
+pub const CLEAR_KEPT_HIGHLIGHT: &str = "Clear kept highlight";
 pub const COLLAPSE_ALL: &str = "Collapse sections";
 pub const EXPAND_ALL: &str = "Expand sections";
 pub const COLLAPSE_LISTED: &str = "Collapse listed sections";

@@ -4,7 +4,7 @@ This standalone harness gates the transport assumptions in the AI-1433 local-dep
 
 The ClickHouse version and hashes come from `../../shared/local-runtime-artifacts.json`, and its configuration from `../../local-runtime/core`, so the harness and launcher cannot silently drift to different release inputs or laptop profiles.
 
-The browser fixtures share `fences_common.py` for the frozen WebSocket envelope, a two-animation-frame barrier, a handle drag and a wait for a chart to take its container's width. It has no protobuf or Playwright imports: each fixture owns its generated messages, response behavior, and RPC waiting rules. New fixtures should reuse this module rather than introducing another framing implementation. Run its golden wire vectors with `python -m unittest -v test_fences_common`.
+The browser fixtures share `fences_common.py` for the frozen WebSocket envelope, a two-animation-frame barrier, a handle drag, a run-menu item's press and a wait for a chart to take its container's width. It has no protobuf or Playwright imports: each fixture owns its generated messages, response behavior, and RPC waiting rules. New fixtures should reuse this module rather than introducing another framing implementation. Run its golden wire vectors with `python -m unittest -v test_fences_common`.
 
 Any Playwright `route_web_socket`, on the page or its context and whatever it matches, swaps in a mock for every socket the page opens. A socket the mock hands to a server that refuses it, unmatched or through `connect_to_server`, fires `error` while `readyState` is still 0; without the mock, Chromium, Firefox and WebKit report 3 there (bar a port WebKit blocks). gloo then waits for an `open` that never comes, so the dashboard's handshake wait (`open_socket` in `kymo-frontend/src/grpc/ws.rs`) runs its full 90 s before the next handshake, such as the fallback from a refused /grpc-ws2 to /grpc-ws. A socket the handler closes itself reports 3, as the fixtures' unexpected sockets do. Probes of the fallback or of server restarts should not route sockets at all.
 
@@ -52,6 +52,8 @@ Run them after editor, focus, or panel changes; they are excluded from CI to kee
 
 `help_fences.py <dashboard-origin>` checks contextual help (the `?` preview and pin, where notes go, the Escape order, replaced titles) against a stack seeded with both fixtures (Frontend checks below); it is run by hand, like the options-panel fences.
 
+`highlight_fences.py <dx-serve-origin>` checks the run menu's Keep highlighted against `creation_fences.py`'s RPC fixture, so it needs only a served frontend; its docstring lists what it covers, and it is run by hand, like the options-panel fences.
+
 `creation_fences.py <dx-serve-origin>` checks creating and naming sections and panels against an RPC fixture it answers itself, so it needs only a served frontend. CI runs it in Chromium in the local-runtime qualification's browser phase; run it in WebKit and Firefox too after changes to those flows.
 
 ## Target status
@@ -88,6 +90,6 @@ python tools/local-transport-qualification/legacy_storage_fences.py http://127.0
 python tools/local-transport-qualification/zoom_fences.py http://127.0.0.1:PORT/zoom-e2e/zoom-fixture
 ```
 
-The gesture, user settings, legacy storage, zoom, options panel, help, creation, first-mount, and text scroll fences accept `--browser chromium|firefox|webkit` (default: `chromium`).
+The gesture, user settings, legacy storage, zoom, options panel, help, highlight, creation, first-mount, and text scroll fences accept `--browser chromium|firefox|webkit` (default: `chromium`).
 
 WebKit exercises native checkbox activation on auxiliary clicks that Chromium does not produce. The gesture fence suppresses native context menus to keep test input flowing; Kevin must check the actual macOS Ctrl-click menu by hand.

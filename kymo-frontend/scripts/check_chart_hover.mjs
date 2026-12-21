@@ -541,4 +541,27 @@ test("the hot dot shows on a sample exactly at the plot's edge even when bbox ro
   assert.equal(f.hotpt.style.display, "block");
 });
 
+test("while a run is kept, only its series compete for the dot, at the hovered column only", () => {
+  const f = fixture();
+  // highlight.js's matches takes the run and its name, the name for same-name grouping.
+  f.window.__kymo_keptMatch = (run, name) => run === "sparse-run" && name === "Resumed run";
+  f.chart.cursor.idx = 0;
+  f.chart.cursor.top = 100;
+  f.run();
+  assert.equal(f.hotpt.style.display, "block");
+  assert.equal(f.hotpt.style.top, "5px", "the kept run's point, though the other run's is nearer");
+  f.enable();
+  f.chart.cursor.idx = 1;
+  f.run();
+  assert.equal(f.hotpt.style.display, "none", "a borrowed point never takes the dot");
+  assert.equal(tooltipCell(f.tip, 1, "x").text, "@ 0", "the readout still shows it");
+  f.window.__kymo_keptMatch = () => false;
+  f.chart.cursor.idx = 0;
+  f.run();
+  assert.equal(f.hotpt.style.display, "none", "no dot on a chart without the kept run");
+  f.window.__kymo_keptMatch = null;
+  f.run();
+  assert.equal(f.hotpt.style.top, "100px", "with nothing kept the nearest run takes it");
+});
+
 console.log(`chart hover: ${passed} checks passed`);

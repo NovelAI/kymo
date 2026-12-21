@@ -36,6 +36,8 @@ import argparse
 
 from playwright.sync_api import expect, sync_playwright
 
+from fences_common import press_menu_item
+
 IN_BULK = "!!document.querySelector('.sidebar-trash-mode')"
 
 
@@ -68,12 +70,8 @@ def run_fences(page) -> None:
     if rows.count() < 2:
         raise AssertionError("gesture fences need a project with at least two runs")
 
-    # The two rows are pinned by run id rather than by nth(), which re-resolves before every action
-    # and would silently move to another run if a live list reordered mid-test. Run ids are
-    # caller-supplied and may contain quotes or other CSS metacharacters, so each id goes through
-    # CSS.escape -- and the result goes inside quotes, because a bare "-" escapes to "\-" and an
-    # empty id to "", neither of which parses as an unquoted attribute value. Empty ids are legal
-    # server-side (ingest.rs storable_ident), hence `is not None` rather than a truthiness check.
+    # The two rows are pinned by run id: nth() re-resolves before every action and would follow a live reorder to another run.
+    # Run ids are caller-supplied, so each goes through CSS.escape inside a quoted attribute value.
     def pin(index: int):
         run_id = rows.nth(index).get_attribute("data-run-id")
         assert run_id is not None, "sidebar rows should carry data-run-id"
@@ -215,8 +213,8 @@ def run_fences(page) -> None:
             row.locator(".run-marker-toggle").click()
             page.wait_for_timeout(300)
         assert not visible(row), "the marker press did not hide the run"
-    # A gesture ends by itself when the visible ordering changes, so on a live project an unrelated
-    # run arriving mid-test would end it for reasons that have nothing to do with the mode change and
+    # A gesture ends by itself when its last row has left the run list, so on a live project a
+    # run removed mid-test could end it for reasons that have nothing to do with the mode change and
     # let the fences below pass without their cleanup. Pin the ordering and check it before each.
     assert visible_order() == order, "the run list changed before the mode checks"
 
@@ -288,13 +286,7 @@ def run_fences(page) -> None:
     page.wait_for_function(f"!({IN_BULK})", timeout=10_000)
 
     # An unchanged draft makes this safe even if a regression accidentally blurs the editor.
-    armed_row.locator(".run-overflow-trigger").click()
-    rename = armed_row.locator(".run-overflow-menu:popover-open").get_by_role(
-        "button", name="Rename", exact=True
-    )
-    # A row's :hover and :focus-within don't extend to its open top-layer menu, so moving onto the menu turns the row content-visibility: auto, and WebKit then gives the menu no box until the next frame; click() alone presses in that frame, so hover first and let click()'s stability check wait it out.
-    rename.hover()
-    rename.click()
+    press_menu_item(armed_row, "Rename")
     editor = armed_row.locator(".run-name-inline-input")
     expect(editor).to_be_focused()
     try:

@@ -301,6 +301,8 @@ pub struct DashboardState {
     pub step_zoom: Signal<Option<(i64, Option<i64>)>>,
     /// Navbar "filter panels" text; empty = no filter. Transient view state like `step_zoom`/`maximized` — never persisted to the layout diff, but survives navigation. The grid hides panels whose label/metric names don't match.
     pub panel_filter: Signal<String>,
+    /// The run the run menu's Keep highlighted holds the highlight on, by id; a run page pauses it, and the run leaving `runs` clears it (`dashboard_layout.rs`). Transient like `panel_filter`: a reload or leaving the project drops it.
+    pub kept_run: Signal<Option<String>>,
     /// Whether a `MetricGrid` is mounted. A run page that can't show its run renders none while `layout_config` keeps the last layout, so the navbar's collapse toggle checks this.
     pub grid_mounted: Signal<bool>,
     /// The newly added section whose inline name field should mount and take focus; one at a time, so adding another saves this one's name first.
@@ -392,6 +394,7 @@ impl DashboardState {
             handed_over_chart_facts: Signal::new(None),
             step_zoom: Signal::new(None),
             panel_filter: Signal::new(String::new()),
+            kept_run: Signal::new(None),
             grid_mounted: Signal::new(false),
             naming_section: Signal::new(None),
             naming_draft: CopyValue::new(String::new()),

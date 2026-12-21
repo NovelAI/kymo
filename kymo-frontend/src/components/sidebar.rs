@@ -12,12 +12,12 @@ use dioxus::web::WebEventExt;
 use wasm_bindgen::JsCast;
 
 use crate::components::color_picker::ColorPicker;
-use crate::components::icons::{CloseIcon, MoreIcon, TrashIcon};
+use crate::components::icons::{CloseIcon, LockIcon, MoreIcon, TrashIcon};
 use crate::components::uplot_chart::run_color;
 use crate::grpc::proto::{RunInfo, RunStatus, TrashRunOutcome, TrashRunResult};
 use crate::grpc::GrpcClient;
 use crate::route::{PathId, Route};
-use crate::state::app_state::request_refresh;
+use crate::state::app_state::{find_run, request_refresh};
 use crate::state::trash::lookup_trashed_runs;
 use crate::state::DashboardState;
 use crate::util::{is_app_escape, js_bridge::js_string, local_storage, primary, set_if_changed};
@@ -94,6 +94,25 @@ pub(crate) fn sidebar_run_label(run: &RunInfo, show_ordinal: bool) -> String {
     } else {
         run.run_name.clone()
     }
+}
+
+/// The kept run as highlight.js takes it: its id, and its current name, so same-name grouping follows a rename. None once the run has left the list (the dashboard then clears the keep).
+fn kept_highlight(run_id: &str, runs: &[RunInfo]) -> Option<(String, String)> {
+    find_run(runs, run_id).map(|run| (run.run_id.clone(), run.run_name.clone()))
+}
+
+/// The kept run the run list's header offers to clear: while its row is filtered out or its marker is off, in bulk mode too.
+fn header_kept_run<'a>(
+    kept: Option<&str>,
+    listed: &[String],
+    shown: &HashSet<String>,
+    runs: &'a [RunInfo],
+) -> Option<&'a RunInfo> {
+    let run_id = kept?;
+    if shown.contains(run_id) && listed.iter().any(|id| id == run_id) {
+        return None;
+    }
+    find_run(runs, run_id)
 }
 
 fn restored_run_selection(saved: &str, runs: &[RunInfo]) -> Option<HashSet<String>> {
@@ -403,18 +422,16 @@ fn all_or_none_selection(selected: &mut HashSet<String>, listed: &[String]) {
     }
 }
 
-fn selection_action_label(
-    selected_count: usize,
-    filter_active: bool,
+/// The header action's two labels: for nothing selected (it selects all) and for something selected (it clears).
+fn selection_action_labels(
     in_trash_mode: bool,
-) -> &'static str {
-    match (in_trash_mode, selected_count > 0, filter_active) {
-        (false, true, _) => "Hide all",
-        (false, false, true) => "Show all listed",
-        (false, false, false) => "Show all",
-        (true, true, _) => "Select none",
-        (true, false, true) => "Select all listed",
-        (true, false, false) => "Select all",
+    filter_active: bool,
+) -> (&'static str, &'static str) {
+    match (in_trash_mode, filter_active) {
+        (false, false) => ("Show all", "Hide all"),
+        (false, true) => ("Show all listed", "Hide all"),
+        (true, false) => ("Select all", "Select none"),
+        (true, true) => ("Select all listed", "Select none"),
     }
 }
 
@@ -758,13 +775,67 @@ mod selection_pick_tests {
     use crate::grpc::proto::{RunInfo, RunStatus};
 
     use super::{
-        all_or_none_selection, apply_rename_if_current, continue_selection_paint,
-        is_json_run_selection, legacy_selected_runs_v1_key, legacy_selected_runs_v2_key,
-        live_trash_warning, persisted_run_selection, restored_json_run_selection,
-        restored_run_selection, run_list_empty_message, run_matches_filter, selected_runs_key,
-        selection_action_label, sidebar_needs_run_ordinals, sidebar_run_label,
-        summarize_trash_results, SelectionPaint,
+        all_or_none_selection, apply_rename_if_current, continue_selection_paint, header_kept_run,
+        is_json_run_selection, kept_highlight, legacy_selected_runs_v1_key,
+        legacy_selected_runs_v2_key, live_trash_warning, persisted_run_selection,
+        restored_json_run_selection, restored_run_selection, run_list_empty_message,
+        run_matches_filter, selected_runs_key, selection_action_labels, sidebar_needs_run_ordinals,
+        sidebar_run_label, summarize_trash_results, SelectionPaint,
     };
+
+    #[test]
+    fn a_kept_highlight_carries_the_current_name_and_is_none_out_of_the_list() {
+        let mut runs = ["a", "b"].map(|run_id| RunInfo {
+            run_id: run_id.into(),
+            run_name: "shared".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            kept_highlight("b", &runs),
+            Some(("b".into(), "shared".into()))
+        );
+        runs[1].run_name = "renamed".into();
+        assert_eq!(
+            kept_highlight("b", &runs),
+            Some(("b".into(), "renamed".into()))
+        );
+        assert_eq!(kept_highlight("b", &runs[..1]), None);
+    }
+
+    #[test]
+    fn the_header_offers_a_kept_run_filtered_out_or_with_its_marker_off() {
+        let runs = ["a", "b"].map(|run_id| RunInfo {
+            run_id: run_id.into(),
+            ..Default::default()
+        });
+        let listed = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let shown = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
+        let header = |kept, listed: &[String], shown: &HashSet<String>| {
+            header_kept_run(kept, listed, shown, &runs).map(|run| run.run_id.as_str())
+        };
+        let (all, both) = (listed(&["a", "b"]), shown(&["a", "b"]));
+        assert_eq!(header(None, &listed(&["b"]), &both), None);
+        assert_eq!(
+            header(Some("a"), &all, &both),
+            None,
+            "listed and shown: its row clears it"
+        );
+        assert_eq!(
+            header(Some("a"), &listed(&["b"]), &both),
+            Some("a"),
+            "filtered out"
+        );
+        assert_eq!(
+            header(Some("a"), &all, &shown(&["b"])),
+            Some("a"),
+            "its marker off"
+        );
+        assert_eq!(
+            header(Some("gone"), &all, &both),
+            None,
+            "out of the run list"
+        );
+    }
 
     #[test]
     fn live_trash_warning_counts_selected_running_and_stuck_runs() {
@@ -865,14 +936,22 @@ mod selection_pick_tests {
 
     #[test]
     fn selection_action_names_empty_filtered_lists_explicitly() {
-        assert_eq!(selection_action_label(0, false, false), "Show all");
-        assert_eq!(selection_action_label(0, true, false), "Show all listed");
-        assert_eq!(selection_action_label(1, false, false), "Hide all");
-        assert_eq!(selection_action_label(1, true, false), "Hide all");
-        assert_eq!(selection_action_label(0, false, true), "Select all");
-        assert_eq!(selection_action_label(0, true, true), "Select all listed");
-        assert_eq!(selection_action_label(1, false, true), "Select none");
-        assert_eq!(selection_action_label(1, true, true), "Select none");
+        assert_eq!(
+            selection_action_labels(false, false),
+            ("Show all", "Hide all")
+        );
+        assert_eq!(
+            selection_action_labels(false, true),
+            ("Show all listed", "Hide all")
+        );
+        assert_eq!(
+            selection_action_labels(true, false),
+            ("Select all", "Select none")
+        );
+        assert_eq!(
+            selection_action_labels(true, true),
+            ("Select all listed", "Select none")
+        );
     }
 
     #[test]
