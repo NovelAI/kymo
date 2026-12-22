@@ -10,7 +10,7 @@ Run the phases in order against a fresh KYMO_LOCAL_ROOT, with the wheel and the 
     python runtime_qualification.py browser
     python runtime_qualification.py upgrade
 
-The internal Linux CI runs every phase; the public repository's macOS release job runs all but `upgrade`. `upgrade` installs the `UPGRADE_FROM` release from PyPI, so it needs the network, and a wheel stamped with a newer version (`scripts/set_version.py`).
+The internal Linux CI and the public repository's macOS release job run every phase. `upgrade` installs the `UPGRADE_FROM` release from PyPI and downloads both releases' database builds, so it needs the network, and a wheel stamped with a version newer than `UPGRADE_FROM` (`scripts/set_version.py`).
 """
 
 import fcntl
@@ -37,11 +37,15 @@ SUPERVISOR_LOG = ROOT / "state/supervisor.log"
 IDLE_STOP_MARKER = "local stack reached idle shutdown after "
 # A release whose PostgreSQL and ClickHouse builds this catalog both replace, so one start upgrades both in place.
 UPGRADE_FROM = "2026.9.30"
-DATABASES = ("postgresql", "clickhouse")
 
 
 def manifest(root=ROOT):
     return json.loads((root / "state/runtime.json").read_text())
+
+
+def check_no_downloads(root):
+    downloads = list((root / "cache/downloads").iterdir())
+    assert not downloads, downloads
 
 
 def install():
@@ -51,6 +55,7 @@ def install():
     assert not ROOT.exists(), f"{ROOT} must start fresh"
     subprocess.check_call(["kymo", "install"])
     first = manifest()
+    check_no_downloads(ROOT)
     subprocess.check_call(["kymo", "install"])
     second = manifest()
     assert (first["dashboard_port"], first["cdn_port"]) == (
@@ -498,17 +503,16 @@ def upgrade_installation(root, env, release):
         )
 
     catalog = json.loads((KYMO / "shared/local-runtime-artifacts.json").read_text())
+    versions = {db: catalog[db]["version"] for db in ("postgresql", "clickhouse")}
     write_run("before", python=release / "bin/python")
-    # Seed the cache after the release installs. Both macOS ClickHouse assets have the same name.
-    shutil.copytree(ROOT / "cache", root / "cache", dirs_exist_ok=True)
     installed = manifest(root)
     assert installed["running"], installed
     # The fixture must exercise both replacements.
-    for database in DATABASES:
-        assert installed[database]["version"] != catalog[database]["version"], installed
+    for database, version in versions.items():
+        assert installed[database]["version"] != version, installed
 
     def check_release_builds(current):
-        for database in DATABASES:
+        for database in versions:
             assert current[database] == installed[database], current
 
     # Attaching must keep both the running generation and its recorded builds.
@@ -545,7 +549,7 @@ def upgrade_installation(root, env, release):
         assert not detached, f"ClickHouse detached parts {detached}"
 
     def restore_and_start(backup, outgoing):
-        # Swap each stopped data tree with its manifest. Leave the installed builds and cache in place.
+        # Swap each stopped data tree with its manifest. Leave the installed builds in place.
         outgoing.mkdir()
         runtime.rename(outgoing / "runtime.json")
         data.rename(outgoing / "data")
@@ -553,9 +557,9 @@ def upgrade_installation(root, env, release):
         (backup / "runtime.json").rename(runtime)
         subprocess.check_call(["kymo", "start"], env=env)
         upgraded = manifest(root)
-        for database in DATABASES:
-            expected = catalog[database]["version"]
-            assert upgraded[database]["version"] == expected, upgraded
+        for database, version in versions.items():
+            assert upgraded[database]["version"] == version, upgraded
+        check_no_downloads(root)
         for key in ("installation_uuid", "dashboard_port", "cdn_port"):
             assert upgraded[key] == installed[key], key
         # Read before a new write could upload a lost image again.
@@ -585,7 +589,7 @@ def upgrade_installation(root, env, release):
     restore_and_start(original, deferred)
     # The replacement start leaves the old builds in place until the next start.
     artifacts = root / "state/artifacts"
-    for database in DATABASES:
+    for database in versions:
         old = artifacts / database / installed[database]["version"]
         assert old.is_dir(), old
     write_run("after")
@@ -598,14 +602,9 @@ def upgrade_installation(root, env, release):
         "the upgraded databases changed what the release stored"
     )
     check_parts()
-    for database in DATABASES:
-        builds = sorted(path.name for path in (artifacts / database).iterdir())
-        assert builds == [catalog[database]["version"]], (database, builds)
-    target = "macos-arm64" if sys.platform == "darwin" else "linux-x86_64"
-    archives = sorted(path.name for path in (root / "cache/downloads").iterdir())
-    assert archives == sorted(
-        catalog[database]["targets"][target]["filename"] for database in DATABASES
-    ), archives
+    for database, version in versions.items():
+        builds = [path.name for path in (artifacts / database).iterdir()]
+        assert builds == [version], (database, builds)
 
     refused = subprocess.run(
         [release / "bin/kymo", "ensure"],
@@ -624,8 +623,7 @@ def upgrade_installation(root, env, release):
     )
     print(
         f"Upgraded {UPGRADE_FROM} directly and after a deferred start to "
-        f"PostgreSQL {catalog['postgresql']['version']} and "
-        f"ClickHouse {catalog['clickhouse']['version']}. "
+        f"PostgreSQL {versions['postgresql']} and ClickHouse {versions['clickhouse']}. "
         "Both paths preserved every point, line, image and config."
     )
 

@@ -168,7 +168,7 @@ The launcher creates these roots:
 
 - Persistent data: `ProjectDirs::data_dir()/data` (PostgreSQL, ClickHouse, CDN objects, `installation.uuid`).
 - Mutable state: `ProjectDirs::state_dir()` when available, otherwise `ProjectDirs::data_local_dir()/state` (manifest, artifacts, generations, locks, component logs).
-- Reconstructible cache: `ProjectDirs::cache_dir()` (downloads).
+- Reconstructible cache: `ProjectDirs::cache_dir()` (downloads, until their builds are installed).
 - Python spool writes: `$KYMO_SPOOL_DIR`, otherwise `~/.cache/kymo/spool`; no-argument `kymo-sync` also scans the pre-cutover `~/.cache/pymkdb2/spool` backlog.
 - Ephemeral sockets: on macOS, `_CS_DARWIN_USER_TEMP_DIR/kymo-<uid>/<state-digest>`; on Linux, `$XDG_RUNTIME_DIR/kymo-<uid>/<state-digest>`, falling back to canonical `/tmp/kymo-<uid>/<state-digest>`. The digest (12 hex digits of the state root path's SHA-256) keeps a copied installation, which shares the UUID, from touching the original's sockets.
 
@@ -192,7 +192,7 @@ Release the hold and start with the wheel you intend to use. It must accept the 
 
 No live-copy or portable-bundle guarantee is made in v1.
 
-The accepted installed footprint is roughly 1.2 GB, dominated by ClickHouse's installed binary and its cached archive. No startup-latency or time-to-first-chart target is imposed for v1.
+The accepted installed footprint is roughly 1 GB, dominated by ClickHouse's installed binary. No startup-latency or time-to-first-chart target is imposed for v1.
 
 ## Validation and release gates
 
@@ -226,7 +226,7 @@ Ephemeral ports avoid conflicts automatically but make printed run URLs stale af
 A newer launcher attaches to a running stack without changing its databases. Once the stack stops, the next start that allows installation tries to replace these predecessors.
 
 - For **PostgreSQL**, the launcher accepts other builds of the same major release because they share a data directory format. Each rebuild needs its own build number because the version names the artifact directory. A major upgrade would need `pg_upgrade` into a new data directory and separate qualification.
-- For **ClickHouse**, the launcher accepts an older release only if `CLICKHOUSE_UPGRADES` in `manifest.rs` lists the exact pair of recorded and catalog releases. Upgrade pairs do not chain.
+- For **ClickHouse**, the launcher accepts an older release only if `CLICKHOUSE_UPGRADES` in `manifest.rs` lists the exact pair of recorded and catalog releases. Upgrade pairs do not chain. After 26.11, local mode moves only to LTS releases (`.3` and `.8`), even if production runs a newer one: each move is a one-way upgrade and a ClickHouse download of 200 to 260 MB for every installation.
 
 The launcher installs the catalog builds it lacks beside the old ones. On Linux it first checks for x86-64-v3 and PCLMULQDQ. It checks that PostgreSQL can open an existing cluster (`postgres -C` reads the control file and configuration without starting a server) and runs a newly installed ClickHouse with `--version` in the stack's environment. It then publishes both versions atomically in the manifest, preserving the installation UUID and ports. This is the only commit point, so no journal is needed.
 
@@ -234,7 +234,10 @@ When the recorded builds are present, the launcher can fall back to them. It che
 
 An explicit `kymo install` (after `kymo stop`) or a start with missing builds (for example, after a restore) has no fallback, free-space threshold or two-minute budget. Stalled downloads still time out.
 
-Every start and every explicit install tries to remove builds that neither the manifest nor the catalog names, downloads outside the catalog, and leftover staging directories. An explicit install does so once it has published. A start does so before it measures free space, so a build it replaces stays until the next start (ClickHouse 25.3 takes about 560 MB on macOS). An installation step that fails removes its own staging at once and keeps the verified archive.
+Cleanup is best effort. The launcher removes leftover staging directories and builds that neither the manifest nor the catalog names, and keeps downloads only for missing catalog builds. An installation step that fails removes its own staging at once and keeps the verified archive.
+
+- A start cleans up before it measures free space, and again after trying a replacement. A concurrent `ensure` may still be checking the replaced builds, so they stay until the next start (ClickHouse 25.3 takes about 560 MB on macOS).
+- `kymo install` cleans up once it has published the new manifest, so it removes replaced builds at once.
 
 **The ClickHouse upgrade is one-way.** From its first start, 26.11 can write parts that 25.3 detaches or cannot attach, even by merging existing parts. Local mode uses the new formats because the manifest already names 26.11 before it runs, and older launchers refuse that installation. The hosted rollback settings serve no purpose here. Going back requires a [pre-upgrade backup](#data-locations-deletion-and-backup).
 
@@ -257,3 +260,4 @@ Also settled: a native launcher instead of Docker Compose (no Docker Desktop pre
 - 2026-10-02: Another build of the catalog's PostgreSQL major release is replaced at the next start instead of refusing every command, which would have stranded every installation at the first catalog change. Stopping no longer fences older launchers out.
 - 2026-10-05: Unreferenced media is deleted 30 days after its last upload (AI-1514); the media store used to grow forever.
 - 2026-12-20: ClickHouse moved from 25.3.14.14 to 26.11.24.18 to match production. The launcher now accepts 25.3 and tries to upgrade it in place at the next start that allows installation. Replacements check free space, resume interrupted downloads and clean up obsolete builds and archives. ClickHouse now counts only its own memory: in a container it counted every process's, so training that used over 40% of the container's memory kept local mode from starting. On Linux it can still refuse queries when the host itself is almost out of memory. A run that wakes the stack does not replace builds. Linux hosts need an x86-64-v3 CPU with PCLMULQDQ.
+- 2026-12-21: The PostgreSQL and ClickHouse archives are deleted once their builds are installed, which frees about 200 MB on macOS and 270 MB on Linux. A restore whose builds are gone downloads them again.

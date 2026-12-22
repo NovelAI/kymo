@@ -36,7 +36,7 @@ const DOWNLOAD_IDLE_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
-pub async fn install(paths: &RuntimePaths) -> Result<RuntimeManifest> {
+pub(crate) async fn install(paths: &RuntimePaths) -> Result<RuntimeManifest> {
     let artifacts = for_target(SupportedTarget::current()?)?;
     let _install_lock = prepare_and_lock_installation(paths)?;
     let _runtime_lock = crate::supervisor::acquire_runtime_lock(paths)?;
@@ -87,7 +87,7 @@ pub(crate) async fn replace_predecessors(
     artifacts: &TargetArtifacts,
     recorded: RuntimeManifest,
 ) -> RuntimeManifest {
-    let replacement = async {
+    let replaced = async {
         // Report an unsupported CPU before suggesting the user free space.
         check_clickhouse_cpu()?;
         require_free_space(paths, replacement_space(paths, artifacts))?;
@@ -99,36 +99,40 @@ pub(crate) async fn replace_predecessors(
                  Run `kymo stop` then `kymo install` to resume without a time limit."
             ),
         }
-    };
-    match replacement.await {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            eprintln!("warning: keeping the installed databases; replacing them failed: {error:#}");
-            recorded
-        }
     }
+    .await;
+    // Delete the archives of the builds it installed. `recorded` keeps the replaced builds until the next start.
+    remove_unused_artifacts(paths, &recorded, artifacts);
+    replaced.unwrap_or_else(|error| {
+        eprintln!("warning: keeping the installed databases; replacing them failed: {error:#}");
+        recorded
+    })
+}
+
+/// The catalog builds still to install.
+fn missing_builds<'a>(
+    paths: &RuntimePaths,
+    artifacts: &'a TargetArtifacts,
+) -> impl Iterator<Item = &'a Artifact> {
+    let postgres = &artifacts.postgresql;
+    let clickhouse = &artifacts.clickhouse;
+    [
+        (postgres, paths.postgresql_binary(&postgres.version)),
+        (clickhouse, paths.clickhouse_binary(&clickhouse.version)),
+    ]
+    .into_iter()
+    .filter_map(|(artifact, binary)| (!binary.is_file()).then_some(artifact))
 }
 
 /// Reserve the remaining download and five archive sizes for expansion (macOS ClickHouse grows 4.8×), plus headroom for the databases.
 fn replacement_space(paths: &RuntimePaths, artifacts: &TargetArtifacts) -> u64 {
-    let postgres = &artifacts.postgresql;
-    let clickhouse = &artifacts.clickhouse;
     let mut needed = REPLACEMENT_HEADROOM;
-    for (catalog, binary) in [
-        (postgres, paths.postgresql_binary(&postgres.version)),
-        (clickhouse, paths.clickhouse_binary(&clickhouse.version)),
-    ] {
-        if binary.is_file() {
-            continue;
-        }
-        let downloaded = [
-            paths.downloads().join(&catalog.filename),
-            partial_download_path(paths, catalog),
-        ]
-        .iter()
-        .find_map(|path| path.metadata().ok())
-        .map_or(0, |metadata| metadata.len());
-        needed += (6 * catalog.archive_size).saturating_sub(downloaded);
+    for artifact in missing_builds(paths, artifacts) {
+        let downloaded = download_paths(paths, artifact)
+            .iter()
+            .find_map(|path| path.metadata().ok())
+            .map_or(0, |metadata| metadata.len());
+        needed += (6 * artifact.archive_size).saturating_sub(downloaded);
     }
     needed
 }
@@ -215,8 +219,8 @@ async fn install_and_publish(
     Ok(manifest)
 }
 
-/// Under the runtime lock, delete everything but the recorded and catalog builds and the catalog's downloads: old builds and archives, and stale staging.
-/// Retiring ClickHouse frees about 0.7 GB including its archive. A restore can download it again.
+/// Under the runtime lock, delete everything but the recorded and catalog builds and the downloads of builds still to install: old builds, stale downloads and stale staging.
+/// A restore whose builds are gone downloads them again.
 /// Cleanup is best effort. The next start retries failed deletions and any lost in a crash.
 pub(crate) fn remove_unused_artifacts(
     paths: &RuntimePaths,
@@ -229,9 +233,8 @@ pub(crate) fn remove_unused_artifacts(
         paths.clickhouse_dir(&recorded.clickhouse.version),
         paths.clickhouse_dir(&artifacts.clickhouse.version),
     ];
-    for artifact in [&artifacts.postgresql, &artifacts.clickhouse] {
-        kept.push(paths.downloads().join(&artifact.filename));
-        kept.push(partial_download_path(paths, artifact));
+    for artifact in missing_builds(paths, artifacts) {
+        kept.extend(download_paths(paths, artifact));
     }
     let remove = |directory: PathBuf| -> Result<()> {
         for entry in std::fs::read_dir(&directory)? {
@@ -249,22 +252,21 @@ pub(crate) fn remove_unused_artifacts(
         }
         Ok(())
     };
-    for directory in [paths.downloads()]
-        .into_iter()
-        .chain(paths.build_directories())
-    {
+    for directory in std::iter::once(paths.downloads()).chain(paths.build_directories()) {
         if let Err(error) = remove(directory) {
             eprintln!("warning: could not delete unused artifacts: {error:#}");
         }
     }
 }
 
-/// Keyed by digest, so bytes of another release's asset with the same name are never resumed.
-fn partial_download_path(paths: &RuntimePaths, artifact: &Artifact) -> PathBuf {
-    paths.downloads().join(format!(
+/// The verified archive and the partial download. The partial is keyed by digest, so bytes of another release's asset with the same name are never resumed.
+fn download_paths(paths: &RuntimePaths, artifact: &Artifact) -> [PathBuf; 2] {
+    let archive = paths.downloads().join(&artifact.filename);
+    let partial = paths.downloads().join(format!(
         ".{}.{}.partial",
         artifact.filename, artifact.sha256
-    ))
+    ));
+    [archive, partial]
 }
 
 /// ClickHouse's x86 builds target x86-64-v3 (with PCLMULQDQ) since 26.6 and may die of an illegal instruction anywhere on an older CPU, even after `--version` ran.
@@ -343,8 +345,7 @@ async fn install_clickhouse(paths: &RuntimePaths, artifact: &Artifact) -> Result
 }
 
 async fn download_verified(paths: &RuntimePaths, artifact: &Artifact) -> Result<PathBuf> {
-    let destination = paths.downloads().join(&artifact.filename);
-    let partial = partial_download_path(paths, artifact);
+    let [destination, partial] = download_paths(paths, artifact);
     if destination.exists() {
         validate_private_file(&destination)?;
         if sha256(&destination)? == artifact.sha256 {
@@ -750,9 +751,9 @@ mod tests {
             installed_sha256: None,
             format: ArchiveFormat::Executable,
         };
-        let partial = partial_download_path(&paths, &artifact(""));
+        let [archive, partial] = download_paths(&paths, &artifact(""));
         let download = async |url: &str| {
-            let _ = std::fs::remove_file(paths.downloads().join("archive"));
+            let _ = std::fs::remove_file(&archive);
             download_verified(&paths, &artifact(url))
                 .await
                 .map(|path| std::fs::read(path).unwrap())
@@ -952,7 +953,7 @@ mod tests {
         next.postgresql.filename = "postgresql-17.11.0-test.tar.gz".to_owned();
         next.postgresql.archive_size = archive.len() as u64;
         next.postgresql.sha256 = sha256_of(archive.as_slice()).unwrap();
-        write_download(&paths.downloads().join(&next.postgresql.filename), &archive);
+        write_download(&download_paths(paths, &next.postgresql)[0], &archive);
         next
     }
 
@@ -984,10 +985,7 @@ mod tests {
         next.clickhouse.sha256 = sha256_of(clickhouse).unwrap();
         // Running the stand-in does not rewrite it, as the macOS asset's first run does.
         next.clickhouse.installed_sha256 = Some(next.clickhouse.sha256.clone());
-        write_download(
-            &paths.downloads().join(&next.clickhouse.filename),
-            clickhouse,
-        );
+        write_download(&download_paths(paths, &next.clickhouse)[0], clickhouse);
         next
     }
 
@@ -1004,15 +1002,15 @@ mod tests {
             FAKE_CLICKHOUSE_26_11,
         );
         // The first attempt installs PostgreSQL, then finds its ClickHouse download damaged.
-        std::fs::remove_file(paths.downloads().join(&next.clickhouse.filename)).unwrap();
-        let partial = partial_download_path(&paths, &next.clickhouse);
+        let [archive, partial] = download_paths(&paths, &next.clickhouse);
+        std::fs::remove_file(archive).unwrap();
         write_download(&partial, &[0; FAKE_CLICKHOUSE_26_11.len()]);
+        let no_downloads = || std::fs::read_dir(paths.downloads()).unwrap().count() == 0;
         let manifest = block_on(replace_predecessors(&paths, &next, recorded.clone()));
         assert_eq!(manifest, recorded);
-        assert!(!partial.exists());
-        // The next start keeps the PostgreSQL it installed, and needs only ClickHouse.
-        remove_unused_artifacts(&paths, &recorded, &next);
+        // It keeps the PostgreSQL build but not its archive, so the next attempt needs only ClickHouse.
         assert!(paths.postgresql_binary("17.11.0").is_file());
+        assert!(no_downloads());
         write_download(&partial, FAKE_CLICKHOUSE_26_11);
 
         let manifest = block_on(replace_predecessors(&paths, &next, recorded.clone()));
@@ -1027,9 +1025,10 @@ mod tests {
         assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), manifest);
         validate_postgresql(&paths.postgresql_binary("17.11.0"), "17.11.0").unwrap();
         assert!(paths.clickhouse_binary("26.11.24.18").is_file());
-        // The replaced builds stay until `remove_unused_artifacts` runs.
+        // The replaced builds stay until the next start's cleanup, but no archive does.
         assert!(paths.postgresql_binary("17.10.0").is_file());
         assert!(paths.clickhouse_binary("25.3.14.14").is_file());
+        assert!(no_downloads());
     }
 
     #[test]
@@ -1045,8 +1044,7 @@ mod tests {
         assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
         assert!(!staging.exists());
         // The verified archive stays for the next attempt.
-        let archive = paths.downloads().join(&broken.clickhouse.filename);
-        assert!(archive.is_file());
+        assert!(download_paths(&paths, &broken.clickhouse)[0].is_file());
 
         // An attempt killed while expanding and a cleanup killed while deleting each leave part of a build.
         for leftover in [&staging, &destination] {
@@ -1060,44 +1058,49 @@ mod tests {
     }
 
     #[test]
-    fn only_recorded_and_catalog_artifacts_are_kept() {
+    fn cleanup_keeps_named_builds_and_the_downloads_of_missing_ones() {
         let (_temporary, paths, installed, recorded) = install_stand_in();
         let next = cached_clickhouse_replacement(&paths, &installed, FAKE_CLICKHOUSE);
-        write_executable(&paths.clickhouse_binary("26.11.24.18"), FAKE_CLICKHOUSE);
         let downloads = paths.downloads();
-        let resumable = partial_download_path(&paths, &next.clickhouse);
-        let stale = [
+        let [archive, resumable] = download_paths(&paths, &next.clickhouse);
+        let stale_directories = [
             paths.clickhouse_dir("24.8.1.1"),
             // Left by an attempt that was killed.
             paths.clickhouse_dir(".installing"),
+        ];
+        let stale_files = [
             downloads.join("clickhouse-older-test"),
             downloads.join(".clickhouse-older-test.partial"),
+            // Its build is installed. Older launchers kept it.
+            downloads.join(&next.postgresql.filename),
         ];
-        for path in &stale[..2] {
+        for path in &stale_directories {
             ensure_private_dir(path).unwrap();
         }
-        for path in [&stale[2], &stale[3], &resumable] {
+        for path in stale_files.iter().chain([&resumable]) {
             std::fs::write(path, b"bytes").unwrap();
         }
 
-        // A start that could not replace the recorded builds keeps them beside the catalog's.
+        // Before a replacement.
         remove_unused_artifacts(&paths, &recorded, &next);
-        for path in &stale {
+        for path in stale_directories.iter().chain(&stale_files) {
             assert!(!path.exists(), "{}", path.display());
         }
         for path in [
-            paths.clickhouse_binary("25.3.14.14"),
-            paths.clickhouse_binary("26.11.24.18"),
-            paths.postgresql_binary("17.10.0"),
-            downloads.join(&next.clickhouse.filename),
-            resumable,
+            &paths.clickhouse_binary("25.3.14.14"),
+            &paths.postgresql_binary("17.10.0"),
+            &archive,
+            &resumable,
         ] {
             assert!(path.exists(), "{}", path.display());
         }
 
+        // At the start after one.
+        write_executable(&paths.clickhouse_binary("26.11.24.18"), FAKE_CLICKHOUSE);
         let mut upgraded = recorded.clone();
         upgraded.clickhouse = next.clickhouse.identity();
         remove_unused_artifacts(&paths, &upgraded, &next);
+        assert!(!archive.exists() && !resumable.exists());
         assert!(!paths.clickhouse_dir("25.3.14.14").exists());
         assert!(paths.clickhouse_binary("26.11.24.18").is_file());
     }
@@ -1113,15 +1116,11 @@ mod tests {
         let space = || replacement_space(&paths, &catalog);
         assert_eq!(space(), 6600);
         // A cached archive still needs room to expand. An installed build needs none.
-        ensure_private_dir(&paths.downloads()).unwrap();
-        write_download(
-            &paths.downloads().join(&catalog.postgresql.filename),
-            &[0; 100],
-        );
+        write_download(&download_paths(&paths, &catalog.postgresql)[0], &[0; 100]);
         assert_eq!(space(), 6500);
         write_executable(&paths.postgresql_binary(&catalog.postgresql.version), b"pg");
         assert_eq!(space(), 6000);
-        std::fs::write(partial_download_path(&paths, &catalog.clickhouse), [0; 400]).unwrap();
+        write_download(&download_paths(&paths, &catalog.clickhouse)[1], &[0; 400]);
         assert_eq!(space(), 5600);
         write_executable(&paths.clickhouse_binary(&catalog.clickhouse.version), b"ch");
         assert_eq!(space(), 0);
@@ -1161,7 +1160,8 @@ echo 'postgres (PostgreSQL) 17.11'
         let _serial = crate::serialize_process_test();
         let (_temporary, paths, installed, recorded) = install_stand_in();
         let mut next = cached_clickhouse_replacement(&paths, &installed, FAKE_CLICKHOUSE_26_11);
-        std::fs::remove_file(paths.downloads().join(&next.clickhouse.filename)).unwrap();
+        let [archive, partial] = download_paths(&paths, &next.clickhouse);
+        std::fs::remove_file(archive).unwrap();
         let (first, rest) = FAKE_CLICKHOUSE_26_11.split_at(10);
 
         let (url, server) = serve_request(move |stream| {
@@ -1181,9 +1181,7 @@ echo 'postgres (PostgreSQL) 17.11'
         assert_eq!(manifest, recorded);
         assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
         server.join().unwrap();
-        // The next start's cleanup keeps what arrived.
-        remove_unused_artifacts(&paths, &recorded, &next);
-        let partial = partial_download_path(&paths, &next.clickhouse);
+        // The cleanup keeps what arrived.
         assert_eq!(std::fs::read(partial).unwrap(), first);
 
         let (url, server) = serve_request(move |stream| {

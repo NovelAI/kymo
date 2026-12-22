@@ -275,6 +275,7 @@ impl RuntimeManifest {
 }
 
 /// Qualified in-place upgrades (recorded release, catalog release). Pairs do not chain.
+/// After 26.11, move only to LTS releases (`.3` and `.8`): each move is one-way and costs every installation a download of 200 to 260 MB.
 /// At each bump, qualify a direct pair for every release we still support. Offline or CPU-limited hosts may have skipped several upgrades. Without a pair, the launcher refuses the installation.
 /// Record the new release before its first start, which begins writing parts the old release cannot read.
 const CLICKHOUSE_UPGRADES: &[(&str, &str)] = &[("25.3.14.14", "26.11.24.18")];
