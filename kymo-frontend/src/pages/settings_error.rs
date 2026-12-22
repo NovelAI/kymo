@@ -12,7 +12,7 @@ pub fn SettingsErrorPage(project_id: PathId) -> Element {
         project_id: project_id.clone(),
         chart: None.into(),
     };
-    let reload_url = project_page.to_string();
+    let reload_url = router().prefix().unwrap_or_default() + &project_page.to_string();
     let project_id = project_id.0;
 
     rsx! {

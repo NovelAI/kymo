@@ -1,4 +1,6 @@
+use dioxus::prelude::dioxus_router::routable::ToRouteSegments;
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::components::dashboard_layout::DashboardLayout;
 use crate::pages::project_page::ProjectPage;
@@ -68,6 +70,24 @@ impl std::str::FromStr for PathId {
     }
 }
 
+/// The segments of an address no other route takes. The router rewrites an address on load when its route formats differently, so these are escaped like `PathId`s: `..%2Fr1` written as `../r1` would open a run. The parser drops one trailing `/`, as on every route.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnknownPath(Vec<PathId>);
+
+/// The router reads a catch-all into any `FromIterator<String>`.
+impl FromIterator<String> for UnknownPath {
+    fn from_iter<I: IntoIterator<Item = String>>(segments: I) -> Self {
+        Self(segments.into_iter().map(PathId).collect())
+    }
+}
+
+impl ToRouteSegments for UnknownPath {
+    fn display_route_segments(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let segments: Vec<_> = self.0.iter().map(PathId::to_string).collect();
+        segments.display_route_segments(f)
+    }
+}
+
 #[derive(Routable, Clone, PartialEq, Debug)]
 pub enum Route {
     #[route("/")]
@@ -99,7 +119,7 @@ pub enum Route {
     #[end_layout]
     #[end_nest]
     #[route("/:..segments")]
-    NotFound { segments: Vec<String> },
+    NotFound { segments: UnknownPath },
 }
 
 impl Route {
@@ -123,43 +143,57 @@ impl Route {
     }
 }
 
-// The route of the entry the last focus push created, carried along by `focus_chart`'s chart-to-chart rewrites of that entry. It proves "the current history entry is the one we pushed" only while the URL has continuously remained exactly this route — `note_route` clears it the moment anything else becomes current, because a *different* entry with the same route can only be reached by passing through some other route first (identical consecutive pushes are deduped by the router). While the proof holds, the entry below ours is necessarily the pre-open page (entries below an existing entry are immutable), so popping is safe.
-thread_local! {
-    static FOCUS_PUSH: std::cell::RefCell<Option<Route>> = const { std::cell::RefCell::new(None) };
+/// The `[scroll x, scroll y]` array Dioxus keeps as the current history entry's `history.state`; `None` on an entry the browser made itself (an edited `#fragment`). A third element marks an entry that `focus_chart` pushed, and stays with that entry however the user comes back to it. Dioxus reads only the first two, and writes a fresh pair, which drops the mark, on a load, on `replace`, and when another page is pushed from the entry.
+fn entry_state() -> Option<(web_sys::History, js_sys::Array)> {
+    let history = web_sys::window()?.history().ok()?;
+    let state = history.state().ok()?.dyn_into().ok()?;
+    Some((history, state))
 }
 
-/// Called by ProjectDashboard on every render (it re-renders on each route change); any current route other than the recorded one invalidates the pop-on-dismiss record above.
-pub fn note_route(route: &Route) {
-    FOCUS_PUSH.with_borrow_mut(|rec| {
-        if rec.as_ref().is_some_and(|r| r != route) {
-            *rec = None;
-        }
-    });
+/// Marks the current entry as one `focus_chart` pushed. WebKit allows 100 history writes in 10 s; each ←/→ on a marked entry costs two, the rewrite and this one.
+fn mark_entry() {
+    if let Some((history, state)) = entry_state() {
+        state.set(2, true.into());
+        let _ = history.replace_state(&state, "");
+    }
+}
+
+/// Whether the current entry is marked. Clears only the page's copy of the mark, so a second dismissal before the pop's `popstate` cannot pop another page; the stored one stays for Forward.
+fn take_mark() -> bool {
+    let Some((_, state)) = entry_state() else {
+        return false;
+    };
+    let marked = state.get(2).is_truthy();
+    state.set(2, false.into());
+    marked
 }
 
 /// Focus or unfocus a chart by rewriting the current URL's `?chart=` param — the maximize overlay's source of truth (synced by ProjectDashboard) and a shareable link to the focused chart.
-/// Focusing pushes, so Back dismisses the overlay; moving from one focused chart to another (←/→) rewrites that entry in place, so Back still dismisses rather than stepping back through charts. Dismissing pops the entry that push created when it's provably still the current one (see `FOCUS_PUSH`), so open→Esc leaves no duplicate entry for Back to eat; otherwise — direct chart link, or the URL moved under the overlay — it rewrites in place.
+/// Focusing pushes and ←/→ rewrites that entry in place, so one Back dismisses the overlay. Dismissing pops the same entry (see `take_mark`), landing on the page the chart was opened from with no duplicate left for Back; a direct chart link, or a chart carried to another page, is rewritten in place instead.
 pub fn focus_chart(chart: Option<String>) {
     let current: Route = router().current();
     let target = current.with_chart(chart);
     if target == current {
         return;
     }
-    let ours = FOCUS_PUSH.take().is_some_and(|route| route == current);
     if current.chart_param().is_none() {
-        navigator().push(target.clone());
-        FOCUS_PUSH.set(Some(target));
-    } else if ours && target.chart_param().is_none() {
+        navigator().push(target);
+        mark_entry();
+        return;
+    }
+    let pushed = take_mark();
+    if pushed && target.chart_param().is_none() {
         navigator().go_back();
     } else {
-        // A chart-to-chart rewrite keeps our entry, so the proof moves with it.
-        FOCUS_PUSH.set(ours.then(|| target.clone()));
         navigator().replace(target);
+        if pushed {
+            mark_entry();
+        }
     }
 }
 
 #[component]
-fn NotFound(segments: Vec<String>) -> Element {
+fn NotFound(segments: UnknownPath) -> Element {
     rsx! {
         document::Title { "Page not found — kymo" }
         main { class: "not-found",
@@ -265,6 +299,20 @@ mod route_tests {
                 chart: None.into(),
             }
         );
+    }
+
+    #[test]
+    fn an_unknown_address_is_written_back_as_it_was() {
+        for url in [
+            "/plain%20proj/x/..%2Fr1",
+            "/p/r/a%5Cb",
+            "/p/r/trial%2520a",
+            "/p/r/caf%C3%A9",
+        ] {
+            let route = Route::from_str(url).unwrap();
+            assert!(matches!(route, Route::NotFound { .. }), "{url}: {route:?}");
+            assert_eq!(route.to_string(), url);
+        }
     }
 
     #[test]

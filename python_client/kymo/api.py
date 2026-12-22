@@ -6,6 +6,7 @@ Uses only read RPCs and CDN GETs, so it is safe to point at runs that are still 
 import json
 import math
 import multiprocessing
+import operator
 import os
 import threading
 from dataclasses import dataclass
@@ -32,18 +33,20 @@ _NONFINITE = {1: math.nan, 2: math.inf, 3: -math.inf}
 _channel_opened = False
 
 
-def _check_fork_safe() -> None:
-    """Refuse a forked upload worker after this process started gRPC.
-
-    Forking after gRPC starts has hung worker shutdown; client.py _run_control_rpc keeps the trainer gRPC-free for the same reason. allow_none=False would pin the process-wide start method, so fall back to the platform default instead.
-    """
-    if not _channel_opened:
-        return
-    method = (
+def _start_method() -> str:
+    """The multiprocessing start method the upload worker will use: the program's, else the platform's default, read without fixing it, so that a program whose init() fails can still set one."""
+    return (
         multiprocessing.get_start_method(allow_none=True)
         or multiprocessing.get_all_start_methods()[0]
     )
-    if method == "fork":
+
+
+def _check_fork_safe() -> None:
+    """Refuse a forked upload worker after this process started gRPC.
+
+    Forking after gRPC starts has hung worker shutdown; client.py _run_control_rpc keeps the trainer gRPC-free for the same reason.
+    """
+    if _channel_opened and _start_method() == "fork":
         raise RuntimeError(
             "kymo.init() forks its upload worker, which is unsafe after kymo.Api "
             "opened a gRPC channel in this process. Read from a separate process, "
@@ -353,13 +356,17 @@ class Api:
     ) -> Logs:
         """Captured console lines from the named streams, merged as the server orders them: by step (capture time), then stream name.
 
-        ``offset=None`` reads the last ``limit`` lines; ``limit=None`` reads to the end, so with neither it reads the whole stream. ``search`` is a case-insensitive substring filter applied by the server, and indexes then count filtered lines; the server scans the whole stream for every page of a search, so bound ``limit`` on long runs. ``total_lines`` comes from the first successful response.
+        ``offset=None`` reads the last ``limit`` lines; ``limit=None`` reads to the end, so with neither it reads the whole stream. ``search`` is a case-insensitive substring filter applied by the server, and indexes then count filtered lines; the server scans the whole stream for every page of a search, so bound ``limit`` on long runs. ``total_lines`` comes from the first successful response, and no read goes past it, so lines a live run starts meanwhile are left out.
         """
         if isinstance(streams, str):
             raise TypeError("kymo.Api.logs: streams must be a sequence of metric names")
         if not streams:
             raise ValueError("kymo.Api.logs: no streams named")
-        if (offset is not None and offset < 0) or (limit is not None and limit < 0):
+        tail = offset is None and limit is not None
+        # NumPy integers can wrap or raise in the arithmetic below.
+        offset = 0 if offset is None else operator.index(offset)
+        limit = math.inf if limit is None else operator.index(limit)
+        if offset < 0 or limit < 0:
             raise ValueError("kymo.Api.logs: offset and limit must be >= 0")
         req = pb.QueryTextWindowRequest(
             project_id=project_id,
@@ -373,15 +380,16 @@ class Api:
             req.line_offset, req.line_limit = 2**63, 1
             return self._rpc("QueryTextWindow", req).total_lines
 
-        # The total places a tail and ends a read without a limit, and is all a limit of 0 asks for. A window given by offset and a nonzero limit needs no probe, since its first page brings the total; under a search a probe is one more scan of the whole stream.
-        total = probe() if offset is None or not limit else None
-        if offset is None:
-            offset = 0 if limit is None else max(0, total - limit)
+        # The total places a tail, and is all a limit of 0 asks for. Any other window needs no probe, since its first page brings the total; under a search a probe is one more scan of the whole stream.
+        total = probe() if tail or limit == 0 else None
+        if tail:
+            offset = max(0, total - limit)
         # Indexes bound the window, so lines that vanish mid-read leave a gap rather than pull in lines past its end.
-        end = total if limit is None else offset + limit
+        end = offset + limit
         lines = []
         page = _TEXT_WINDOW_LINES
-        while offset < end:
+        # Capped at the total, once known, so lines logged mid-read stay out.
+        while total is None or offset < (end := min(end, total)):
             size = min(end - offset, page)
             req.line_offset, req.line_limit = offset, size
             try:
@@ -390,10 +398,12 @@ class Api:
                 # The server also caps a window's bytes (8 MiB, counting every chunk it overlaps), which long lines reach before 2000 of them.
                 if error.code() != grpc.StatusCode.RESOURCE_EXHAUSTED or size == 1:
                     raise
-                page = size // 2
                 if total is None:
                     # A search is also refused this way over a line too long to assemble, at every page size: the probe is then refused too and its error ends the read, where halving would scan the stream once for each size down to 1.
                     total = probe()
+                    # The refused window can have asked for more lines than there are.
+                    size = min(size, total - offset)
+                page = max(1, size // 2)
                 continue
             if total is None:
                 total = resp.total_lines

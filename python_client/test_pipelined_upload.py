@@ -2499,8 +2499,23 @@ print(k > 50, str(late).replace(" ", ""), 0.9 < armed <= 1)
                 self._init()
             client_module._run_control_rpc.assert_not_called()
 
+    def test_a_spawned_worker_needs_a_working_directory_before_any_side_effect(self):
+        # the worker's own start would raise the same, but with the previous run stopped and this one registered; the spool path is absolute, since a relative one reads the directory itself
+        with (
+            self._init_without_a_server(mock.Mock(), _is_initialized=True),
+            mock.patch.object(client_module, "_drain_and_shutdown") as shutdown,
+            mock.patch.object(
+                multiprocessing, "get_start_method", return_value="spawn"
+            ),
+            mock.patch("os.getcwd", side_effect=FileNotFoundError),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                self._init(spool_dir="/spool")
+            shutdown.assert_not_called()
+            client_module._run_control_rpc.assert_not_called()
+
     def test_the_tracker_start_leaves_the_start_method_unset(self):
-        # An init() whose InitRun fails leaves the program free to set the start method, as kymo.api._check_fork_safe does.
+        # An init() whose InitRun fails leaves the program free to set the start method.
         with (
             mock.patch.object(
                 multiprocessing.context._default_context, "_actual_context", None
@@ -3057,6 +3072,23 @@ class RunMetadataTests(unittest.TestCase):
         self.assertEqual(system["username"], "someone")
         self.assertEqual(list(system)[:4], ["hostname", "os", "username", "cwd"])
 
+    def test_a_deleted_working_directory_is_left_out(self):
+        # argv names no script, then a relative one that is still reachable from there.
+        self.addCleanup(os.chdir, os.getcwd())
+        with tempfile.TemporaryDirectory() as parent:
+            with open(os.path.join(parent, "train.py"), "w"):
+                pass
+            with tempfile.TemporaryDirectory(dir=parent) as deleted:
+                os.chdir(deleted)
+            for script in ("-c", "../train.py"):
+                with (
+                    self.subTest(script=script),
+                    mock.patch.object(sys, "argv", [script]),
+                ):
+                    meta = client_module._collect_run_metadata(None)["meta"]
+                    self.assertNotIn("cwd", meta["system"])
+                    self.assertEqual(meta["system"]["command"], script)
+
     def test_slurm_metadata_excludes_the_jwt_bearer_token(self):
         token = "sentinel-slurm-secret"
         with mock.patch.dict(
@@ -3104,6 +3136,7 @@ class RunMetadataTests(unittest.TestCase):
                 mock.patch.dict(
                     os.environ, {"PATH": bin_dir + os.pathsep + os.environ["PATH"]}
                 ),
+                mock.patch.object(sys, "argv", ["-c"]),
                 mock.patch.object(client_module, "_GIT_METADATA_TIMEOUT", 0.2),
                 mock.patch.object(
                     client_module.subprocess, "check_output", side_effect=counted
@@ -3117,7 +3150,7 @@ class RunMetadataTests(unittest.TestCase):
         self.assertEqual(calls, [["remote", "get-url", "origin"]])
         self.assertEqual(len(logs.records), 1)
         self.assertIn(
-            "git remote get-url origin took longer than 0.2 s",
+            f"git remote get-url origin took longer than 0.2 s in {os.getcwd()}:",
             logs.records[0].getMessage(),
         )
 

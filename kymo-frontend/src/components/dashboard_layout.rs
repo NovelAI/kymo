@@ -162,7 +162,6 @@ fn ProjectDashboard(project_id: String) -> Element {
     // exists only when a run the user can see logged its metric. The route
     // is the authority for the run page.
     let route = use_route::<Route>();
-    crate::route::note_route(&route);
     let scope_run = match &route {
         Route::RunPage { run_id, .. } => Some(run_id.0.clone()),
         _ => None,

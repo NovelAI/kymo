@@ -1172,9 +1172,9 @@ def import_console_log(sender, ctx, run_dir, max_bytes):
     """files/console_log.jsonl.gz: the console log wandb streamed while the run
     was alive ({"t": iso, "level": "info"|"error", "line": str} per line), with
     per-line timestamps and the stdout/stderr split. Consecutive same-stream
-    lines are chunked (newline-joined, <= TEXT_CHUNK_CHARS) into text_ts points
-    stepped by the chunk's first timestamp, matching how kymo's own capture
-    batches lines."""
+    lines are chunked (<= TEXT_CHUNK_CHARS with their newlines, unless one line
+    alone is longer) into text_ts points stepped from the chunk's first
+    timestamp."""
     c = sender.c
     path = run_dir / "files" / "console_log.jsonl.gz"
     if not path.is_file():
@@ -1492,7 +1492,7 @@ def project_runs_sorted(proj_dir):
     return runs
 
 
-# Runs shard across worker processes: a run's stream, media pool, and bookkeeping live in the process that imports it. The parent registers each project's runs chronologically before any data work, so within a pass ordinals follow created_at whatever order workers finish in.
+# Runs shard across worker processes: a run's stream, media pool, and bookkeeping live in the process that imports it.
 _WORKER = None  # this process's Sender, created by _worker_init
 
 
@@ -1785,17 +1785,19 @@ def main():
                 if len(tasks) == cfg.limit_runs:
                     continue
                 if pool is not None:
-                    # Chronological, before any worker touches the project. Hosted, ~40 attempts with the capped backoff is ~17 minutes of patience, enough to ride out a server roll. A per-run refusal (a trashed run, an invalid name) is left to the run's own ImportRun in its worker, which fails only that run.
+                    # In `project_runs_sorted`'s order, before any worker touches the project, so ordinals follow it whatever order workers finish in (the module docstring's known limitations name the exceptions).
                     if cfg.installation and not tasks:
                         # The project's first registration: the scan so far can outlast ensure's short hold, and each ImportRun after it keeps the stack awake.
                         _WORKER.refresh_local()
                     run_id, run_name, created_ms, _ = run_identity(dirname, run_meta)
+                    # Hosted, ~40 attempts with the capped backoff is ~17 minutes of patience, enough to ride out a server roll.
                     attempts = 1 if cfg.installation else 40
                     try:
                         _WORKER.init_run(
                             project_id, run_id, run_name, created_ms, attempts=attempts
                         )
                     except grpc.RpcError as e:
+                        # A per-run refusal (a trashed run, an invalid name) is left to the run's own ImportRun in its worker, which fails only that run.
                         # Locally a stack has no roll to ride out, and one that stopped mid-pass comes back only through a worker's own ensure, whose ImportRun then registers the run: this pass just orders the runs.
                         if not (
                             cfg.installation or e.code().name in Sender._NO_RETRY_CODES

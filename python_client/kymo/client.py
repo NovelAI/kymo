@@ -55,7 +55,7 @@ from kymo import _capture, _gpu
 from kymo._cdn import _freeze_json, encoded_gallery_item, gallery_manifest
 from kymo._control_rpc import BOOTSTRAP as _CONTROL_BOOTSTRAP, _ended
 from kymo._log import logger as _log
-from kymo.api import _check_fork_safe
+from kymo.api import _check_fork_safe, _start_method
 from kymo._wire import (
     _CDN_EXTENSIONS,
     _F32_OVERFLOW,
@@ -531,6 +531,9 @@ def init(
     if config is not None:
         config = _snapshot_config(config)
     _check_fork_safe()
+    if _start_method() != "fork":
+        # The upload worker's start then reads the working directory, and raises if it was deleted: raise here instead, before a previous run is stopped or this one registered.
+        os.getcwd()
     # The upload child inherits this cwd, while the parent can change cwd before shutdown inventory/salvage. Freeze one shared location now.
     spool_dir = os.path.abspath(spool_dir or default_spool_dir())
 
@@ -782,12 +785,7 @@ def _start_resource_tracker() -> None:
 
     One the program starts itself, before init() or through a non-fork context of its own (a fork program's get_context("spawn")), keeps its own mask.
     """
-    # Read without fixing it, as _check_fork_safe does: an init() whose InitRun fails leaves the start method to the program.
-    method = (
-        multiprocessing.get_start_method(allow_none=True)
-        or multiprocessing.get_all_start_methods()[0]
-    )
-    if method != "fork":
+    if _start_method() != "fork":
         from multiprocessing import resource_tracker
 
         _with_group_signals_blocked(resource_tracker.ensure_running)
@@ -2187,21 +2185,23 @@ def _collect_run_metadata(config: Optional[dict]) -> dict:
     }
 
     # System
+    system = {"hostname": socket.gethostname(), "os": platform.system()}
     # The username is left out where there is none to find: under a uid with no passwd entry and no name in LOGNAME, USER, LNAME or USERNAME (a container run as an arbitrary user), getuser() raises KeyError before Python 3.13 and OSError from 3.13 on.
     try:
-        username = {"username": getpass.getuser()}
+        system["username"] = getpass.getuser()
     except Exception:
-        username = {}
-    system = {
-        "hostname": socket.gethostname(),
-        "os": platform.system(),
-        **username,
-        "cwd": os.getcwd(),
-        "command": shlex.join(sys.argv),
-        "python_version": platform.python_version(),
-        "python_executable": sys.executable,
-        "cpu_count": os.cpu_count(),
-    }
+        pass
+    # Likewise the working directory, which may have been deleted.
+    try:
+        system["cwd"] = os.getcwd()
+    except OSError:
+        pass
+    system.update(
+        command=shlex.join(sys.argv),
+        python_version=platform.python_version(),
+        python_executable=sys.executable,
+        cpu_count=os.cpu_count(),
+    )
     try:
         system["logical_cpu_count"] = len(os.sched_getaffinity(0))
     except Exception:
@@ -2228,13 +2228,11 @@ def _collect_run_metadata(config: Optional[dict]) -> dict:
         pass
     meta["system"] = system
 
-    # Git at the launched training script's directory, not cwd. `git -C` walks up to the repo root from there.
+    # Git at the launched training script's directory, else cwd. `git -C` walks up to the repo root from there. With cwd deleted, a relative script path stays relative: git may still resolve it, and if not, only the git fields are lost.
     git = {}
-    repo_dir = (
-        os.path.dirname(os.path.abspath(sys.argv[0]))
-        if sys.argv and os.path.isfile(sys.argv[0])
-        else os.getcwd()
-    )
+    repo_dir = system.get("cwd", ".")
+    if sys.argv and os.path.isfile(sys.argv[0]):
+        repo_dir = os.path.dirname(os.path.join(repo_dir, sys.argv[0]))
     for key, args in (
         ("remote", ["remote", "get-url", "origin"]),
         ("commit", ["rev-parse", "HEAD"]),

@@ -1,6 +1,7 @@
 """Offline tests for kymo.Api. The gRPC layer is faked; nothing connects."""
 
 import concurrent.futures
+import itertools
 import json
 import math
 import multiprocessing
@@ -13,6 +14,7 @@ from unittest import mock
 
 import grpc
 import httpx
+import numpy as np
 
 import kymo
 from kymo import api as kymo_api
@@ -190,7 +192,7 @@ class RecordTests(unittest.TestCase):
 
 class LogsTests(unittest.TestCase):
     def read(self, total, pages, **kw):
-        # pages: indexed-line lists the windows return in order after the size probe
+        # pages: indexed-line lists the windows return in order; a probe gets none of them
         calls = []
 
         def qtw(req, timeout):
@@ -220,7 +222,7 @@ class LogsTests(unittest.TestCase):
             search="oom",
             limit=50,
         )
-        # the probe sits past every real stream, so it reads no payload; the default window is the tail
+        # the probe sits past every real stream, so it returns no lines; the default window is the tail
         self.assertEqual(calls, [(2**63, 1), (9950, 50)])
         self.assertEqual(lines[0], kymo_api.LogLine(9950, "logs/std_out", 9960, "T0"))
 
@@ -258,7 +260,7 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(
             [ln.index for ln in lines], [*range(0, 2000), *range(4000, 6000)]
         )
-        self.assertEqual(calls[1:], [(0, 2000), (2000, 2000), (4000, 2000)])
+        self.assertEqual(calls, [(0, 2000), (2000, 2000), (4000, 2000)])
 
     def test_no_progress_stops(self):
         # a page that re-anchored behind the cursor cannot advance it
@@ -266,11 +268,12 @@ class LogsTests(unittest.TestCase):
         self.assertEqual(([ln.index for ln in lines], len(calls)), ([40], 1))
 
     def test_whole_stream_and_offset_only_window(self):
-        lines, _ = self.read(3, [[(i, f"L{i}") for i in range(3)]])
+        # with no limit the first page brings the total, which ends the read: no probe
+        lines, calls = self.read(3, [[(i, f"L{i}") for i in range(3)]])
         self.assertEqual([ln.text for ln in lines], ["L0", "L1", "L2"])
-        # with no limit the window ends at the probed total, as Logs.total_lines reports, even while the stream grows
+        self.assertEqual(calls, [(0, 2000)])
         _, calls = self.read(100, [[(i, f"L{i}") for i in range(40, 100)]], offset=40)
-        self.assertEqual(calls[1], (40, 60))
+        self.assertEqual(calls, [(40, 2000)])
 
     def test_a_limit_of_zero_asks_for_the_total_alone(self):
         lines, calls = self.read(100, [], offset=40, limit=0)
@@ -298,24 +301,55 @@ class LogsTests(unittest.TestCase):
             (logs.total_lines, [ln.index for ln in logs.lines]), (5000, [1999, 2499])
         )
 
-    def stream(self, total, seen, refuse, **kw):
-        # a stream that holds still; the server refuses the windows `refuse` picks for its 8 MiB cap, which 2000 long lines can exceed
+    def stream(self, total, seen, refuse=lambda req: False, growth=0, **kw):
+        # a stream that gains `growth` lines after each answer; the server refuses the windows `refuse` picks for its 8 MiB cap, which 2000 long lines can exceed
+        totals = itertools.count(total, growth)
+
         def qtw(req, timeout):
             seen.append((req.line_offset, req.line_limit))
             if refuse(req):
                 raise RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED)
-            end = min(total, req.line_offset + req.line_limit)
+            total_now = next(totals)
+            end = min(total_now, req.line_offset + req.line_limit)
             lines = [
                 NS(line_index=i, metric_name="logs/std_out", step=0, text=f"L{i}")
                 for i in range(req.line_offset, end)
             ]
-            return NS(total_lines=total, lines=lines)
+            return NS(total_lines=total_now, lines=lines)
 
         return offline_api(NS(QueryTextWindow=qtw)).logs("p", "r", **kw)
 
+    def test_numpy_offset_and_limit_read_the_same_lines(self):
+        # np.nonzero() gives such offsets; as they are, a signed one overflows with a huge limit, and an unsigned limit past the total wraps
+        for kw, first in (
+            ({"offset": np.int64(40)}, 40),
+            ({"offset": np.int32(40), "limit": sys.maxsize}, 40),
+            ({"limit": np.uint64(5000)}, 0),
+        ):
+            with self.subTest(kw=kw):
+                logs = self.stream(3100, [], **kw)
+                self.assertEqual(
+                    [ln.index for ln in logs.lines], list(range(first, 3100))
+                )
+
+    def test_growing_stream_is_read_to_its_first_total(self):
+        # lines a live run adds mid-read stay out, so the rows never pass the total reported with them
+        for total, kw, windows in (
+            (0, {"limit": 50}, [(2**63, 1)]),
+            (30, {"limit": 50}, [(2**63, 1), (0, 30)]),
+            (2100, {"offset": 0, "limit": 5000}, [(0, 2000), (2000, 100)]),
+            (2100, {}, [(0, 2000), (2000, 100)]),
+        ):
+            with self.subTest(total=total, kw=kw):
+                seen = []
+                logs = self.stream(total, seen, growth=400, **kw)
+                self.assertEqual(logs.total_lines, total)
+                self.assertEqual([ln.index for ln in logs.lines], list(range(total)))
+                self.assertEqual(seen, windows)
+
     def test_oversized_window_halves_its_page(self):
         seen = []
-        logs = self.stream(600, seen, lambda req: req.line_limit > 500)
+        logs = self.stream(600, seen, lambda req: req.line_limit > 500, limit=600)
         self.assertEqual(len(logs.lines), 600)
         self.assertEqual([limit for _, limit in seen], [1, 600, 300, 300])
         with self.assertRaises(RpcError):
@@ -329,21 +363,29 @@ class LogsTests(unittest.TestCase):
         )
         self.assertEqual(len(logs.lines), 3000)
         self.assertEqual(
-            seen[1:], [(0, 2000), (0, 1000), (0, 500), (500, 1000), (1500, 1500)]
+            seen,
+            [
+                (0, 2000),
+                (2**63, 1),
+                (0, 1000),
+                (0, 500),
+                (500, 1000),
+                (1500, 1500),
+            ],
         )
 
     def test_refused_first_page_of_an_unprobed_window_probes_once(self):
-        # refused twice: the probe follows the first refusal only
+        # the probe follows the first refusal only; the retry asks for half the lines the refused window covered, not half its size
         seen = []
         logs = self.stream(
             8,
             seen,
             lambda req: req.line_offset == 0 and req.line_limit > 2,
             offset=0,
-            limit=8,
+            limit=20,
         )
         self.assertEqual((logs.total_lines, len(logs.lines)), (8, 8))
-        self.assertEqual(seen, [(0, 8), (2**63, 1), (0, 4), (0, 2), (2, 4), (6, 2)])
+        self.assertEqual(seen, [(0, 20), (2**63, 1), (0, 4), (0, 2), (2, 4), (6, 2)])
 
     def test_a_refused_probe_ends_the_read(self):
         # a search over a line too long for the server to assemble is refused at every size: the probe is refused too, and ends the read there
@@ -369,13 +411,6 @@ class LogsTests(unittest.TestCase):
         ):
             with self.assertRaises(error):
                 offline_api(NS()).logs("p", "r", **kw)
-
-    def test_huge_limit_pages_within_the_window_cap(self):
-        lines, calls = self.read(
-            3, [[(i, f"L{i}") for i in range(3)]], limit=sys.maxsize
-        )
-        self.assertEqual(calls[1], (0, 2000))
-        self.assertEqual(len(lines), 3)
 
 
 class FetchTests(unittest.TestCase):

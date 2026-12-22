@@ -27,13 +27,7 @@ pub(crate) async fn serve(
     axum::Extension(config): axum::Extension<LocalBrowserConfig>,
     axum::Extension(activity): axum::Extension<std::sync::Arc<crate::activity::ActivityTracker>>,
 ) -> Response {
-    let requested = uri.path().trim_start_matches('/');
-    let requested = if requested.is_empty() {
-        "index.html"
-    } else {
-        requested
-    };
-    let Some((name, asset)) = select_asset(generated::ASSETS, requested) else {
+    let Some((name, asset)) = select_asset(generated::ASSETS, uri.path()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if *name == "index.html" {
@@ -82,16 +76,10 @@ fn shell(bytes: &[u8], config: &LocalBrowserConfig) -> Response {
         .expect("static response headers are valid")
 }
 
-fn select_asset<'a, T>(assets: &'a [(&'a str, T)], requested: &str) -> Option<&'a (&'a str, T)> {
-    assets
-        .iter()
-        .find(|(candidate, _)| *candidate == requested)
-        .or_else(|| {
-            // Match hosted nginx's SPA fallback: project/run IDs are arbitrary path segments, including `assets` and names containing dots.
-            assets
-                .iter()
-                .find(|(candidate, _)| *candidate == "index.html")
-        })
+fn select_asset<'a, T>(assets: &'a [(&'a str, T)], path: &str) -> Option<&'a (&'a str, T)> {
+    let find = |name: &str| assets.iter().find(|(candidate, _)| *candidate == name);
+    // Any other path, `/` included, is a page's: project/run IDs are arbitrary path segments, including `assets` and names containing dots.
+    find(path.trim_start_matches('/')).or_else(|| find("index.html"))
 }
 
 #[cfg(test)]
@@ -99,13 +87,14 @@ mod tests {
     use super::select_asset;
 
     #[test]
-    fn embedded_routes_match_hosted_exact_asset_then_spa_precedence() {
+    fn an_exact_asset_path_serves_the_asset_and_any_other_the_shell() {
         let assets = [("index.html", 1), ("assets/app.js", 2)];
-        assert_eq!(select_asset(&assets, "assets/app.js").unwrap().1, 2);
+        assert_eq!(select_asset(&assets, "/assets/app.js").unwrap().1, 2);
         for route in [
-            "assets/project-run",
-            "project.with.dot/run.with.dot",
-            "_kymo/config.json",
+            "/",
+            "/assets/project-run",
+            "/project.with.dot/run.with.dot",
+            "/_kymo/config.json",
         ] {
             assert_eq!(select_asset(&assets, route).unwrap().1, 1, "{route}");
         }
