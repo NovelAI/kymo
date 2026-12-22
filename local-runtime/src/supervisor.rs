@@ -19,8 +19,8 @@ use kymo_local_runtime_core::manifest::{
     LaunchIntent, ProcessIdentity, RunningStack, RuntimeManifest, validate_browser_ports,
 };
 use kymo_local_runtime_core::paths::{
-    RuntimePaths, ensure_private_dir, reject_symlink, validate_confined_regular_file,
-    validate_private_file,
+    RuntimePaths, ensure_private_dir, private_dir_exists, reject_symlink, sync_parent,
+    validate_confined_regular_file, validate_private_file,
 };
 use kymo_local_runtime_core::profile::{CLICKHOUSE_USER, postgresql_configuration};
 use kymo_server::local_proto::local_runtime_control_client::LocalRuntimeControlClient;
@@ -28,7 +28,6 @@ use kymo_server::local_proto::{GetActivityRequest, GetActivityResponse, Shutdown
 use kymo_server::proto::ListProjectsRequest;
 use kymo_server::proto::kymo_client::KymoClient;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use sysinfo::{Pid, System};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -285,9 +284,9 @@ pub(crate) async fn ensure_running(
             }
         }
         // A live supervisor holds the runtime lock for its whole life, so acquiring it means nothing is running or starting.
-        if let Some(lock) = try_acquire_runtime_lock(paths)? {
+        if let Some(lock) = try_lock(&paths.runtime_lock())? {
             // `kymo stop` closes the start gate for its whole run, so a waking client cannot restart the stack under it.
-            if let Some(_gate) = try_acquire_start_gate(paths)? {
+            if let Some(_gate) = try_lock(&paths.start_gate())? {
                 // One start per call: a stack that stops again right away is reported, not restarted in a loop.
                 ensure!(
                     !started,
@@ -317,9 +316,11 @@ async fn start_with_lock(
     let mut manifest =
         RuntimeManifest::read_validated(paths, artifacts, env!("CARGO_PKG_VERSION"))?;
     clear_stopped_remnants(paths, &mut manifest)?;
-    // With the runtime lock held nothing runs the recorded builds: the one time they can be replaced.
-    if allow_install && manifest.postgresql.version != artifacts.postgresql.version {
-        manifest = crate::install::replace_predecessor(paths, artifacts, manifest).await;
+    // Clean up before a replacement measures free space. The builds it replaces go at the next start, since a concurrent ensure may be checking their files.
+    crate::install::remove_unused_artifacts(paths, &manifest, artifacts);
+    // Only replace builds once the runtime lock and process checks prove the stack is stopped.
+    if allow_install && manifest.predecessors(artifacts).next().is_some() {
+        manifest = crate::install::replace_predecessors(paths, artifacts, manifest).await;
     }
     // Starting fences older launchers out (validate_compatibility refuses a downgrade); stopping does not.
     if manifest.launcher_version != env!("CARGO_PKG_VERSION") {
@@ -441,7 +442,7 @@ pub(crate) async fn run(paths: &RuntimePaths) -> Result<()> {
     let _runtime_lock = unsafe { File::from_raw_fd(SUPERVISOR_LOCK_FD) };
     let ready = unsafe { StdUnixStream::from_raw_fd(SUPERVISOR_READY_FD) };
     install_rotating_process_log(&paths.state.join("supervisor.log"))?;
-    let result = run_inner(&ready).await;
+    let result = run_inner(paths, &ready).await;
     if let Err(error) = &result {
         let _ = write_ready(
             &ready,
@@ -454,17 +455,16 @@ pub(crate) async fn run(paths: &RuntimePaths) -> Result<()> {
     result
 }
 
-async fn run_inner(ready: &StdUnixStream) -> Result<()> {
-    let paths = RuntimePaths::discover()?;
+async fn run_inner(paths: &RuntimePaths, ready: &StdUnixStream) -> Result<()> {
     let artifacts = for_target(SupportedTarget::current()?)?;
     let mut manifest =
-        RuntimeManifest::read_validated(&paths, &artifacts, env!("CARGO_PKG_VERSION"))?;
+        RuntimeManifest::read_validated(paths, &artifacts, env!("CARGO_PKG_VERSION"))?;
     ensure!(
         manifest.running.is_none(),
         "runtime manifest already records a running stack"
     );
-    let runtime_root = runtime_root(&paths)?;
-    clean_reconstructible_state(&paths, &runtime_root)?;
+    let runtime_root = runtime_root(paths)?;
+    clean_reconstructible_state(paths, &runtime_root)?;
     ensure_private_dir(&runtime_root)?;
     let native_socket = runtime_root.join("grpc.sock");
     let upload_socket = runtime_root.join("upload.sock");
@@ -496,7 +496,7 @@ async fn run_inner(ready: &StdUnixStream) -> Result<()> {
         postgresql_socket_dir: postgresql_socket_dir.clone(),
         clickhouse_addr,
     };
-    let generation = generation::prepare(&paths, clickhouse_addr.port())?;
+    let generation = generation::prepare(paths, clickhouse_addr.port())?;
     let control_listener = bind_control(&control_socket)?;
 
     manifest.launching = Some(LaunchIntent {
@@ -509,7 +509,7 @@ async fn run_inner(ready: &StdUnixStream) -> Result<()> {
 
     let children = start_children(
         &mut LaunchRecord {
-            paths: &paths,
+            paths,
             manifest: &mut manifest,
         },
         &generation,
@@ -561,7 +561,7 @@ async fn run_inner(ready: &StdUnixStream) -> Result<()> {
         Err(error) => {
             let error = error.context("record started process identities");
             return stop_after_failure(
-                &paths,
+                paths,
                 &mut manifest,
                 &generation,
                 &native_socket,
@@ -578,7 +578,7 @@ async fn run_inner(ready: &StdUnixStream) -> Result<()> {
     if let Err(error) = manifest.write_atomic(&paths.manifest()) {
         let error = error.context("publish running stack");
         return stop_after_failure(
-            &paths,
+            paths,
             &mut manifest,
             &generation,
             &native_socket,
@@ -602,13 +602,13 @@ async fn run_inner(ready: &StdUnixStream) -> Result<()> {
         &generation,
         &endpoints,
         &native_socket,
-        &paths,
+        paths,
         &mut children,
     )
     .await;
     if let Err(error) = result {
         return stop_after_failure(
-            &paths,
+            paths,
             &mut manifest,
             &generation,
             &native_socket,
@@ -1003,7 +1003,7 @@ pub(crate) async fn stop(paths: &RuntimePaths, hold: bool) -> Result<()> {
     let deadline = tokio::time::Instant::now() + LAUNCH_TIMEOUT;
     // Closing the start gate first means that once this stack stops, nothing restarts it until this command ends; a launch already holding the gate finishes and is then stopped.
     let _gate = loop {
-        if let Some(gate) = try_acquire_start_gate(paths)? {
+        if let Some(gate) = try_lock(&paths.start_gate())? {
             break gate;
         }
         ensure!(
@@ -1015,7 +1015,7 @@ pub(crate) async fn stop(paths: &RuntimePaths, hold: bool) -> Result<()> {
     let mut signalled = false;
     let lock = loop {
         // The supervisor holds the runtime lock for its whole life; owning it proves nothing is running or starting.
-        if let Some(lock) = try_acquire_runtime_lock(paths)? {
+        if let Some(lock) = try_lock(&paths.runtime_lock())? {
             break lock;
         }
         let manifest =
@@ -1092,13 +1092,9 @@ async fn terminate_orphaned_stack(running: &RunningStack) {
 /// Replace the pinned browser ports of a stopped installation.
 pub(crate) fn set_browser_ports(paths: &RuntimePaths, dashboard: u16, cdn: u16) -> Result<()> {
     let artifacts = for_target(SupportedTarget::current()?)?;
-    let _lock = try_acquire_runtime_lock(paths)?.with_context(|| {
-        if start_gate_is_held(paths) {
-            "the local stack is held by `kymo stop --hold`; release it first"
-        } else {
-            "the local stack is running or starting; stop it with `kymo stop` first"
-        }
-    })?;
+    let _lock = try_lock(&paths.runtime_lock())?.context(
+        "the local stack is running, starting or held by `kymo stop --hold`; stop or release it first",
+    )?;
     let mut manifest =
         RuntimeManifest::read_validated(paths, &artifacts, env!("CARGO_PKG_VERSION"))?;
     clear_stopped_remnants(paths, &mut manifest)?;
@@ -1712,8 +1708,8 @@ fn runtime_root(paths: &RuntimePaths) -> Result<PathBuf> {
     let base = runtime_base()?;
     let user = base.join(format!("kymo-{}", unsafe { libc::geteuid() }));
     ensure_private_dir(&user)?;
-    let digest = Sha256::digest(paths.state.as_os_str().as_bytes());
-    Ok(user.join(&format!("{digest:x}")[..12]))
+    let digest = crate::install::sha256_of(paths.state.as_os_str().as_bytes())?;
+    Ok(user.join(&digest[..12]))
 }
 
 #[cfg(target_os = "linux")]
@@ -1746,26 +1742,14 @@ fn runtime_base() -> Result<PathBuf> {
 compile_error!("the kymo local supervisor supports only Linux and macOS");
 
 fn clean_reconstructible_state(paths: &RuntimePaths, runtime_root: &Path) -> Result<()> {
-    let generations = paths.generations();
-    for root in [runtime_root, generations.as_path()] {
-        match std::fs::symlink_metadata(root) {
-            Ok(_) => {
-                kymo_local_runtime_core::paths::validate_private_dir(root)?;
-                std::fs::remove_dir_all(root).with_context(|| {
-                    format!("remove stale reconstructible state {}", root.display())
-                })?;
-                sync_parent(root)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    for root in [runtime_root, &paths.generations()] {
+        if private_dir_exists(root)? {
+            std::fs::remove_dir_all(root).with_context(|| {
+                format!("remove stale reconstructible state {}", root.display())
+            })?;
+            sync_parent(root)?;
         }
     }
-    Ok(())
-}
-
-fn sync_parent(path: &Path) -> Result<()> {
-    let parent = path.parent().context("managed path has no parent")?;
-    File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -1791,7 +1775,7 @@ pub(crate) fn stack_environment() -> impl Iterator<Item = (&'static str, std::ff
 }
 
 pub(crate) fn acquire_runtime_lock(paths: &RuntimePaths) -> Result<File> {
-    try_acquire_runtime_lock(paths)?.context("local runtime is already being supervised or started")
+    try_lock(&paths.runtime_lock())?.context("local runtime is already being supervised or started")
 }
 
 pub(crate) fn unix_time_ms() -> u64 {
@@ -1805,21 +1789,14 @@ pub(crate) fn launch_is_overdue(launching: &LaunchIntent) -> bool {
     unix_time_ms().saturating_sub(launching.started_at_unix_ms) > LAUNCH_TIMEOUT.as_millis() as u64
 }
 
-pub(crate) fn runtime_lock_is_held(paths: &RuntimePaths) -> bool {
-    matches!(try_acquire_runtime_lock(paths), Ok(None))
-}
-
-pub(crate) fn start_gate_is_held(paths: &RuntimePaths) -> bool {
-    matches!(try_acquire_start_gate(paths), Ok(None))
-}
-
-fn try_acquire_runtime_lock(paths: &RuntimePaths) -> Result<Option<File>> {
-    try_lock(&paths.state.join("runtime.lock"))
-}
-
-/// Held by a starter only while it launches (never inherited by the supervisor), and by `kymo stop` for its whole run.
-fn try_acquire_start_gate(paths: &RuntimePaths) -> Result<Option<File>> {
-    try_lock(&paths.state.join("start.lock"))
+/// Diagnostics never create a lock file. A shared probe sees an exclusive holder without mistaking another probe for one.
+pub(crate) fn lock_is_held(path: &Path) -> bool {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|lock| FileExt::try_lock_shared(&lock))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 fn try_lock(path: &Path) -> Result<Option<File>> {
@@ -2093,7 +2070,7 @@ fn child_identity(child: &Child, executable: PathBuf) -> Result<ProcessIdentity>
 }
 
 fn process_identity(pid: u32, executable: PathBuf) -> Result<ProcessIdentity> {
-    let system = System::new_all();
+    let system = system_with_process(pid);
     let process = system
         .process(Pid::from_u32(pid))
         .with_context(|| format!("process {pid} is not running"))?;
@@ -2199,13 +2176,21 @@ fn boot_id() -> Option<String> {
     None
 }
 
-fn process_start_identity(pid: u32) -> Option<String> {
+/// `System::new_all` would read every process on the host, 0.25 s on a busy server, and `refresh_processes` leaves out the owner on Linux.
+fn system_with_process(pid: u32) -> System {
     let mut system = System::new();
-    system.refresh_processes(
+    system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
         true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_exe(sysinfo::UpdateKind::Always)
+            .with_user(sysinfo::UpdateKind::Always),
     );
     system
+}
+
+fn process_start_identity(pid: u32) -> Option<String> {
+    system_with_process(pid)
         .process(Pid::from_u32(pid))
         .map(|process| process.start_time().to_string())
 }
@@ -2285,6 +2270,7 @@ pub(crate) fn close_inherited_descriptors_on_exec() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::installed_paths;
 
     fn idle_snapshot(idle_for: Duration) -> GetActivityResponse {
         GetActivityResponse {
@@ -2535,25 +2521,6 @@ mod tests {
         assert!(total <= 64);
     }
 
-    fn installed_paths() -> (tempfile::TempDir, RuntimePaths, RuntimeManifest) {
-        let temporary = tempfile::tempdir().unwrap();
-        let paths =
-            RuntimePaths::under(temporary.path().canonicalize().unwrap().join("kymo")).unwrap();
-        paths.prepare().unwrap();
-        let artifacts = for_target(SupportedTarget::current().unwrap()).unwrap();
-        let installation_uuid =
-            kymo_local_runtime_core::manifest::initialize_installation_uuid(&paths).unwrap();
-        let manifest = RuntimeManifest::installed(
-            &artifacts,
-            installation_uuid,
-            env!("CARGO_PKG_VERSION"),
-            40_001,
-            40_002,
-        );
-        manifest.write_atomic(&paths.manifest()).unwrap();
-        (temporary, paths, manifest)
-    }
-
     fn exited_process_group() -> u32 {
         let mut child = std::process::Command::new("true")
             .process_group(0)
@@ -2748,8 +2715,8 @@ mod tests {
             (dashboard, cdn)
         );
 
-        let _supervisor = try_acquire_runtime_lock(&paths).unwrap().unwrap();
-        assert!(runtime_lock_is_held(&paths));
+        let _supervisor = acquire_runtime_lock(&paths).unwrap();
+        assert!(lock_is_held(&paths.runtime_lock()));
         assert!(set_browser_ports(&paths, cdn, dashboard).is_err());
     }
 

@@ -1,5 +1,7 @@
 Install with `pip install "kymo[local]"`, or `pip install kymo` if there will be a separate server. For an intro, see the [kymo README](https://github.com/NovelAI/kymo#readme).
 
+Local mode runs on Apple Silicon Macs and on Linux with an x86-64-v3 CPU and PCLMULQDQ. If you might return to an older kymo, [back up](https://github.com/NovelAI/kymo/blob/main/docs/local-deployment.md#data-locations-deletion-and-backup) before the newer version first installs or starts the stack. Even `kymo.init` can trigger a one-way database upgrade.
+
 ## Commands
 
 ```text
@@ -29,7 +31,7 @@ Metrics that cannot be delivered are written to a spool (`~/.cache/kymo/spool`, 
 
 Stop any scripts that are still logging, run `kymo stop`, and use `kymo doctor --json` to find the data, state, and cache directories. Deleting those three directories uninstalls local mode. The spool directory is separate; delete it only if you also want to discard undelivered data.
 
-For a backup, keep the stack stopped with `kymo stop --hold` while you copy the data directory and `state/runtime.json`. Put both back the same way to restore.
+For a backup, run `kymo stop --hold` and wait for it to confirm the hold. Copy the data directory and `state/runtime.json`, preserving symlinks and file modes. To restore, use `kymo stop --hold` from the version managing the current installation. Move the current `state/runtime.json` aside, replace the whole data directory, and put the backup's `runtime.json` back last. Release the hold before restarting with the desired version.
 
 ## Logging to a server
 

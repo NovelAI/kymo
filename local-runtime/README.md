@@ -17,7 +17,9 @@ kymo stop [--hold]
 kymo ports [--dashboard <port> --cdn <port>]
 ```
 
-`ensure` installs missing artifacts unless `KYMO_LOCAL_NO_INSTALL=1`, starts one stack when stopped (first replacing an earlier PostgreSQL build the installation records, as [local deployment](https://github.com/NovelAI/kymo/blob/main/docs/local-deployment.md#replacing-database-builds-at-the-next-start) describes), and returns the current installation UUID, endpoint generation, private client sockets, loopback browser origins, protocol range, and ephemeral server bearer. `MKDB2_LOCAL_NO_INSTALL` is rejected. Its JSON output is machine-oriented secret material and must not be logged. `start` is `ensure` without the JSON. Concurrent or repeated calls reuse the running supervisor.
+`ensure` reuses the running supervisor or starts one stack if stopped. By default it installs missing builds and tries to [replace older builds](https://github.com/NovelAI/kymo/blob/main/docs/local-deployment.md#replacing-database-builds-at-the-next-start) before startup. `KYMO_LOCAL_NO_INSTALL=1` disables both operations. `MKDB2_LOCAL_NO_INSTALL` is rejected.
+
+`ensure --json` returns the installation UUID, endpoint generation, private client sockets, loopback browser origins, protocol range, and ephemeral server bearer. **Never log this output.** `start` is `ensure` without the JSON.
 
 The supervisor starts PostgreSQL 17 on a private Unix socket, ClickHouse on pinned HTTPS, and `kymo-server` with separate native, upload, dashboard, and CDN transports. Lifecycle, recovery, `stop`/`--hold`, ports, idle shutdown, and the trust boundary are specified in [local deployment](https://github.com/NovelAI/kymo/blob/main/docs/local-deployment.md#runtime-identity-ports-and-lifecycle).
 
@@ -27,7 +29,7 @@ On macOS, short-lived sockets live below the canonical per-user temporary direct
 
 The artifact catalog is `../shared/local-runtime-artifacts.json`. Both this installer and the transport qualification harness consume it. The launcher also owns the shared laptop database profiles through `core`; changes to versions, exact sizes, hashes, listeners, or resource settings therefore re-run both workflows.
 
-The official macOS ClickHouse asset is a self-extracting executable: invoking `--version` expands the downloaded 107 MB stub in place to roughly 560 MB. The catalog's `installed_sha256` is the digest after that required expansion, so preparation must happen before installed-file validation.
+The official macOS ClickHouse asset is a self-extracting executable: invoking `--version` expands the downloaded 196 MB stub in place to roughly 950 MB. The catalog's `installed_sha256` is the digest after that required expansion, so preparation must happen before installed-file validation.
 
 Manifest format 1 is still pre-release. Its compatibility rule lives beside [`MANIFEST_FORMAT_VERSION`](https://github.com/NovelAI/kymo/blob/main/local-runtime/core/src/manifest.rs). A pre-release installation with an incompatible protocol is not migrated: delete it and reinstall.
 

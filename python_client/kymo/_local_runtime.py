@@ -148,10 +148,11 @@ def ensure_local_endpoint(
     expected_installation_uuid: Optional[str] = None,
     timeout: Optional[float] = None,
     init_hold_id: Optional[str] = None,
+    no_install: bool = False,
     own_session: bool = False,
     leave=None,
 ) -> LocalEndpoint:
-    """Run `kymo ensure` and validate the endpoint it returns; with own_session, in a session of its own (_run_in_own_session), giving up once leave() says so."""
+    """Run `kymo ensure` and validate the endpoint it returns; with no_install, without installing or replacing builds; with own_session, in a session of its own (_run_in_own_session), giving up once leave() says so."""
     if expected_installation_uuid is not None:
         expected_installation_uuid = _uuid(
             expected_installation_uuid, "expected_installation_uuid"
@@ -164,12 +165,17 @@ def ensure_local_endpoint(
     command = [launcher, "ensure", "--json"]
     if init_hold_id is not None:
         command.extend(("--init-hold-id", init_hold_id))
+    env = dict(os.environ)
+    if no_install:
+        # An upgrade can outlast the run's deadline for its last uploads and TerminateRun; kymo.init does it instead.
+        env["KYMO_LOCAL_NO_INSTALL"] = "1"
     try:
         if own_session:
-            returncode, stdout = _run_in_own_session(command, timeout, leave)
+            returncode, stdout = _run_in_own_session(command, env, timeout, leave)
         else:
             completed = subprocess.run(
                 command,
+                env=env,
                 stdout=subprocess.PIPE,
                 text=True,
                 timeout=timeout,
@@ -204,10 +210,12 @@ def ensure_local_endpoint(
     return endpoint
 
 
-def _run_in_own_session(command: list, timeout: float, leave=None) -> tuple:
-    """Run command as the leader of a session of its own, with the default signal mask, and SIGPIPE and SIGXFSZ at their default actions, as subprocess resets them, and return its exit status and stdout; subprocess.TimeoutExpired once timeout has passed, as subprocess.run, or once leave(), asked every _LEAVE_STEP at most, says to give up (kymo.client._terminate_run), killing it then or when the wait raises.
+def _run_in_own_session(command: list, env: dict, timeout: float, leave) -> tuple:
+    """Return the launcher's exit status and stdout. Kill and reap it if the wait raises, including subprocess.TimeoutExpired at the deadline or when leave() asks us to stop (checked every _LEAVE_STEP for kymo.client._terminate_run).
 
-    A signal to the caller's process group, a terminal's Ctrl-C or a scheduler's group SIGTERM, never reaches it, and a local stack it starts takes its mask, which the launcher's spawn keeps. posix_spawn's setsid, since subprocess forks before exec for a new session, which a multithreaded program must not do; where CPython has none (built against glibc older than 2.26, as python-build-standalone, which uv installs, and conda are), a process group of its own, which those signals miss as well.
+    A separate session shields the launcher from a terminal's Ctrl-C or a scheduler's group SIGTERM. Clear the signal mask because the stack inherits it, and restore SIGPIPE and SIGXFSZ as subprocess does.
+
+    Use posix_spawn because subprocess forks before exec for a new session, unsafe in a multithreaded program. CPython built against glibc before 2.26 (including uv's python-build-standalone and conda) lacks setsid here. A separate process group also avoids those signals.
     """
     reader, writer = os.pipe()
     try:
@@ -215,7 +223,7 @@ def _run_in_own_session(command: list, timeout: float, leave=None) -> tuple:
             os.posix_spawn,
             command[0],
             command,
-            os.environ,
+            env,
             file_actions=[(os.POSIX_SPAWN_DUP2, writer, 1)],
             setsigmask=(),
             # Python ignores them at its start, and exec keeps an ignored disposition.

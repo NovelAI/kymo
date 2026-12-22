@@ -74,9 +74,12 @@ impl RuntimePaths {
         Ok(paths)
     }
 
+    /// Create the missing directories, such as a cache the user deleted, and refuse one that is a link: installs write in them, and cleanups delete what they don't know there.
     pub fn prepare(&self) -> Result<()> {
-        self.validate_disjoint_roots()?;
-        for path in [&self.data, &self.state, &self.cache] {
+        for path in [&self.data, &self.state, &self.cache, &self.downloads()]
+            .into_iter()
+            .chain(&self.build_directories())
+        {
             ensure_private_dir(path)?;
         }
         Ok(())
@@ -109,12 +112,26 @@ impl RuntimePaths {
         self.state.join("install.lock")
     }
 
+    pub fn runtime_lock(&self) -> PathBuf {
+        self.state.join("runtime.lock")
+    }
+
+    /// Held by `kymo stop` for its whole run and by a starter only while it launches. The supervisor never inherits it.
+    pub fn start_gate(&self) -> PathBuf {
+        self.state.join("start.lock")
+    }
+
     pub fn downloads(&self) -> PathBuf {
         self.cache.join("downloads")
     }
 
     pub fn artifacts(&self) -> PathBuf {
         self.state.join("artifacts")
+    }
+
+    /// Each holds one directory per installed version.
+    pub fn build_directories(&self) -> [PathBuf; 2] {
+        ["postgresql", "clickhouse"].map(|product| self.artifacts().join(product))
     }
 
     pub fn generations(&self) -> PathBuf {
@@ -202,10 +219,8 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
         path.is_absolute(),
         "private directory must be an absolute path"
     );
-    if path.exists() {
-        validate_private_dir(path)?;
-        sync_dir(path.parent().context("private directory has no parent")?)?;
-        return Ok(());
+    if private_dir_exists(path)? {
+        return sync_parent(path);
     }
     let parent = path.parent().context("private directory has no parent")?;
     if !parent.exists() {
@@ -224,36 +239,39 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
 }
 
 pub fn validate_private_dir(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspect private directory {}", path.display()))?;
-    ensure!(metadata.is_dir(), "{} is not a directory", path.display());
     ensure!(
-        !metadata.file_type().is_symlink(),
-        "{} is a symlink",
+        private_dir_exists(path)?,
+        "private directory {} is missing",
         path.display()
     );
-    ensure!(
-        metadata.uid() == unsafe { libc::geteuid() },
-        "{} is not owned by the current user",
-        path.display()
-    );
-    ensure!(
-        metadata.permissions().mode() & 0o077 == 0,
-        "{} grants group or other access",
-        path.display()
-    );
-    validate_unredirected_path(path)?;
     Ok(())
+}
+
+/// Only absence returns false. A dangling link, like any other link, is invalid.
+pub fn private_dir_exists(path: &Path) -> Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => {
+            result.with_context(|| format!("inspect private directory {}", path.display()))?
+        }
+    };
+    ensure!(metadata.is_dir(), "{} is not a directory", path.display());
+    validate_private_metadata(path, &metadata)?;
+    Ok(true)
 }
 
 pub fn validate_private_file(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspect private file {}", path.display()))?;
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
+        metadata.is_file(),
         "{} is not a regular file",
         path.display()
     );
+    validate_private_metadata(path, &metadata)
+}
+
+fn validate_private_metadata(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
     ensure!(
         metadata.uid() == unsafe { libc::geteuid() },
         "{} is not owned by the current user",
@@ -272,7 +290,7 @@ pub fn validate_confined_regular_file(root: &Path, path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspect confined file {}", path.display()))?;
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
+        metadata.is_file(),
         "{} is not a regular file",
         path.display()
     );
@@ -299,7 +317,7 @@ pub fn remove_private_file_if_exists(path: &Path) -> Result<bool> {
     }
     std::fs::remove_file(path)
         .with_context(|| format!("remove private file {}", path.display()))?;
-    sync_dir(path.parent().context("private file has no parent")?)?;
+    sync_parent(path)?;
     Ok(true)
 }
 
@@ -321,6 +339,10 @@ pub fn sync_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("open directory {} for sync", path.display()))?
         .sync_all()
         .with_context(|| format!("sync directory {}", path.display()))
+}
+
+pub fn sync_parent(path: &Path) -> Result<()> {
+    sync_dir(path.parent().context("managed path has no parent")?)
 }
 
 pub fn reject_symlink(path: &Path) -> Result<()> {
@@ -362,6 +384,23 @@ mod tests {
         assert_eq!(paths.state, support.join("state"));
         paths.prepare().unwrap();
         crate::manifest::initialize_installation_uuid(&paths).unwrap();
+    }
+
+    #[test]
+    fn prepare_recreates_missing_directories_and_refuses_links() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
+        paths.prepare().unwrap();
+        std::fs::remove_dir_all(&paths.cache).unwrap();
+        paths.prepare().unwrap();
+        assert!(paths.downloads().is_dir());
+
+        for directory in paths.build_directories() {
+            std::fs::remove_dir(&directory).unwrap();
+            std::os::unix::fs::symlink(temporary.path(), &directory).unwrap();
+            assert!(paths.prepare().is_err());
+            std::fs::remove_file(&directory).unwrap();
+        }
     }
 
     #[test]

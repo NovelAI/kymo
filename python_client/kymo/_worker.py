@@ -1394,7 +1394,7 @@ def _upload_worker(
             local_ensure_attempt = _ThreadAttempt(
                 None,
                 lambda: ensure_local_endpoint(
-                    expected_installation_uuid=local_installation_uuid
+                    expected_installation_uuid=local_installation_uuid, no_install=True
                 ),
                 name="kymo-local-ensure",
             )

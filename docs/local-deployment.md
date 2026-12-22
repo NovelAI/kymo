@@ -12,7 +12,7 @@ The launcher downloads pinned database archives on first use, starts the stack o
 
 The supported v1 targets are exactly:
 
-- Linux x86-64.
+- Linux x86-64 with an x86-64-v3 CPU (including AVX2, BMI2 and FMA) and PCLMULQDQ. ClickHouse's x86 builds have required these features since 26.6. A VM must expose them to the guest. QEMU's `qemu64` and Proxmox's default `x86-64-v2-AES` CPU models hide some of them.
 - macOS arm64.
 
 Linux arm64, Intel macOS, native Windows, and peer-reachable multi-user local mode are out of scope.
@@ -66,7 +66,7 @@ The dashboard and CDN ports are stable across idle stops and restarts. Startup b
 
 Keep the Python client `kymo` as a universal pure-Python distribution and ship the native launcher and server as the platform wheel `kymo-local-runtime`, which the client's `local` extra pins to exactly the client's version. Release builds must never enable the CI-only `test-idle-timeout` feature.
 
-ClickHouse is downloaded rather than placed in the wheel because its installed binary is roughly 560 MB and PyPI's ordinary wheel limit is 100 MB. The artifact catalog freezes target, URL, version, archive size, and archive digest, plus ClickHouse's installed digest (its macOS asset expands itself on first run). PostgreSQL is built from upstream source by `local-runtime/postgresql/build.sh` without optional libraries, so it needs only the C library at the wheel's floor (glibc 2.28, macOS 11.0) and the host's timezone database; the `postgresql` workflow checks that, smoke-tests it on bare AlmaLinux 8 and Ubuntu 26.04, and publishes it as an immutable release for the catalog to pin. PostgreSQL installs are validated by reported version and, on macOS, code signatures. Archives are streamed through bounded verified downloads and confined extraction. The supported runtime wheel must remain below 100 MB.
+ClickHouse is downloaded rather than placed in the wheel because its installed binary is roughly 950 MB on macOS and 730 MB on Linux and PyPI's ordinary wheel limit is 100 MB. The artifact catalog freezes target, URL, version, archive size, and archive digest, plus ClickHouse's installed digest (its macOS asset expands itself on first run). PostgreSQL is built from upstream source by `local-runtime/postgresql/build.sh` without optional libraries, so it needs only the C library at the wheel's floor (glibc 2.28, macOS 11.0) and the host's timezone database; the `postgresql` workflow checks that, smoke-tests it on bare AlmaLinux 8 and Ubuntu 26.04, and publishes it as an immutable release for the catalog to pin. PostgreSQL installs are validated by reported version; the workflow checks the macOS code signatures the archive digest then covers. Archives are streamed through bounded verified downloads and confined extraction. The supported runtime wheel must remain below 100 MB.
 
 Build the local frontend with the same `dx bundle --release --cargo-args=--locked` path used by the hosted image, with the `local-runtime` feature selecting runtime endpoints. The wheel job consumes that release output and passes it to the server's `local-bundle` build feature. The bundle must contain `index.html`; local startup fails closed if it is absent.
 
@@ -97,7 +97,11 @@ kymo open [--no-browser] [<project-id> [<run-id>]]
 kymo ports [--dashboard <port> --cdn <port>]
 ```
 
-`install` may run implicitly during `ensure`, `start`, or `open`. `KYMO_LOCAL_NO_INSTALL=1` makes those commands fail quickly with the explicit install instruction. A launch may take up to 8 minutes (first `initdb` plus each component's readiness budget), plus up to 2 minutes when it replaces an earlier PostgreSQL build; the Python client's first-use ensure timeout (10 minutes) is independent of the 30-second `InitRun` RPC.
+`ensure`, `start`, and `open` can install missing builds and [replace older ones](#replacing-database-builds-at-the-next-start). With `KYMO_LOCAL_NO_INSTALL=1` they run the recorded builds or, if missing, ask you to run `kymo install`. That does not keep a way back to an older wheel: starting a stopped stack still records the launcher version, which blocks older wheels, and can update the schema.
+
+Allow up to 8 minutes for the first `initdb` and component readiness. Replacing installed builds can add 2 minutes of downloading plus time to expand and check the archives. The Python client's first-use `ensure` timeout (10 minutes) is independent of the 30-second `InitRun` RPC.
+
+A run that finds the stack stopped, while it uploads or as it ends, wakes it with installation disabled: replacing builds could outlast the time it has to deliver its last points. The next `kymo.init` or command that starts the stack replaces them.
 
 Python usage:
 
@@ -170,18 +174,25 @@ The launcher creates these roots:
 
 Supervisor, PostgreSQL, ClickHouse, and server logs live in the mutable state root. Each component keeps one current file plus three rotations capped at 8 MiB each, bounding the four log families to 128 MiB total.
 
-The state root must be on a local filesystem: the lifecycle lock passes from launcher to supervisor as an inherited `flock`, which NFS does not preserve, so lock files on NFS are refused. With `KYMO_LOCAL_ROOT=/absolute/path`, the first three become `<root>/data`, `<root>/state`, and `<root>/cache`. Documentation must show the resolved paths reported by the launcher before suggesting deletion.
+The state root must be on a local filesystem: the lifecycle lock passes from launcher to supervisor as an inherited `flock`, which NFS does not preserve, so lock files on NFS are refused. With `KYMO_LOCAL_ROOT=/absolute/path`, the first three become `<root>/data`, `<root>/state`, and `<root>/cache`; installations that would share a cache root (the same XDG cache home with different state homes) need a root each. Documentation must show the resolved paths reported by the launcher before suggesting deletion.
 
-Uninstall deletes the data, state, and cache roots after `kymo stop`. The hold cannot protect this (its locks live in the state root), so first stop processes that log in local mode, or set `KYMO_LOCAL_NO_INSTALL=1` for them; otherwise one with queued data reinstalls a fresh stack. Users delete spools separately if they also want to discard undelivered data.
+Uninstall deletes the data, state, and cache roots after `kymo stop`. The hold cannot protect this (its locks live in the state root), so first stop anything that could start a run or replay spools in local mode, or set `KYMO_LOCAL_NO_INSTALL=1` for it; otherwise it reinstalls a fresh stack. Users delete spools separately if they also want to discard undelivered data.
 
-Backup and restore run while `kymo stop --hold` holds the stack stopped:
+**Back up before the newer wheel first installs or starts the stack**, including through `kymo.init`, if you might switch back. Either action records the launcher version and blocks older wheels. A ClickHouse upgrade can also make the data unreadable by the previous release.
 
-- A cold backup copies the data root plus `state/runtime.json`, preserving ClickHouse's confined `Atomic` links and file modes. The manifest travels with the data because it records which database versions wrote it.
-- A restore puts both back. The launcher refuses a restore whose manifest records neither its catalog's database builds nor another build of the catalog's PostgreSQL major release.
+For a cold backup, run `kymo stop --hold` with the current wheel. Wait for confirmation that the stack is stopped and held. Keep the hold while copying the entire data root and `state/runtime.json`, preserving file modes and ClickHouse's `Atomic` symlinks. The manifest records which database builds belong with the data.
+
+To restore, stop any scripts that could wake the stack and run `kymo stop --hold` with the wheel that manages the **current** installation. Once it confirms the hold, keep it running through all three steps.
+
+1. Move the current `state/runtime.json` aside. The launcher refuses database files without a manifest, so it cannot run the wrong builds on a partially restored data tree.
+2. Replace the entire data root with the backup's data root.
+3. Put the backup's `runtime.json` in the state root last.
+
+Release the hold and start with the wheel you intend to use. It must accept the backup's launcher version and [database builds](#replacing-database-builds-at-the-next-start). An older wheel may need to download its builds again if an upgrade removed them.
 
 No live-copy or portable-bundle guarantee is made in v1.
 
-The accepted installed footprint is roughly 700 MB, dominated by the irreducible ClickHouse binary. No startup-latency or time-to-first-chart target is imposed for v1.
+The accepted installed footprint is roughly 1.2 GB, dominated by ClickHouse's installed binary and its cached archive. No startup-latency or time-to-first-chart target is imposed for v1.
 
 ## Validation and release gates
 
@@ -197,7 +208,7 @@ Required automated or release-qualification coverage:
 8. Local release bundle contains all fonts/scripts/styles/WASM, makes zero external requests with network disabled, and contains no hosted service endpoint. Hosted `/grpc-ws` and `/grpc-ws2` framing and unauthenticated hosted upload remain unchanged.
 9. Numeric, tagged, text, image, resource, metadata, Trash restore, purge, dashboard, spool replay, mutation ordering, and DATA_LOSS quarantine work locally.
 10. Legacy hosted clients, which send rich rows through unary IngestMetrics without the additive writer/mutation fields, retain legacy behavior. Checked-in Python protobuf stubs match the source.
-11. A newer compatible launcher/server/frontend cannot be downgraded by an older environment once it has started the stack (the version is recorded at start, so a running older generation keeps serving until its next start). Another build of the catalog's PostgreSQL major release is replaced at the next start that can install, with data, UUID, and ports intact; any other PostgreSQL, ClickHouse, or data-schema-generation change is refused before database startup.
+11. Attaching to a running stack leaves it unchanged. Installing or starting with a newer wheel blocks older launchers. A successful [database replacement](#replacing-database-builds-at-the-next-start) preserves data, UUID, and ports. The launcher refuses incompatible database builds or data-schema generations before database startup.
 12. The supported Apple Silicon path preserves valid executable signatures and requires no undocumented security override.
 
 ## Tradeoffs
@@ -212,9 +223,20 @@ Ephemeral ports avoid conflicts automatically but make printed run URLs stale af
 
 ### Replacing database builds at the next start
 
-An installation may record another build of the catalog's PostgreSQL major release, which shares its data directory format; it is replaced the way upstream applies minor releases: stop, swap binaries, start. A start that finds nothing running (or `kymo install`) installs the catalog build beside the old one, checks that it opens the existing cluster (`postgres -C` reads the control file and configuration without starting a server), and only then atomically republishes the manifest, keeping the installation UUID and ports; the launch that follows runs it. The manifest publish is the only commit point, so no journal is needed. Until then a running stack keeps serving and newer launchers attach to it. A start that cannot replace the build within two minutes (offline, a slow or failed download, a build that cannot open the cluster) runs the recorded build, and the next start retries; `KYMO_LOCAL_NO_INSTALL=1` skips the attempt. Artifact directories are keyed by version, so a rebuild of an unchanged release takes a new build number. The replaced build and its cached archive stay on disk (about 50 MB). There is no automatic rollback; the cold backup is the way back.
+A newer launcher attaches to a running stack without changing its databases. Once the stack stops, the next start that allows installation tries to replace these predecessors.
 
-ClickHouse pin moves (its new binary migrates data on first start) and PostgreSQL major releases (`pg_upgrade` into a new data directory) are still refused; each needs its own qualification first.
+- For **PostgreSQL**, the launcher accepts other builds of the same major release because they share a data directory format. Each rebuild needs its own build number because the version names the artifact directory. A major upgrade would need `pg_upgrade` into a new data directory and separate qualification.
+- For **ClickHouse**, the launcher accepts an older release only if `CLICKHOUSE_UPGRADES` in `manifest.rs` lists the exact pair of recorded and catalog releases. Upgrade pairs do not chain.
+
+The launcher installs the catalog builds it lacks beside the old ones. On Linux it first checks for x86-64-v3 and PCLMULQDQ. It checks that PostgreSQL can open an existing cluster (`postgres -C` reads the control file and configuration without starting a server) and runs a newly installed ClickHouse with `--version` in the stack's environment. It then publishes both versions atomically in the manifest, preserving the installation UUID and ports. This is the only commit point, so no journal is needed.
+
+When the recorded builds are present, the launcher can fall back to them. It checks free space on each of the data, state and cache roots before attempting replacement. It reserves 1 GiB for the databases plus six times each missing catalog build's archive size, less any bytes already downloaded. The replacement has a two-minute budget. Only downloads can be interrupted, so expansion and checks may run past it. If the attempt fails before publication, the launcher warns, starts the recorded builds and retries at the next start, resuming interrupted downloads.
+
+An explicit `kymo install` (after `kymo stop`) or a start with missing builds (for example, after a restore) has no fallback, free-space threshold or two-minute budget. Stalled downloads still time out.
+
+Every start and every explicit install tries to remove builds that neither the manifest nor the catalog names, downloads outside the catalog, and leftover staging directories. An explicit install does so once it has published. A start does so before it measures free space, so a build it replaces stays until the next start (ClickHouse 25.3 takes about 560 MB on macOS). An installation step that fails removes its own staging at once and keeps the verified archive.
+
+**The ClickHouse upgrade is one-way.** From its first start, 26.11 can write parts that 25.3 detaches or cannot attach, even by merging existing parts. Local mode uses the new formats because the manifest already names 26.11 before it runs, and older launchers refuse that installation. The hosted rollback settings serve no purpose here. Going back requires a [pre-upgrade backup](#data-locations-deletion-and-backup).
 
 Also settled: a native launcher instead of Docker Compose (no Docker Desktop prerequisite on personal machines); unauthenticated browser access instead of per-tab sessions (sessions would defend a shared-workstation boundary the product does not claim); an embedded frontend (no server/frontend skew offline); activity-derived idle instead of client leases (existing signals suffice until measurements say otherwise; `system_metrics=False` may cost a cold restart after a long phase that neither logs nor prints).
 
@@ -234,3 +256,4 @@ Also settled: a native launcher instead of Docker Compose (no Docker Desktop pre
 - 2026-09-30: A viewer restarts the idle hour: closing a dashboard WebSocket or serving the dashboard shell resets the idle clock, replacing a 10-second reconnect grace and a 60-second page-load grace. A dashboard closed long after the last logging used to let the stack stop about 10 seconds later, so a viewer whose SSH tunnel dropped came back to a stopped stack.
 - 2026-10-02: Another build of the catalog's PostgreSQL major release is replaced at the next start instead of refusing every command, which would have stranded every installation at the first catalog change. Stopping no longer fences older launchers out.
 - 2026-10-05: Unreferenced media is deleted 30 days after its last upload (AI-1514); the media store used to grow forever.
+- 2026-12-20: ClickHouse moved from 25.3.14.14 to 26.11.24.18 to match production. The launcher now accepts 25.3 and tries to upgrade it in place at the next start that allows installation. Replacements check free space, resume interrupted downloads and clean up obsolete builds and archives. ClickHouse now counts only its own memory: in a container it counted every process's, so training that used over 40% of the container's memory kept local mode from starting. On Linux it can still refuse queries when the host itself is almost out of memory. A run that wakes the stack does not replace builds. Linux hosts need an x86-64-v3 CPU with PCLMULQDQ.

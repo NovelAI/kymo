@@ -10,7 +10,7 @@ Any Playwright `route_web_socket`, on the page or its context and whatever it ma
 
 ## Frozen inputs
 
-- ClickHouse 25.3.14.14 LTS, matching the exact production server version when this harness was introduced.
+- ClickHouse 26.11.24.18, the production server's version.
 - ClickHouse crate 0.13.3, matching `kymo-server`.
 - grpcio and httpx from the supported `kymo` dependency range.
 
@@ -30,9 +30,9 @@ grpcio uses `unix:///absolute/path` plus `grpc.default_authority=localhost`. The
 Install the `kymo` Python dependencies, ensure `protoc` and `lsof` are available, then run:
 
 ```sh
-python download_clickhouse.py --output /tmp/kymo-clickhouse-25.3.14.14
+python download_clickhouse.py --output /tmp/kymo-clickhouse-26.11.24.18
 cargo run --locked -- \
-  --clickhouse-binary /tmp/kymo-clickhouse-25.3.14.14 \
+  --clickhouse-binary /tmp/kymo-clickhouse-26.11.24.18 \
   --python "$(command -v python3)"
 ```
 
@@ -60,8 +60,8 @@ Run them after editor, focus, or panel changes; they are excluded from CI to kee
 
 | Target | Status | Evidence |
 |---|---|---|
-| macOS arm64 | Qualified | CI run 31419177340 and a local macOS 26.5.2 run, 2026-08-10; a local macOS 27.0 run, 2026-09-30. |
-| Linux x86_64 | Qualified | CI run 31419177340, 2026-08-10. |
+| macOS arm64 | Qualified | CI run 31419177340 and a local macOS 26.5.2 run, 2026-08-10; a local macOS 27.0 run, 2026-09-30; a local macOS 27.2.1 run with ClickHouse 26.11.24.18, 2026-12-20. |
+| Linux x86_64 | Pending its CI run with ClickHouse 26.11.24.18 | Qualified with 25.3.14.14 in CI run 31419177340, 2026-08-10. |
 
 Linux x86_64 runs in the internal CI on every relevant push. macOS arm64 runs in the public repository's release workflow on every exported snapshot, and a release publishes only after it passes. A target is not supported by the launcher until its qualification passes with the frozen database artifacts. Do not replace a failing private transport with unauthenticated loopback.
 

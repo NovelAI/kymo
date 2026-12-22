@@ -99,8 +99,8 @@ pub fn for_target(target: SupportedTarget) -> Result<TargetArtifacts> {
         "unsupported artifact catalog schema"
     );
     Ok(TargetArtifacts {
-        postgresql: artifact("postgresql", catalog.postgresql, target)?,
-        clickhouse: artifact("clickhouse", catalog.clickhouse, target)?,
+        postgresql: artifact("PostgreSQL", catalog.postgresql, target)?,
+        clickhouse: artifact("ClickHouse", catalog.clickhouse, target)?,
     })
 }
 
@@ -142,7 +142,7 @@ fn artifact(
     })
 }
 
-pub(crate) fn validate_path_component(name: &str, value: &str) -> Result<()> {
+fn validate_path_component(name: &str, value: &str) -> Result<()> {
     let mut components = Path::new(value).components();
     ensure!(
         matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
@@ -180,7 +180,8 @@ mod tests {
         for target in [SupportedTarget::MacosArm64, SupportedTarget::LinuxX86_64] {
             let artifacts = for_target(target).unwrap();
             assert_eq!(artifacts.postgresql.version, "17.11.0");
-            assert_eq!(artifacts.clickhouse.version, "25.3.14.14");
+            assert_eq!(artifacts.postgresql.format, ArchiveFormat::TarGzTree);
+            assert_eq!(artifacts.clickhouse.version, "26.11.24.18");
             assert!(artifacts.postgresql.url.starts_with("https://github.com/"));
             assert!(artifacts.clickhouse.url.starts_with("https://github.com/"));
             assert!(artifacts.postgresql.archive_size > 0);

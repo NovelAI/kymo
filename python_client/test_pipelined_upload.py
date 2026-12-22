@@ -8995,6 +8995,7 @@ class ShutdownProofTests(unittest.TestCase):
             return b"", b""
 
         def ensure(**kwargs):
+            self.assertTrue(kwargs["no_install"])
             ensured.append(kwargs["leave"]())
             # A changed code (a SIGTERM's) supersedes the send: its ensure stops within a step.
             with mock.patch.object(client_module, "_exit_code", 143):
@@ -13096,7 +13097,6 @@ class WorkerResponsivenessTests(unittest.TestCase):
         status = _QueueStatus(2)
         first_fed = threading.Event()
         second_fed = threading.Event()
-        ensure_called = threading.Event()
         stream_count = 0
 
         class LocalStream(self._immediate_stream_class(lambda _batch: None)):
@@ -13117,18 +13117,14 @@ class WorkerResponsivenessTests(unittest.TestCase):
 
         endpoint = endpoint_from_worker_config(endpoint_payload())
 
-        def ensure(**_kwargs):
-            ensure_called.set()
-            return endpoint
-
         with tempfile.TemporaryDirectory() as spool_dir:
             with (
                 _connected(LocalStream),
                 mock.patch.object(client_module, "_IDLE_POLL_TIMEOUT", 0.005),
                 mock.patch(
                     "kymo._local_runtime.ensure_local_endpoint",
-                    side_effect=ensure,
-                ),
+                    return_value=endpoint,
+                ) as wake,
             ):
                 worker = _worker_thread(
                     self,
@@ -13139,11 +13135,14 @@ class WorkerResponsivenessTests(unittest.TestCase):
                 )
                 self.assertTrue(first_fed.wait(timeout=1))
                 time.sleep(0.05)
-                self.assertFalse(ensure_called.is_set())
+                wake.assert_not_called()
 
                 source.put([numeric(2)])
-                self.assertTrue(ensure_called.wait(timeout=1))
                 self.assertTrue(second_fed.wait(timeout=1))
+                wake.assert_called_once_with(
+                    expected_installation_uuid=endpoint.installation_uuid,
+                    no_install=True,
+                )
                 source.put(None)
                 worker.join(timeout=2)
 

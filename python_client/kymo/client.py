@@ -3443,6 +3443,7 @@ def _terminate_run(
             endpoint = ensure_local_endpoint(
                 expected_installation_uuid=installation,
                 timeout=timeout if wait is None else min(timeout, wait),
+                no_install=True,
                 own_session=True,
                 leave=leave,
             )

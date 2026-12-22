@@ -66,6 +66,6 @@ macos-arm64)
     ;;
 esac
 
-# macOS tar would otherwise add AppleDouble "._" entries for extended attributes, including a second root beside the tree, which the launcher's single-root extraction rejects.
+# macOS tar would otherwise add AppleDouble "._" entries for extended attributes, including a second root beside the tree, which check.py rejects.
 COPYFILE_DISABLE=1 tar --no-xattrs -czf "$output/$name.tar.gz" -C "$work" "$name"
 echo "$output/$name.tar.gz"

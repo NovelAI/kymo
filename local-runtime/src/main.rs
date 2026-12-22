@@ -6,14 +6,15 @@ mod liveness;
 mod retired_env;
 mod supervisor;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use clap::{Parser, Subcommand};
 use kymo_local_runtime_core::artifacts::{SupportedTarget, for_target};
 use kymo_local_runtime_core::manifest::RuntimeManifest;
 use kymo_local_runtime_core::paths::{
-    RuntimePaths, validate_confined_regular_file, validate_private_dir,
+    RuntimePaths, private_dir_exists, validate_confined_regular_file, validate_private_dir,
 };
 use serde::Serialize;
 
@@ -51,7 +52,7 @@ enum Command {
     },
     /// Stop the local stack through component-native shutdown paths.
     Stop {
-        /// Keep the stack stopped until interrupted, for copying or deleting its data.
+        /// Hold the stack stopped for a backup or restore until interrupted.
         #[arg(long)]
         hold: bool,
     },
@@ -107,6 +108,20 @@ struct DoctorCheck {
     name: &'static str,
     healthy: bool,
     detail: String,
+}
+
+impl DoctorCheck {
+    /// A healthy check shows `detail`, a failed one its error.
+    fn new<T>(name: &'static str, result: &Result<T>, detail: impl std::fmt::Display) -> Self {
+        Self {
+            name,
+            healthy: result.is_ok(),
+            detail: match result {
+                Ok(_) => detail.to_string(),
+                Err(error) => format!("{error:#}"),
+            },
+        }
+    }
 }
 
 #[tokio::main]
@@ -197,7 +212,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Status { json } => print_status(status(&paths), json)?,
         Command::Doctor { json } => {
-            let output = doctor(&paths);
+            let output = doctor(&paths)?;
             let healthy = output.healthy;
             print_doctor(output, json)?;
             anyhow::ensure!(healthy, "local runtime has failed checks");
@@ -261,67 +276,51 @@ fn launch_browser(url: &str) -> Result<()> {
 }
 
 fn status(paths: &RuntimePaths) -> StatusOutput {
-    let artifacts = match SupportedTarget::current().and_then(for_target) {
-        Ok(artifacts) => artifacts,
-        Err(error) => {
-            return StatusOutput {
-                state: StatusState::Invalid,
-                manifest: None,
-                detail: format!("runtime state is invalid: {error:#}"),
-            };
-        }
-    };
-    let roots_present = match validate_runtime_roots(paths) {
-        Ok(present) => present,
-        Err(error) => {
-            return StatusOutput {
-                state: StatusState::Invalid,
-                manifest: None,
-                detail: format!("runtime state is invalid: {error:#}"),
-            };
-        }
-    };
-    match RuntimeManifest::read_optional_validated(paths, &artifacts, env!("CARGO_PKG_VERSION")) {
-        Ok(None) if !roots_present => StatusOutput {
+    inspect_status(paths).unwrap_or_else(|error| StatusOutput {
+        state: StatusState::Invalid,
+        manifest: None,
+        detail: format!("runtime state is invalid: {error:#}"),
+    })
+}
+
+fn inspect_status(paths: &RuntimePaths) -> Result<StatusOutput> {
+    let artifacts = for_target(SupportedTarget::current()?)?;
+    let data = private_dir_exists(&paths.data)?;
+    let state = private_dir_exists(&paths.state)?;
+    // The user may delete the cache at any time, and an uninstall may leave it.
+    private_dir_exists(&paths.cache)?;
+    if !data && !state {
+        return Ok(StatusOutput {
             state: StatusState::NotInstalled,
             manifest: None,
             detail: "local runtime is not installed; run `kymo install`".to_owned(),
-        },
-        Ok(None) => StatusOutput {
-            state: StatusState::Invalid,
-            manifest: None,
-            detail: "runtime state is invalid: partial installation has no manifest; run `kymo doctor` before resuming with `kymo install`"
-                .to_owned(),
-        },
-        Ok(Some(manifest)) => {
-            let binaries = [
-                paths.postgresql_binary(&manifest.postgresql.version),
-                paths.clickhouse_binary(&manifest.clickhouse.version),
-            ];
-            if let Some(path) = binaries.iter().find(|path| !is_regular_file(path)) {
-                StatusOutput {
-                    state: StatusState::Invalid,
-                    manifest: None,
-                    detail: format!(
-                        "runtime state is invalid: installed binary is missing or non-regular: {}",
-                        path.display()
-                    ),
-                }
-            } else {
-                let (state, detail) = runtime_state(paths, &manifest);
-                StatusOutput {
-                    state,
-                    manifest: Some(manifest),
-                    detail,
-                }
-            }
-        }
-        Err(error) => StatusOutput {
-            state: StatusState::Invalid,
-            manifest: None,
-            detail: format!("runtime state is invalid: {error:#}"),
-        },
+        });
     }
+    anyhow::ensure!(
+        data && state,
+        "managed runtime roots are only partially present"
+    );
+    let manifest =
+        RuntimeManifest::read_optional_validated(paths, &artifacts, env!("CARGO_PKG_VERSION"))?
+            .context(
+                "partial installation has no manifest; run `kymo doctor` before resuming with `kymo install`",
+            )?;
+    for binary in [
+        paths.postgresql_binary(&manifest.postgresql.version),
+        paths.clickhouse_binary(&manifest.clickhouse.version),
+    ] {
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&binary).is_ok_and(|metadata| metadata.is_file()),
+            "installed binary is missing or non-regular: {}",
+            binary.display()
+        );
+    }
+    let (state, detail) = runtime_state(paths, &manifest);
+    Ok(StatusOutput {
+        state,
+        manifest: Some(manifest),
+        detail,
+    })
 }
 
 fn runtime_state(paths: &RuntimePaths, manifest: &RuntimeManifest) -> (StatusState, String) {
@@ -340,7 +339,7 @@ fn runtime_state(paths: &RuntimePaths, manifest: &RuntimeManifest) -> (StatusSta
                 StatusState::Degraded,
                 "the recorded local stack exited; the next start recovers it".to_owned(),
             ),
-            _ if supervisor::start_gate_is_held(paths) => {
+            _ if supervisor::lock_is_held(&paths.start_gate()) => {
                 (StatusState::Stopping, "local stack is stopping".to_owned())
             }
             _ => (
@@ -351,7 +350,7 @@ fn runtime_state(paths: &RuntimePaths, manifest: &RuntimeManifest) -> (StatusSta
     }
     if let Some(launching) = &manifest.launching {
         // The launching supervisor holds the runtime lock; a free lock means that launch was interrupted.
-        return if !supervisor::runtime_lock_is_held(paths) {
+        return if !supervisor::lock_is_held(&paths.runtime_lock()) {
             (
                 StatusState::Degraded,
                 "a launch was interrupted; the next start retries once its processes are gone"
@@ -372,9 +371,9 @@ fn runtime_state(paths: &RuntimePaths, manifest: &RuntimeManifest) -> (StatusSta
             StatusState::Degraded,
             format!("local stack stopped after a failure: {reason}; the next start retries"),
         ),
-        None if supervisor::start_gate_is_held(paths) => (
+        None if supervisor::lock_is_held(&paths.start_gate()) => (
             StatusState::Stopped,
-            "local stack is stopped and held by `kymo stop`".to_owned(),
+            "local stack is stopped and held by `kymo stop` or a start in progress".to_owned(),
         ),
         None => (
             StatusState::Stopped,
@@ -383,126 +382,78 @@ fn runtime_state(paths: &RuntimePaths, manifest: &RuntimeManifest) -> (StatusSta
     }
 }
 
-fn is_regular_file(path: &std::path::Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-fn validate_runtime_roots(paths: &RuntimePaths) -> Result<bool> {
-    let mut present = Vec::new();
-    for path in [&paths.data, &paths.state, &paths.cache] {
-        let exists = match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                validate_private_dir(path)?;
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        present.push(exists);
-    }
-    anyhow::ensure!(
-        present[0] == present[1] && (present[0] || !present[2]),
-        "managed runtime roots are only partially present"
-    );
-    Ok(present[0])
-}
-
-fn doctor(paths: &RuntimePaths) -> DoctorOutput {
-    let mut checks = Vec::new();
-    let artifacts = SupportedTarget::current().and_then(for_target);
-    checks.push(match &artifacts {
-        Ok(_) => DoctorCheck {
-            name: "platform",
-            healthy: true,
-            detail: format!(
+fn doctor(paths: &RuntimePaths) -> Result<DoctorOutput> {
+    let artifacts = for_target(SupportedTarget::current()?)?;
+    let platform = install::check_clickhouse_cpu();
+    let data_root = validate_private_dir(&paths.data);
+    let state_root = validate_private_dir(&paths.state);
+    let cache_root = private_dir_exists(&paths.cache);
+    let manifest = if data_root.is_ok() && state_root.is_ok() {
+        RuntimeManifest::read_validated(paths, &artifacts, env!("CARGO_PKG_VERSION"))
+    } else {
+        Err(anyhow!("skipped because a managed root is unsafe"))
+    };
+    let mut checks = vec![
+        DoctorCheck::new(
+            "platform",
+            &platform,
+            format_args!(
                 "{}-{} is supported",
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ),
-        },
-        Err(error) => DoctorCheck {
-            name: "platform",
-            healthy: false,
-            detail: error.to_string(),
-        },
-    });
-    let mut artifact_roots_healthy = true;
-    for (name, path) in [("data-root", &paths.data), ("state-root", &paths.state)] {
-        let check = doctor_root(name, path, false);
-        if !check.healthy {
-            artifact_roots_healthy = false;
-        }
-        checks.push(check);
-    }
-    checks.push(doctor_root("cache-root", &paths.cache, true));
-    let manifest = match &artifacts {
-        Ok(artifacts) if artifact_roots_healthy => Some(RuntimeManifest::read_validated(
+        ),
+        DoctorCheck::new("data-root", &data_root, paths.data.display()),
+        DoctorCheck::new("state-root", &state_root, paths.state.display()),
+        DoctorCheck::new(
+            "cache-root",
+            &cache_root,
+            format_args!(
+                "{}{}",
+                paths.cache.display(),
+                match cache_root {
+                    Ok(false) => " is absent and will be recreated on demand",
+                    _ => "",
+                }
+            ),
+        ),
+        DoctorCheck::new("manifest-identity", &manifest, paths.manifest().display()),
+    ];
+    if let Ok(manifest) = &manifest {
+        // Check the recorded builds even when replacements are pending.
+        let postgres = &manifest.postgresql;
+        let clickhouse = &manifest.clickhouse;
+        checks.push(doctor_binary(
+            "postgresql-binary",
             paths,
-            artifacts,
-            env!("CARGO_PKG_VERSION"),
-        )),
-        _ => None,
-    };
-    checks.push(DoctorCheck {
-        name: "manifest-identity",
-        healthy: matches!(manifest, Some(Ok(_))),
-        detail: match (&manifest, &artifacts) {
-            (Some(Ok(_)), _) => paths.manifest().display().to_string(),
-            (Some(Err(error)), _) => format!("{error:#}"),
-            (None, Err(error)) => error.to_string(),
-            (None, Ok(_)) => "skipped because a managed root is unsafe".to_owned(),
-        },
-    });
-    if let (Some(Ok(manifest)), Ok(artifacts)) = (&manifest, &artifacts) {
-        // Check the builds the installation records; PostgreSQL may be an earlier one until a start replaces it.
-        let postgresql_version = &manifest.postgresql.version;
-        let postgresql = paths.postgresql_binary(postgresql_version);
-        checks.push(
-            match validate_confined_regular_file(&paths.state, &postgresql)
-                .and_then(|()| install::validate_postgresql(&postgresql, postgresql_version))
-            {
-                Ok(()) => DoctorCheck {
-                    name: "postgresql-binary",
-                    healthy: true,
-                    detail: postgresql.display().to_string(),
-                },
-                Err(error) => DoctorCheck {
-                    name: "postgresql-binary",
-                    healthy: false,
-                    detail: format!("{error:#}"),
-                },
-            },
-        );
-        let clickhouse = paths.clickhouse_binary(&manifest.clickhouse.version);
-        checks.push(
-            match validate_confined_regular_file(&paths.state, &clickhouse).and_then(|()| {
-                install::validate_clickhouse(
-                    &clickhouse,
-                    manifest.clickhouse.installed_sha256.as_deref(),
+            paths.postgresql_binary(&postgres.version),
+            |binary| install::validate_postgresql(binary, &postgres.version),
+        ));
+        checks.push(doctor_binary(
+            "clickhouse-binary",
+            paths,
+            paths.clickhouse_binary(&clickhouse.version),
+            |binary| install::validate_clickhouse(binary, clickhouse.installed_sha256.as_deref()),
+        ));
+        let replacements = manifest
+            .predecessors(&artifacts)
+            .map(|(recorded, catalog)| {
+                format!(
+                    "{} {} with {}",
+                    catalog.product, recorded.version, catalog.version
                 )
-            }) {
-                Ok(()) => DoctorCheck {
-                    name: "clickhouse-binary",
-                    healthy: true,
-                    detail: clickhouse.display().to_string(),
-                },
-                Err(error) => DoctorCheck {
-                    name: "clickhouse-binary",
-                    healthy: false,
-                    detail: format!("{error:#}"),
-                },
-            },
-        );
-        if manifest.postgresql.version != artifacts.postgresql.version {
+            })
+            .collect::<Vec<_>>()
+            .join(" and ");
+        if !replacements.is_empty() {
             checks.push(DoctorCheck {
                 name: "database-builds",
-                healthy: true,
-                detail: format!(
-                    "the next start that can install replaces PostgreSQL {} with {}",
-                    manifest.postgresql.version, artifacts.postgresql.version
-                ),
+                healthy: platform.is_ok(),
+                detail: if platform.is_ok() {
+                    format!("the next start that can install will try to replace {replacements}")
+                } else {
+                    format!("this host cannot replace {replacements}")
+                },
             });
         }
     }
@@ -518,46 +469,21 @@ fn doctor(paths: &RuntimePaths) -> DoctorOutput {
         ),
         detail: runtime.detail,
     });
-    DoctorOutput {
+    Ok(DoctorOutput {
         healthy: checks.iter().all(|check| check.healthy),
         checks,
-    }
+    })
 }
 
-fn doctor_root(
+fn doctor_binary(
     name: &'static str,
-    path: &std::path::Path,
-    missing_is_healthy: bool,
+    paths: &RuntimePaths,
+    binary: PathBuf,
+    validate: impl FnOnce(&Path) -> Result<()>,
 ) -> DoctorCheck {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => match validate_private_dir(path) {
-            Ok(()) => DoctorCheck {
-                name,
-                healthy: true,
-                detail: path.display().to_string(),
-            },
-            Err(error) => DoctorCheck {
-                name,
-                healthy: false,
-                detail: error.to_string(),
-            },
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing_is_healthy => {
-            DoctorCheck {
-                name,
-                healthy: true,
-                detail: format!(
-                    "{} is absent and will be recreated on demand",
-                    path.display()
-                ),
-            }
-        }
-        Err(error) => DoctorCheck {
-            name,
-            healthy: false,
-            detail: format!("{}: {error}", path.display()),
-        },
-    }
+    let result =
+        validate_confined_regular_file(&paths.state, &binary).and_then(|()| validate(&binary));
+    DoctorCheck::new(name, &result, binary.display())
 }
 
 fn print_status(output: StatusOutput, json: bool) -> Result<()> {
@@ -602,6 +528,25 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    /// A stopped installation with a valid manifest but no binaries yet.
+    pub(super) fn installed_paths() -> (tempfile::TempDir, RuntimePaths, RuntimeManifest) {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
+        paths.prepare().unwrap();
+        let artifacts = for_target(SupportedTarget::current().unwrap()).unwrap();
+        let installation_uuid =
+            kymo_local_runtime_core::manifest::initialize_installation_uuid(&paths).unwrap();
+        let manifest = RuntimeManifest::installed(
+            &artifacts,
+            installation_uuid,
+            env!("CARGO_PKG_VERSION"),
+            40_001,
+            40_002,
+        );
+        manifest.write_atomic(&paths.manifest()).unwrap();
+        (temporary, paths, manifest)
+    }
 
     #[test]
     fn browser_route_segments_are_utf8_percent_encoded() {
@@ -689,31 +634,27 @@ mod tests {
         std::fs::remove_file(paths.manifest()).unwrap();
         std::os::unix::fs::symlink("missing", paths.manifest()).unwrap();
         assert_eq!(status(&paths).state, StatusState::Invalid);
+
+        // An uninstall may leave the cache.
+        std::fs::remove_dir_all(&paths.state).unwrap();
+        assert_eq!(status(&paths).state, StatusState::Invalid);
+        std::fs::remove_dir_all(&paths.data).unwrap();
+        assert_eq!(status(&paths).state, StatusState::NotInstalled);
     }
 
     #[test]
     fn doctor_does_not_execute_binaries_beneath_an_unsafe_root() {
         let _serial = serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        paths.prepare().unwrap();
-        let artifacts = for_target(SupportedTarget::current().unwrap()).unwrap();
-        let marker = temporary.path().join("executed");
-        for binary in [
-            paths.postgresql_binary(&artifacts.postgresql.version),
-            paths.clickhouse_binary(&artifacts.clickhouse.version),
-        ] {
-            std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-            std::fs::write(&binary, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-            let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
-            permissions.set_mode(0o700);
-            std::fs::set_permissions(binary, permissions).unwrap();
-        }
-        let mut state_permissions = std::fs::metadata(&paths.state).unwrap().permissions();
-        state_permissions.set_mode(0o755);
-        std::fs::set_permissions(&paths.state, state_permissions).unwrap();
+        let (_temporary, paths, manifest) = installed_paths();
+        // Doctor executes postgres --version and hashes ClickHouse.
+        let postgres = paths.postgresql_binary(&manifest.postgresql.version);
+        let marker = postgres.with_extension("executed");
+        std::fs::create_dir_all(postgres.parent().unwrap()).unwrap();
+        std::fs::write(&postgres, "#!/bin/sh\n: > \"$0.executed\"\n").unwrap();
+        std::fs::set_permissions(&postgres, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let output = doctor(&paths);
+        let output = doctor(&paths).unwrap();
         assert!(!output.healthy);
         assert!(!marker.exists());
         assert!(
@@ -722,24 +663,15 @@ mod tests {
                 .iter()
                 .any(|check| check.name == "manifest-identity" && check.detail.contains("skipped"))
         );
+        std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        doctor(&paths).unwrap();
+        assert!(marker.exists());
     }
 
     #[test]
     fn runtime_state_reports_starting_and_recoverable_failures() {
         let _serial = serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        paths.prepare().unwrap();
-        let artifacts = for_target(SupportedTarget::current().unwrap()).unwrap();
-        let installation_uuid =
-            kymo_local_runtime_core::manifest::initialize_installation_uuid(&paths).unwrap();
-        let mut manifest = RuntimeManifest::installed(
-            &artifacts,
-            installation_uuid,
-            env!("CARGO_PKG_VERSION"),
-            40_001,
-            40_002,
-        );
+        let (_temporary, paths, mut manifest) = installed_paths();
         assert_eq!(runtime_state(&paths, &manifest).0, StatusState::Stopped);
 
         manifest.degraded_reason = Some("ClickHouse exited unexpectedly".to_owned());
@@ -760,43 +692,25 @@ mod tests {
             child_start_identities: Default::default(),
         });
         assert_eq!(runtime_state(&paths, &manifest).0, StatusState::Degraded);
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(paths.state.join("runtime.lock"))
-            .unwrap();
-        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        assert!(!paths.runtime_lock().exists());
+        let lock = supervisor::acquire_runtime_lock(&paths).unwrap();
         assert_eq!(runtime_state(&paths, &manifest).0, StatusState::Starting);
         manifest.launching.as_mut().unwrap().started_at_unix_ms = 0;
         assert_eq!(runtime_state(&paths, &manifest).0, StatusState::Invalid);
+        // A concurrent status probe does not count as a supervisor.
+        fs2::FileExt::try_lock_shared(&lock).unwrap();
+        assert_eq!(runtime_state(&paths, &manifest).0, StatusState::Degraded);
     }
 
     #[test]
-    fn status_rejects_manifest_with_missing_binaries() {
+    fn status_requires_both_binaries_but_allows_a_missing_cache() {
         let _serial = serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        paths.prepare().unwrap();
-        let artifacts = for_target(SupportedTarget::current().unwrap()).unwrap();
-        let installation_uuid =
-            kymo_local_runtime_core::manifest::initialize_installation_uuid(&paths).unwrap();
-        RuntimeManifest::installed(
-            &artifacts,
-            installation_uuid,
-            env!("CARGO_PKG_VERSION"),
-            40_001,
-            40_002,
-        )
-        .write_atomic(&paths.manifest())
-        .unwrap();
-
-        assert_eq!(status(&paths).state, StatusState::Invalid);
-
+        let (_temporary, paths, manifest) = installed_paths();
         for binary in [
-            paths.postgresql_binary(&artifacts.postgresql.version),
-            paths.clickhouse_binary(&artifacts.clickhouse.version),
+            paths.postgresql_binary(&manifest.postgresql.version),
+            paths.clickhouse_binary(&manifest.clickhouse.version),
         ] {
+            assert_eq!(status(&paths).state, StatusState::Invalid);
             kymo_local_runtime_core::paths::ensure_private_dir(binary.parent().unwrap()).unwrap();
             std::fs::write(binary, b"placeholder").unwrap();
         }
@@ -804,7 +718,7 @@ mod tests {
 
         std::fs::remove_dir_all(&paths.cache).unwrap();
         assert_eq!(status(&paths).state, StatusState::Stopped);
-        let output = doctor(&paths);
+        let output = doctor(&paths).unwrap();
         let cache = output
             .checks
             .iter()
@@ -812,5 +726,16 @@ mod tests {
             .unwrap();
         assert!(cache.healthy);
         assert!(cache.detail.contains("recreated on demand"));
+        assert!(!paths.start_gate().exists());
+
+        std::os::unix::fs::symlink("missing", &paths.cache).unwrap();
+        assert_eq!(status(&paths).state, StatusState::Invalid);
+        assert!(
+            doctor(&paths)
+                .unwrap()
+                .checks
+                .iter()
+                .any(|check| check.name == "cache-root" && !check.healthy)
+        );
     }
 }

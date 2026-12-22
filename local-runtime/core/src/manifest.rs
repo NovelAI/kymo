@@ -10,7 +10,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::artifacts::TargetArtifacts;
+use crate::artifacts::{Artifact, TargetArtifacts};
 use crate::paths::{RuntimePaths, reject_symlink, remove_private_file_if_exists, sync_dir};
 
 // After the first release, additive fields require explicit serde defaults to retain this format.
@@ -29,6 +29,23 @@ pub struct InstalledArtifact {
     pub version: String,
     pub archive_sha256: String,
     pub installed_sha256: Option<String>,
+}
+
+impl InstalledArtifact {
+    /// Builds with the same version share a directory, so a digest mismatch cannot be an upgrade.
+    fn is_catalog_build(&self, catalog: &Artifact) -> Result<bool> {
+        if self.version != catalog.version {
+            return Ok(false);
+        }
+        ensure!(
+            self.archive_sha256 == catalog.sha256
+                && self.installed_sha256 == catalog.installed_sha256,
+            "recorded {} {} digests do not match the catalog",
+            catalog.product,
+            self.version
+        );
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -221,14 +238,46 @@ impl RuntimeManifest {
             self.data_schema_generation,
             DATA_SCHEMA_GENERATION
         );
-        validate_postgresql_artifact(&self.postgresql, &artifacts.postgresql)?;
+        // PostgreSQL builds of the same major release share a data format.
         ensure!(
-            self.clickhouse == artifacts.clickhouse.identity(),
-            "active ClickHouse runtime does not match the frozen artifact catalog"
+            self.postgresql.is_catalog_build(&artifacts.postgresql)?
+                || self.postgresql.version.split('.').next()
+                    == artifacts.postgresql.version.split('.').next(),
+            "cannot upgrade PostgreSQL {} to {} in place",
+            self.postgresql.version,
+            artifacts.postgresql.version
+        );
+        ensure!(
+            self.clickhouse.is_catalog_build(&artifacts.clickhouse)?
+                || CLICKHOUSE_UPGRADES.contains(&(
+                    self.clickhouse.version.as_str(),
+                    artifacts.clickhouse.version.as_str()
+                )),
+            "cannot upgrade ClickHouse {} to {} in place",
+            self.clickhouse.version,
+            artifacts.clickhouse.version
         );
         validate_browser_ports(self.dashboard_port, self.cdn_port)
     }
+
+    /// Pending replacements in a validated manifest. Compatibility checks already reject differing digests at the same version.
+    pub fn predecessors<'a>(
+        &'a self,
+        artifacts: &'a TargetArtifacts,
+    ) -> impl Iterator<Item = (&'a InstalledArtifact, &'a Artifact)> {
+        [
+            (&self.postgresql, &artifacts.postgresql),
+            (&self.clickhouse, &artifacts.clickhouse),
+        ]
+        .into_iter()
+        .filter(|(recorded, catalog)| recorded.version != catalog.version)
+    }
 }
+
+/// Qualified in-place upgrades (recorded release, catalog release). Pairs do not chain.
+/// At each bump, qualify a direct pair for every release we still support. Offline or CPU-limited hosts may have skipped several upgrades. Without a pair, the launcher refuses the installation.
+/// Record the new release before its first start, which begins writing parts the old release cannot read.
+const CLICKHOUSE_UPGRADES: &[(&str, &str)] = &[("25.3.14.14", "26.11.24.18")];
 
 pub fn validate_browser_ports(dashboard_port: u16, cdn_port: u16) -> Result<()> {
     ensure!(
@@ -253,22 +302,6 @@ pub fn allocate_browser_ports(installation_uuid: Uuid) -> Result<(u16, u16)> {
             BROWSER_PORT_RANGE.end
         ),
     }
-}
-
-/// An installation may also record another build of the catalog's PostgreSQL major release, which shares its data directory format: a start replaces it the way upstream applies minor releases. Artifact directories are keyed by version, so a different build of the same version is refused.
-fn validate_postgresql_artifact(
-    installed: &InstalledArtifact,
-    expected: &crate::artifacts::Artifact,
-) -> Result<()> {
-    if *installed == expected.identity() {
-        return Ok(());
-    }
-    ensure!(
-        installed.version != expected.version
-            && installed.version.split('.').next() == expected.version.split('.').next(),
-        "active PostgreSQL runtime does not match the frozen artifact catalog"
-    );
-    crate::artifacts::validate_path_component("PostgreSQL version", &installed.version)
 }
 
 pub fn initialize_installation_uuid(paths: &RuntimePaths) -> Result<Uuid> {
@@ -427,29 +460,49 @@ mod tests {
             .validate_compatibility(&next, env!("CARGO_PKG_VERSION"))
             .unwrap();
 
-        let refused = |postgresql_version: &str, archive_sha256: &str, clickhouse_sha256: &str| {
+        let refused = |version: &str| {
             let mut recorded = manifest.clone();
-            recorded.postgresql.version = postgresql_version.to_owned();
-            recorded.postgresql.archive_sha256 = archive_sha256.to_owned();
-            let mut catalog = next.clone();
-            catalog.clickhouse.sha256 = clickhouse_sha256.to_owned();
+            recorded.postgresql.version = version.to_owned();
             recorded
-                .validate_compatibility(&catalog, env!("CARGO_PKG_VERSION"))
+                .validate_compatibility(&next, env!("CARGO_PKG_VERSION"))
                 .is_err()
         };
-        let clickhouse = &installed.clickhouse.sha256;
         // Another build of the catalog's version would share its artifact directory.
-        assert!(refused("17.11.0", &"2".repeat(64), clickhouse));
+        assert!(refused("17.11.0"));
         // Another major release has another data directory format.
-        assert!(refused("16.4.0", &"2".repeat(64), clickhouse));
-        // The version names the build's artifact directory.
-        assert!(refused("17.0/../x", &"2".repeat(64), clickhouse));
-        // ClickHouse must still match exactly.
-        assert!(refused(
-            &manifest.postgresql.version,
-            &manifest.postgresql.archive_sha256,
-            &"3".repeat(64)
-        ));
+        assert!(refused("16.4.0"));
+    }
+
+    #[test]
+    fn a_qualified_clickhouse_predecessor_is_accepted_until_replaced() {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
+        paths.prepare().unwrap();
+        let mut artifacts =
+            crate::artifacts::for_target(crate::artifacts::SupportedTarget::MacosArm64).unwrap();
+        // Exercise the actual catalog so a bump cannot silently strand installations still on 25.3.
+        let mut manifest = installed_manifest(&paths);
+        let accepted = |manifest: &RuntimeManifest, artifacts: &TargetArtifacts| {
+            manifest
+                .validate_compatibility(artifacts, env!("CARGO_PKG_VERSION"))
+                .is_ok()
+        };
+        assert!(accepted(&manifest, &artifacts));
+        assert_eq!(manifest.predecessors(&artifacts).count(), 0);
+        // The same version with a different digest would share its artifact directory.
+        manifest.clickhouse.archive_sha256 = "0".repeat(64);
+        let error = manifest
+            .validate_compatibility(&artifacts, env!("CARGO_PKG_VERSION"))
+            .unwrap_err();
+        assert!(error.to_string().contains("digests"), "{error:#}");
+        manifest.clickhouse.version = "26.8.69.10".to_owned();
+        assert!(!accepted(&manifest, &artifacts));
+        manifest.clickhouse.version = "25.3.14.14".to_owned();
+        assert!(accepted(&manifest, &artifacts));
+        assert_eq!(manifest.predecessors(&artifacts).count(), 1);
+        // A later catalog has not been qualified against 25.3 until it says so.
+        artifacts.clickhouse.version = "27.3.1.1".to_owned();
+        assert!(!accepted(&manifest, &artifacts));
     }
 
     #[test]

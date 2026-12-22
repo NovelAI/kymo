@@ -54,7 +54,7 @@ def check_linux(tree: Path, own: set[str]) -> list[str]:
 
 def check_macos(tree: Path, own: set[str]) -> list[str]:
     failures = []
-    # Every Mach-O and universal header, as the launcher's signature check recognizes them.
+    # Every Mach-O and universal header.
     magic = (
         b"\xfe\xed\xfa\xce",
         b"\xce\xfa\xed\xfe",

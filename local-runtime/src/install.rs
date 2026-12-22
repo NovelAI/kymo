@@ -1,5 +1,6 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -7,7 +8,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::GzDecoder;
 use fs2::FileExt;
-use futures_util::StreamExt;
 use kymo_local_runtime_core::artifacts::{
     ArchiveFormat, Artifact, SupportedTarget, TargetArtifacts, for_target,
 };
@@ -15,77 +15,137 @@ use kymo_local_runtime_core::manifest::{
     RuntimeManifest, allocate_browser_ports, initialize_installation_uuid,
 };
 use kymo_local_runtime_core::paths::{
-    RuntimePaths, ensure_private_dir, reject_symlink, remove_private_file_if_exists, sync_dir,
-    validate_confined_regular_file, validate_private_dir, validate_private_file,
+    RuntimePaths, ensure_private_dir, sync_dir, validate_confined_regular_file,
+    validate_private_file,
 };
-use sha2::{Digest, Sha256};
+use ring::digest;
 use tar::Archive;
 
-// A replacement holds up the start (and `kymo stop` waits for it), so past this budget the start keeps the recorded build; an explicit `kymo install` has no budget.
-const REPLACEMENT_BUDGET: Duration = Duration::from_secs(120);
+// A replacement delays both start and `kymo stop`. Only downloads yield to the timeout.
+const REPLACEMENT_BUDGET: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(120)
+};
+// Free space a replacement leaves the databases. Tests replace stand-ins of a few bytes, whatever the disk holds.
+const REPLACEMENT_HEADROOM: u64 = if cfg!(test) { 0 } else { 1 << 30 };
 // Bounds each read, the response headers included, so a stalled server fails the install instead of hanging it.
 const DOWNLOAD_IDLE_TIMEOUT: Duration = if cfg!(test) {
-    Duration::from_secs(1)
+    Duration::from_secs(3)
 } else {
     Duration::from_secs(60)
 };
 
 pub async fn install(paths: &RuntimePaths) -> Result<RuntimeManifest> {
     let artifacts = for_target(SupportedTarget::current()?)?;
-    paths.prepare()?;
-    ensure_private_dir(&paths.downloads())?;
-    ensure_private_dir(&paths.artifacts())?;
-    let _install_lock = acquire_install_lock(paths)?;
+    let _install_lock = prepare_and_lock_installation(paths)?;
     let _runtime_lock = crate::supervisor::acquire_runtime_lock(paths)?;
-    install_locked(paths, &artifacts).await
+    let manifest = install_without_fallback(paths, &artifacts).await?;
+    remove_unused_artifacts(paths, &manifest, &artifacts);
+    Ok(manifest)
 }
 
 pub(crate) async fn ensure_installed(
     paths: &RuntimePaths,
     artifacts: &TargetArtifacts,
     allow_install: bool,
-) -> Result<RuntimeManifest> {
-    if !allow_install
-        && matches!(
-            std::fs::symlink_metadata(paths.manifest()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
-    {
-        bail!("local database artifacts are not installed; run `kymo install`");
-    }
-    paths.prepare()?;
-    ensure_private_dir(&paths.downloads())?;
-    ensure_private_dir(&paths.artifacts())?;
-    let _install_lock = acquire_install_lock(paths)?;
-    // Recorded builds that are in place run as they are; a start replaces an earlier PostgreSQL build.
+) -> Result<()> {
+    const NOT_INSTALLED: &str = "local database artifacts are not installed; run `kymo install`";
+    // Refuse before creating anything.
+    ensure!(allow_install || paths.manifest().exists(), NOT_INSTALLED);
+    let _install_lock = prepare_and_lock_installation(paths)?;
+    // Recorded builds that are in place run as they are; a start replaces predecessors.
     if let Some(manifest) =
         RuntimeManifest::read_optional_validated(paths, artifacts, env!("CARGO_PKG_VERSION"))?
         && installed_files_present(paths, &manifest)?
     {
-        return Ok(manifest);
+        return Ok(());
     }
-    ensure!(
-        allow_install,
-        "local database artifacts are not installed; run `kymo install`"
-    );
+    ensure!(allow_install, NOT_INSTALLED);
     let _runtime_lock = crate::supervisor::acquire_runtime_lock(paths)?;
-    install_locked(paths, artifacts).await
+    install_without_fallback(paths, artifacts).await?;
+    Ok(())
 }
 
-/// Replace a recorded earlier build; the caller holds the runtime lock. On failure or timeout keep the recorded build, so an offline or slow start is not an outage; the start checks that it still runs, and later starts retry.
-pub(crate) async fn replace_predecessor(
+/// Explicit install or missing builds. Recheck the manifest under the runtime lock, since a concurrent start may have changed it while we checked the files.
+async fn install_without_fallback(
+    paths: &RuntimePaths,
+    artifacts: &TargetArtifacts,
+) -> Result<RuntimeManifest> {
+    check_clickhouse_cpu()?;
+    let mut existing =
+        RuntimeManifest::read_optional_validated(paths, artifacts, env!("CARGO_PKG_VERSION"))?;
+    if let Some(manifest) = &mut existing {
+        crate::supervisor::clear_stopped_remnants(paths, manifest)?;
+    }
+    install_and_publish(paths, artifacts, existing.as_ref()).await
+}
+
+/// The caller has already validated and stopped `recorded` under the runtime lock. On failure, run those builds and resume the download at the next start.
+pub(crate) async fn replace_predecessors(
     paths: &RuntimePaths,
     artifacts: &TargetArtifacts,
     recorded: RuntimeManifest,
 ) -> RuntimeManifest {
-    let error =
-        match tokio::time::timeout(REPLACEMENT_BUDGET, install_locked(paths, artifacts)).await {
-            Ok(Ok(manifest)) => return manifest,
-            Ok(Err(error)) => error,
-            Err(_) => anyhow::anyhow!("it took longer than {REPLACEMENT_BUDGET:?}"),
-        };
-    eprintln!("warning: keeping the installed databases; replacing them failed: {error:#}");
-    recorded
+    let replacement = async {
+        // Report an unsupported CPU before suggesting the user free space.
+        check_clickhouse_cpu()?;
+        require_free_space(paths, replacement_space(paths, artifacts))?;
+        let install = install_and_publish(paths, artifacts, Some(&recorded));
+        match tokio::time::timeout(REPLACEMENT_BUDGET, install).await {
+            Ok(installed) => installed,
+            Err(_) => bail!(
+                "download exceeded {REPLACEMENT_BUDGET:?}. The next start resumes it. \
+                 Run `kymo stop` then `kymo install` to resume without a time limit."
+            ),
+        }
+    };
+    match replacement.await {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("warning: keeping the installed databases; replacing them failed: {error:#}");
+            recorded
+        }
+    }
+}
+
+/// Reserve the remaining download and five archive sizes for expansion (macOS ClickHouse grows 4.8×), plus headroom for the databases.
+fn replacement_space(paths: &RuntimePaths, artifacts: &TargetArtifacts) -> u64 {
+    let postgres = &artifacts.postgresql;
+    let clickhouse = &artifacts.clickhouse;
+    let mut needed = REPLACEMENT_HEADROOM;
+    for (catalog, binary) in [
+        (postgres, paths.postgresql_binary(&postgres.version)),
+        (clickhouse, paths.clickhouse_binary(&clickhouse.version)),
+    ] {
+        if binary.is_file() {
+            continue;
+        }
+        let downloaded = [
+            paths.downloads().join(&catalog.filename),
+            partial_download_path(paths, catalog),
+        ]
+        .iter()
+        .find_map(|path| path.metadata().ok())
+        .map_or(0, |metadata| metadata.len());
+        needed += (6 * catalog.archive_size).saturating_sub(downloaded);
+    }
+    needed
+}
+
+fn require_free_space(paths: &RuntimePaths, needed: u64) -> Result<()> {
+    for root in [&paths.data, &paths.state, &paths.cache] {
+        let free = fs2::available_space(root)
+            .with_context(|| format!("measure free space beside {}", root.display()))?;
+        ensure!(
+            free >= needed,
+            "replacement needs {} MiB free on {}, which has {} MiB available",
+            needed.div_ceil(1 << 20),
+            root.display(),
+            free >> 20
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn local_install_allowed() -> Result<bool> {
@@ -99,7 +159,8 @@ pub(crate) fn local_install_allowed() -> Result<bool> {
     }
 }
 
-pub(crate) fn acquire_install_lock(paths: &RuntimePaths) -> Result<File> {
+fn prepare_and_lock_installation(paths: &RuntimePaths) -> Result<File> {
+    paths.prepare()?;
     let lock = crate::supervisor::open_lock_file(&paths.install_lock())?;
     lock.lock_exclusive()
         .context("lock local-runtime installation")?;
@@ -107,41 +168,41 @@ pub(crate) fn acquire_install_lock(paths: &RuntimePaths) -> Result<File> {
 }
 
 fn installed_files_present(paths: &RuntimePaths, manifest: &RuntimeManifest) -> Result<bool> {
-    let binaries = [
+    for binary in [
         paths.postgresql_binary(&manifest.postgresql.version),
         paths.clickhouse_binary(&manifest.clickhouse.version),
-    ];
-    if binaries.iter().any(|path| !path.is_file()) {
-        return Ok(false);
-    }
-    for binary in binaries {
+    ] {
+        if !binary.is_file() {
+            return Ok(false);
+        }
         validate_confined_regular_file(&paths.state, &binary)?;
     }
     Ok(true)
 }
 
-async fn install_locked(
+/// Publish both builds together under the runtime lock, before either database starts.
+async fn install_and_publish(
     paths: &RuntimePaths,
     artifacts: &TargetArtifacts,
+    existing: Option<&RuntimeManifest>,
 ) -> Result<RuntimeManifest> {
-    let mut existing =
-        RuntimeManifest::read_optional_validated(paths, artifacts, env!("CARGO_PKG_VERSION"))?;
-    if let Some(manifest) = &mut existing {
-        crate::supervisor::clear_stopped_remnants(paths, manifest)?;
-    }
-    let installation_uuid = existing
-        .as_ref()
-        .map(|manifest| manifest.installation_uuid)
-        .map_or_else(|| initialize_installation_uuid(paths), Ok)?;
-    let (dashboard_port, cdn_port) = existing
-        .as_ref()
-        .map(|manifest| (manifest.dashboard_port, manifest.cdn_port))
-        .map_or_else(|| allocate_browser_ports(installation_uuid), Ok)?;
+    let (installation_uuid, dashboard_port, cdn_port) = match existing {
+        Some(m) => (m.installation_uuid, m.dashboard_port, m.cdn_port),
+        None => {
+            let uuid = initialize_installation_uuid(paths)?;
+            let (dashboard, cdn) = allocate_browser_ports(uuid)?;
+            (uuid, dashboard, cdn)
+        }
+    };
     install_postgresql(paths, &artifacts.postgresql).await?;
     if paths.postgresql_data().join("PG_VERSION").exists() {
         check_postgresql_data(paths, &artifacts.postgresql.version)?;
     }
     install_clickhouse(paths, &artifacts.clickhouse).await?;
+    // Make both activations durable before a manifest names them.
+    for directory in paths.build_directories() {
+        sync_dir(&directory)?;
+    }
     let mut manifest = RuntimeManifest::installed(
         artifacts,
         installation_uuid,
@@ -149,390 +210,360 @@ async fn install_locked(
         dashboard_port,
         cdn_port,
     );
-    if let Some(existing) = existing {
-        manifest.degraded_reason = existing.degraded_reason;
-    }
+    manifest.degraded_reason = existing.and_then(|m| m.degraded_reason.clone());
     manifest.write_atomic(&paths.manifest())?;
     Ok(manifest)
 }
 
-async fn install_postgresql(paths: &RuntimePaths, artifact: &Artifact) -> Result<()> {
-    ensure!(
-        artifact.format == ArchiveFormat::TarGzTree,
-        "unexpected PostgreSQL archive format"
-    );
-    let destination = paths.postgresql_dir(&artifact.version);
-    let binary = paths.postgresql_binary(&artifact.version);
-    let parent = destination
-        .parent()
-        .context("PostgreSQL destination has no parent")?;
-    let staging = parent.join(format!(".{}.installing", artifact.version));
-    recover_staging_directory(&staging)?;
-    if binary.is_file() {
-        validate_confined_regular_file(&paths.state, &binary)?;
-        validate_postgresql(&binary, &artifact.version)?;
-        validate_macos_signatures(&destination)?;
-        sync_dir(parent)?;
-        return Ok(());
+/// Under the runtime lock, delete everything but the recorded and catalog builds and the catalog's downloads: old builds and archives, and stale staging.
+/// Retiring ClickHouse frees about 0.7 GB including its archive. A restore can download it again.
+/// Cleanup is best effort. The next start retries failed deletions and any lost in a crash.
+pub(crate) fn remove_unused_artifacts(
+    paths: &RuntimePaths,
+    recorded: &RuntimeManifest,
+    artifacts: &TargetArtifacts,
+) {
+    let mut kept = vec![
+        paths.postgresql_dir(&recorded.postgresql.version),
+        paths.postgresql_dir(&artifacts.postgresql.version),
+        paths.clickhouse_dir(&recorded.clickhouse.version),
+        paths.clickhouse_dir(&artifacts.clickhouse.version),
+    ];
+    for artifact in [&artifacts.postgresql, &artifacts.clickhouse] {
+        kept.push(paths.downloads().join(&artifact.filename));
+        kept.push(partial_download_path(paths, artifact));
     }
-    let archive = download_verified(paths, artifact).await?;
-    ensure_private_dir(parent)?;
-    ensure_private_dir(&staging).context("create PostgreSQL extraction directory")?;
-    let extracted = staging.join("tree");
-    extract_tree(&archive, &extracted)?;
-    ensure!(
-        extracted.join("bin/postgres").is_file(),
-        "PostgreSQL archive did not contain bin/postgres"
-    );
-    validate_postgresql(&extracted.join("bin/postgres"), &artifact.version)?;
-    validate_macos_signatures(&extracted)?;
-    sync_tree(&extracted)?;
-    activate_directory(&extracted, &destination)?;
-    finish_staging_directory(&staging)?;
+    let remove = |directory: PathBuf| -> Result<()> {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if kept.contains(&path) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+            .with_context(|| format!("remove {}", path.display()))?;
+        }
+        Ok(())
+    };
+    for directory in [paths.downloads()]
+        .into_iter()
+        .chain(paths.build_directories())
+    {
+        if let Err(error) = remove(directory) {
+            eprintln!("warning: could not delete unused artifacts: {error:#}");
+        }
+    }
+}
+
+/// Keyed by digest, so bytes of another release's asset with the same name are never resumed.
+fn partial_download_path(paths: &RuntimePaths, artifact: &Artifact) -> PathBuf {
+    paths.downloads().join(format!(
+        ".{}.{}.partial",
+        artifact.filename, artifact.sha256
+    ))
+}
+
+/// ClickHouse's x86 builds target x86-64-v3 (with PCLMULQDQ) since 26.6 and may die of an illegal instruction anywhere on an older CPU, even after `--version` ran.
+pub(crate) fn check_clickhouse_cpu() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let features = [
+            ("SSE3", has!("sse3")),
+            ("SSSE3", has!("ssse3")),
+            ("SSE4.1", has!("sse4.1")),
+            ("SSE4.2", has!("sse4.2")),
+            ("POPCNT", has!("popcnt")),
+            ("CMPXCHG16B", has!("cmpxchg16b")),
+            ("AVX", has!("avx")),
+            ("AVX2", has!("avx2")),
+            ("BMI1", has!("bmi1")),
+            ("BMI2", has!("bmi2")),
+            ("F16C", has!("f16c")),
+            ("FMA", has!("fma")),
+            ("LZCNT", has!("lzcnt")),
+            ("MOVBE", has!("movbe")),
+            ("PCLMULQDQ", has!("pclmulqdq")),
+        ];
+        let missing = features
+            .into_iter()
+            .filter_map(|(name, present)| (!present).then_some(name))
+            .collect::<Vec<_>>();
+        ensure!(
+            missing.is_empty(),
+            "ClickHouse needs an x86-64-v3 CPU with PCLMULQDQ; this one lacks {} (in a virtual machine, give it the host's CPU model)",
+            missing.join(", ")
+        );
+    }
     Ok(())
 }
 
-async fn install_clickhouse(paths: &RuntimePaths, artifact: &Artifact) -> Result<()> {
-    let destination_dir = paths.clickhouse_dir(&artifact.version);
-    let destination = paths.clickhouse_binary(&artifact.version);
-    let parent = destination_dir
-        .parent()
-        .context("ClickHouse destination has no parent")?;
-    let staging = parent.join(format!(".{}.installing", artifact.version));
-    recover_staging_directory(&staging)?;
-    if destination.is_file() {
-        validate_confined_regular_file(&paths.state, &destination)?;
-        validate_clickhouse(&destination, artifact.installed_sha256.as_deref())?;
-        sync_dir(parent)?;
-        return Ok(());
+async fn install_postgresql(paths: &RuntimePaths, artifact: &Artifact) -> Result<()> {
+    let binary = paths.postgresql_binary(&artifact.version);
+    if binary.is_file() {
+        validate_confined_regular_file(&paths.state, &binary)?;
+        return validate_postgresql(&binary, &artifact.version);
     }
     let archive = download_verified(paths, artifact).await?;
-    ensure_private_dir(parent)?;
-    ensure_private_dir(&staging).context("create ClickHouse extraction directory")?;
-    let candidate = staging.join("clickhouse");
-    match artifact.format {
-        ArchiveFormat::Executable => std::fs::copy(&archive, &candidate)
-            .map(|_| ())
-            .context("copy ClickHouse executable")?,
-        ArchiveFormat::TarGzClickhouse => extract_clickhouse(&archive, &candidate)?,
-        ArchiveFormat::TarGzTree => bail!("unexpected ClickHouse archive format"),
+    // The archive's release workflow already checked its contents, macOS signatures included (`postgresql/check.py`), and the digest pins them.
+    stage_and_activate(&paths.postgresql_dir(&artifact.version), |staged| {
+        extract_tree(&archive, staged)?;
+        validate_postgresql(&staged.join("bin/postgres"), &artifact.version)
+    })
+}
+
+async fn install_clickhouse(paths: &RuntimePaths, artifact: &Artifact) -> Result<()> {
+    let binary = paths.clickhouse_binary(&artifact.version);
+    if binary.is_file() {
+        validate_confined_regular_file(&paths.state, &binary)?;
+        return validate_clickhouse(&binary, artifact.installed_sha256.as_deref());
     }
-    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755))?;
-    if artifact.format == ArchiveFormat::Executable {
-        // The official macOS asset is a self-extracting stub whose first execution rewrites the file in place, so expansion and version validation must precede installed SHA-256.
-        eprintln!("preparing ClickHouse executable");
-        expand_and_validate_clickhouse(&candidate, &artifact.version)?;
-    }
-    validate_clickhouse(&candidate, artifact.installed_sha256.as_deref())?;
-    File::open(&candidate)?.sync_all()?;
-    let staged = staging.join("tree");
-    std::fs::create_dir(&staged)?;
-    std::fs::rename(&candidate, staged.join("clickhouse"))?;
-    sync_dir(&staged)?;
-    activate_directory(&staged, &destination_dir)?;
-    finish_staging_directory(&staging)?;
-    Ok(())
+    let archive = download_verified(paths, artifact).await?;
+    stage_and_activate(&paths.clickhouse_dir(&artifact.version), |staged| {
+        let candidate = staged.join("clickhouse");
+        match artifact.format {
+            ArchiveFormat::Executable => std::fs::copy(&archive, &candidate)
+                .map(|_| ())
+                .context("copy ClickHouse executable")?,
+            ArchiveFormat::TarGzClickhouse => extract_clickhouse(&archive, &candidate)?,
+            ArchiveFormat::TarGzTree => bail!("unexpected ClickHouse archive format"),
+        }
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755))?;
+        // Probe the build before publishing. On macOS the first run also expands the stub in place, so check the installed digest afterwards.
+        eprintln!("checking {} {}", artifact.product, artifact.version);
+        check_version(artifact.product, &candidate, &artifact.version)?;
+        validate_clickhouse(&candidate, artifact.installed_sha256.as_deref())?;
+        File::open(&candidate)?.sync_all()?;
+        sync_dir(staged)
+    })
 }
 
 async fn download_verified(paths: &RuntimePaths, artifact: &Artifact) -> Result<PathBuf> {
     let destination = paths.downloads().join(&artifact.filename);
-    let partial = paths
-        .downloads()
-        .join(format!(".{}.partial", artifact.filename));
-    reject_symlink(&destination)?;
-    reject_symlink(&partial)?;
-    if destination.is_file()
-        && std::fs::metadata(&destination)?.len() == artifact.archive_size
-        && sha256(&destination)? == artifact.sha256
-    {
-        validate_private_file(&destination)?;
-        remove_private_file_if_exists(&partial)?;
-        return Ok(destination);
-    }
+    let partial = partial_download_path(paths, artifact);
     if destination.exists() {
-        remove_private_file_if_exists(&destination).context("remove invalid cached archive")?;
+        validate_private_file(&destination)?;
+        if sha256(&destination)? == artifact.sha256 {
+            return Ok(destination);
+        }
+        std::fs::remove_file(&destination).context("remove invalid cached archive")?;
     }
-    if recover_verified_download(&partial, &destination, artifact)? {
-        return Ok(destination);
-    }
-    eprintln!("downloading {} {}", artifact.product, artifact.version);
-    let response = reqwest::Client::builder()
-        .user_agent("kymo-local-runtime")
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(DOWNLOAD_IDLE_TIMEOUT)
-        .build()?
-        .get(&artifact.url)
-        .send()
-        .await
-        .with_context(|| format!("download {}", artifact.url))?
-        .error_for_status()
-        .with_context(|| format!("download {}", artifact.url))?;
-    if let Some(length) = response.content_length() {
-        ensure!(
-            length == artifact.archive_size,
-            "download length mismatch before transfer: expected {}, got {length}",
-            artifact.archive_size
-        );
-    }
-    let mut temporary = OpenOptions::new()
-        .create_new(true)
-        .write(true)
+    // Resume whatever an earlier attempt left: the digest check below covers the whole file. The descriptor that writes also syncs, since a reopened one can miss delayed write errors.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&partial)
-        .context("create temporary download")?;
-    let mut digest = Sha256::new();
-    let mut received = 0_u64;
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("read artifact response")?;
-        received = received
-            .checked_add(chunk.len() as u64)
-            .context("artifact download size overflow")?;
+        .context("open partial artifact download")?;
+    let mut received = file.metadata()?.len();
+    if received < artifact.archive_size {
+        let mut request = reqwest::Client::builder()
+            .user_agent("kymo-local-runtime")
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(DOWNLOAD_IDLE_TIMEOUT)
+            .build()?
+            .get(&artifact.url);
+        if received == 0 {
+            eprintln!("downloading {} {}", artifact.product, artifact.version);
+        } else {
+            eprintln!(
+                "resuming the download of {} {} at {received} bytes",
+                artifact.product, artifact.version
+            );
+            request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
+        }
+        let mut response = request
+            .send()
+            .await
+            .with_context(|| format!("download {}", artifact.url))?;
+        // A server that ignores the range sends the whole archive.
+        let start = match response.status() {
+            reqwest::StatusCode::OK => 0,
+            reqwest::StatusCode::PARTIAL_CONTENT if received > 0 => received,
+            status => bail!("unexpected response {status} to {}", artifact.url),
+        };
+        if let Some(length) = response.content_length() {
+            let expected = artifact.archive_size - start;
+            ensure!(
+                length == expected,
+                "download length mismatch before transfer: expected {expected}, got {length}"
+            );
+        }
+        file.set_len(start)?;
+        received = start;
+        while let Some(chunk) = response.chunk().await.context("read artifact response")? {
+            let size = chunk.len() as u64;
+            ensure!(
+                size <= artifact.archive_size - received,
+                "download exceeded expected size {}",
+                artifact.archive_size
+            );
+            received += size;
+            file.write_all(&chunk)
+                .map_err(|error| drop_partial_if_out_of_space(&partial, error))
+                .context("write artifact download")?;
+        }
         ensure!(
-            received <= artifact.archive_size,
-            "download exceeded expected size {}",
+            received == artifact.archive_size,
+            "download length mismatch: expected {}, got {received}",
             artifact.archive_size
         );
-        digest.update(&chunk);
-        temporary.write_all(&chunk)?;
     }
-    ensure!(
-        received == artifact.archive_size,
-        "download length mismatch: expected {}, got {received}",
-        artifact.archive_size
-    );
-    let actual = format!("{:x}", digest.finalize());
-    validate_digest(&artifact.filename, &artifact.sha256, &actual)?;
-    temporary.sync_all().context("sync verified download")?;
-    drop(temporary);
+    file.rewind()?;
+    let actual = sha256_of(&mut file)?;
+    if actual != artifact.sha256 {
+        std::fs::remove_file(&partial).context("remove invalid download")?;
+        bail!(
+            "{} SHA-256 mismatch: expected {}, got {actual}",
+            artifact.filename,
+            artifact.sha256
+        );
+    }
+    file.sync_all()
+        .map_err(|error| drop_partial_if_out_of_space(&partial, error))
+        .context("sync verified download")?;
     std::fs::rename(&partial, &destination).context("publish verified download")?;
     sync_dir(&paths.downloads())?;
     eprintln!("verified {} ({received} bytes)", artifact.filename);
     Ok(destination)
 }
 
-fn recover_verified_download(
-    partial: &Path,
-    destination: &Path,
-    artifact: &Artifact,
-) -> Result<bool> {
-    match std::fs::symlink_metadata(partial) {
-        Ok(_) => validate_private_file(partial)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("inspect partial artifact download"),
+/// On a full disk or quota, give the space back before the recorded stack starts.
+fn drop_partial_if_out_of_space(partial: &Path, error: std::io::Error) -> std::io::Error {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    if matches!(error.kind(), StorageFull | QuotaExceeded) {
+        let _ = std::fs::remove_file(partial);
     }
-    if std::fs::metadata(partial)?.len() == artifact.archive_size
-        && sha256(partial)? == artifact.sha256
-    {
-        File::open(partial)?
-            .sync_all()
-            .context("sync recovered artifact download")?;
-        std::fs::rename(partial, destination).context("recover verified artifact download")?;
-        sync_dir(partial.parent().context("partial download has no parent")?)?;
-        return Ok(true);
-    }
-    remove_private_file_if_exists(partial)?;
-    Ok(false)
-}
-
-fn recover_staging_directory(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => validate_private_dir(path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).context("inspect artifact staging directory"),
-    }
-    std::fs::remove_dir_all(path).context("remove stale artifact staging directory")?;
-    sync_dir(
-        path.parent()
-            .context("artifact staging directory has no parent")?,
-    )
-}
-
-fn finish_staging_directory(path: &Path) -> Result<()> {
-    std::fs::remove_dir(path).context("remove empty artifact staging directory")?;
-    sync_dir(
-        path.parent()
-            .context("artifact staging directory has no parent")?,
-    )
+    error
 }
 
 fn extract_clickhouse(archive: &Path, destination: &Path) -> Result<()> {
     let decoder = GzDecoder::new(BufReader::new(File::open(archive)?));
-    let mut bundle = Archive::new(decoder);
-    let mut match_count = 0;
-    for entry in bundle.entries()? {
+    for entry in Archive::new(decoder).entries()? {
         let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        if entry.header().entry_type().is_file() && path.ends_with("usr/bin/clickhouse") {
-            match_count += 1;
-            if match_count == 1 {
-                let mut output = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o700)
-                    .open(destination)?;
-                std::io::copy(&mut entry, &mut output)?;
-                output.sync_all()?;
-            }
+        if entry.header().entry_type().is_file() && entry.path()?.ends_with("usr/bin/clickhouse") {
+            let mut output = File::create_new(destination)?;
+            std::io::copy(&mut entry, &mut output)?;
+            return Ok(output.sync_all()?);
         }
     }
-    ensure!(
-        match_count == 1,
-        "expected one usr/bin/clickhouse member, found {match_count}"
-    );
-    Ok(())
+    bail!("archive has no usr/bin/clickhouse")
 }
 
+/// Extract the archive's one root directory as `destination`, which exists and is empty.
 fn extract_tree(archive: &Path, destination: &Path) -> Result<()> {
-    std::fs::create_dir(destination)?;
+    let confined = |path: &Path| {
+        path.components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    };
     let decoder = GzDecoder::new(BufReader::new(File::open(archive)?));
-    let mut bundle = Archive::new(decoder);
-    let mut archive_root = None;
-    for entry in bundle.entries()? {
+    for entry in Archive::new(decoder).entries()? {
         let mut entry = entry?;
-        let archive_path = entry.path()?.into_owned();
-        let mut components = archive_path.components();
-        let root = match components.next() {
-            Some(Component::Normal(root)) => root.to_owned(),
-            _ => bail!("archive contains an invalid root path"),
-        };
-        match &archive_root {
-            Some(expected) => ensure!(
-                expected == &root,
-                "archive contains multiple root directories"
-            ),
-            None => archive_root = Some(root),
-        }
-        let relative: PathBuf = components.collect();
-        ensure!(
-            !relative
-                .components()
-                .any(|component| !matches!(component, Component::Normal(_))),
-            "archive contains an unsafe path {}",
-            archive_path.display()
-        );
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let output = destination.join(relative);
+        let path = entry.path()?.into_owned();
+        ensure!(confined(&path), "unsafe archive path {}", path.display());
+        let output = destination.join(path.components().skip(1).collect::<PathBuf>());
         let kind = entry.header().entry_type();
         if kind.is_dir() {
             std::fs::create_dir_all(&output)?;
-        } else if kind.is_file() {
-            let parent = output.parent().context("archive file has no parent")?;
-            std::fs::create_dir_all(parent)?;
-            let mode = entry.header().mode()? & 0o755;
+            continue;
+        }
+        std::fs::create_dir_all(output.parent().context("archive entry has no parent")?)?;
+        if kind.is_file() {
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(mode)
+                .mode(entry.header().mode()? & 0o755)
                 .open(&output)?;
             std::io::copy(&mut entry, &mut file)?;
+            // A reopened descriptor can miss delayed write errors on the original writer.
+            fsync(&file)?;
         } else if kind.is_symlink() {
             let target = entry
                 .link_name()?
                 .context("archive symlink has no target")?;
             ensure!(
-                !target.is_absolute()
-                    && !target
-                        .components()
-                        .any(|component| !matches!(component, Component::Normal(_))),
-                "archive contains an unsafe symlink {}",
-                archive_path.display()
+                confined(&target),
+                "unsafe archive symlink {}",
+                path.display()
             );
-            let parent = output.parent().context("archive symlink has no parent")?;
-            std::fs::create_dir_all(parent)?;
             std::os::unix::fs::symlink(target, output)?;
         } else {
-            bail!(
-                "archive contains unsupported entry {}",
-                archive_path.display()
-            );
+            bail!("unsupported archive entry {}", path.display());
         }
     }
-    ensure!(archive_root.is_some(), "archive is empty");
+    fsync_subdirectories(destination)?;
+    sync_dir(destination)
+}
+
+fn fsync_subdirectories(directory: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fsync_subdirectories(&entry.path())?;
+            fsync(&File::open(entry.path())?)?;
+        }
+    }
     Ok(())
 }
 
-fn walk(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut pending = vec![root.to_path_buf()];
-    let mut entries = Vec::new();
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            entries.push(path.clone());
-            if kind.is_dir() {
-                pending.push(path);
-            }
-        }
+/// On macOS `File::sync_all` also flushes the drive's whole cache, about 5 ms each time: over 5 s for PostgreSQL's 1,300 files. Hand each file and directory to the drive with this, then flush once with a final `sync_dir`.
+fn fsync(file: &File) -> std::io::Result<()> {
+    match unsafe { libc::fsync(file.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
-    Ok(entries)
 }
 
-fn sync_tree(root: &Path) -> Result<()> {
-    let mut entries = walk(root)?;
-    for path in &entries {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if metadata.is_file() {
-            File::open(path)?.sync_all()?;
+/// Build an artifact in `.installing`, then rename it to `destination` beside it. A failure takes its staging with it: up to a gigabyte, perhaps on a disk that just filled up.
+fn stage_and_activate(destination: &Path, build: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let staging = destination.with_file_name(".installing");
+    // What a killed attempt or a killed cleanup left: the caller found no binary in `destination`.
+    for leftover in [staging.as_path(), destination] {
+        if leftover.exists() {
+            std::fs::remove_dir_all(leftover)
+                .with_context(|| format!("remove incomplete {}", leftover.display()))?;
         }
     }
-    entries.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for path in entries {
-        if std::fs::symlink_metadata(&path)?.is_dir() {
-            sync_dir(&path)?;
-        }
+    ensure_private_dir(&staging)?;
+    let activated = build(&staging).and_then(|()| {
+        std::fs::rename(&staging, destination)
+            .with_context(|| format!("activate artifact {}", destination.display()))
+    });
+    if activated.is_err() {
+        // The next attempt, or the next start's cleanup, retries a removal that fails.
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    sync_dir(root)
-}
-
-fn activate_directory(staged: &Path, destination: &Path) -> Result<()> {
-    reject_symlink(destination)?;
-    ensure!(
-        !destination.exists(),
-        "artifact destination already exists but is incomplete: {}",
-        destination.display()
-    );
-    let parent = destination
-        .parent()
-        .context("artifact destination has no parent")?;
-    std::fs::rename(staged, destination)
-        .with_context(|| format!("activate artifact {}", destination.display()))?;
-    let source_parent = staged.parent().context("staged artifact has no parent")?;
-    sync_dir(source_parent)?;
-    if source_parent != parent {
-        sync_dir(parent)?;
-    }
-    Ok(())
+    activated
 }
 
 fn sha256(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
+    sha256_of(File::open(path)?)
+}
+
+/// The hexadecimal SHA-256. `ring` uses Apple Silicon's SHA instructions, which `sha2` 0.10 leaves off: 0.5 s instead of 3 s for ClickHouse's 948 MB.
+pub(crate) fn sha256_of(mut reader: impl Read) -> Result<String> {
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        digest.update(&buffer[..read]);
+        context.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-fn validate_digest(filename: &str, expected: &str, actual: &str) -> Result<()> {
-    ensure!(
-        actual == expected,
-        "{filename} SHA-256 mismatch: expected {expected}, got {actual}"
-    );
-    Ok(())
+    let digest = context.finish();
+    Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `postgres -C` reads the cluster's control file and configuration as a start does, without starting a server: a build that cannot open the cluster is never recorded. It reads the control file only for a runtime-computed parameter such as `data_checksums`; recheck that when moving PostgreSQL releases.
 fn check_postgresql_data(paths: &RuntimePaths, version: &str) -> Result<()> {
-    run_postgresql(
+    run_in_stack_environment(
         std::process::Command::new(paths.postgresql_binary(version))
             .args(["-C", "data_checksums", "-D"])
             .arg(paths.postgresql_data()),
@@ -542,22 +573,27 @@ fn check_postgresql_data(paths: &RuntimePaths, version: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_postgresql(binary: &Path, expected_version: &str) -> Result<()> {
-    let version = run_postgresql(std::process::Command::new(binary).arg("--version"))
-        .context("PostgreSQL version check failed")?;
-    // `postgres (PostgreSQL) 17.10` prints major.minor; catalog versions append a build number.
+    // PostgreSQL reports major.minor; catalog versions append a build number.
     let release = expected_version
         .rsplit_once('.')
         .map_or(expected_version, |(release, _build)| release);
+    check_version("PostgreSQL", binary, release)
+}
+
+/// `postgres (PostgreSQL) 17.11` and `ClickHouse local version 26.11.24.18 (official build).` both print the release as a word.
+fn check_version(product: &str, binary: &Path, release: &str) -> Result<()> {
+    let version = run_in_stack_environment(std::process::Command::new(binary).arg("--version"))
+        .with_context(|| format!("{product} version check failed"))?;
     ensure!(
-        version.split_whitespace().nth(2) == Some(release),
-        "unexpected PostgreSQL version: {}",
+        version.split_whitespace().any(|word| word == release),
+        "unexpected {product} version: {}",
         version.trim()
     );
     Ok(())
 }
 
-/// Run a PostgreSQL program with the stack's environment, so a library path set only in the caller cannot make a build look runnable; returns its standard output.
-fn run_postgresql(command: &mut std::process::Command) -> Result<String> {
+/// Run a database program with the stack's environment, so a library path set only in the caller cannot make a build look runnable; returns its standard output.
+fn run_in_stack_environment(command: &mut std::process::Command) -> Result<String> {
     let program = Path::new(command.get_program()).display().to_string();
     let output = command
         .env_clear()
@@ -573,6 +609,7 @@ fn run_postgresql(command: &mut std::process::Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The digest covers the macOS build's embedded signature, which is ad hoc (no certificate to check), so `codesign` would add nothing.
 pub(crate) fn validate_clickhouse(binary: &Path, installed_sha256: Option<&str>) -> Result<()> {
     let mode = std::fs::metadata(binary)
         .with_context(|| format!("stat {}", binary.display()))?
@@ -588,71 +625,7 @@ pub(crate) fn validate_clickhouse(binary: &Path, installed_sha256: Option<&str>)
         actual == expected,
         "installed ClickHouse SHA-256 mismatch: expected {expected}, got {actual}"
     );
-    validate_macos_signatures(binary)?;
     Ok(())
-}
-
-fn expand_and_validate_clickhouse(binary: &Path, expected_version: &str) -> Result<()> {
-    let output = std::process::Command::new(binary)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("execute {}", binary.display()))?;
-    ensure!(output.status.success(), "ClickHouse version check failed");
-    let version = String::from_utf8_lossy(&output.stdout);
-    ensure!(
-        version.contains(expected_version),
-        "unexpected ClickHouse version: {}",
-        version.trim()
-    );
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn validate_macos_signatures(root: &Path) -> Result<()> {
-    let paths = if root.is_dir() {
-        walk(root)?
-    } else {
-        vec![root.to_path_buf()]
-    };
-    for path in paths {
-        if !path.is_file() || !is_macho(&path)? {
-            continue;
-        }
-        let status = std::process::Command::new("codesign")
-            .args(["--verify", "--strict"])
-            .arg(&path)
-            .status()
-            .with_context(|| format!("verify Mach-O signature {}", path.display()))?;
-        ensure!(
-            status.success(),
-            "invalid Mach-O signature {}",
-            path.display()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn validate_macos_signatures(_root: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn is_macho(path: &Path) -> Result<bool> {
-    let mut file = File::open(path)?;
-    let mut magic = [0_u8; 4];
-    if file.read(&mut magic)? != magic.len() {
-        return Ok(false);
-    }
-    Ok(matches!(
-        magic,
-        [0xfe, 0xed, 0xfa, 0xce]
-            | [0xce, 0xfa, 0xed, 0xfe]
-            | [0xfe, 0xed, 0xfa, 0xcf]
-            | [0xcf, 0xfa, 0xed, 0xfe]
-            | [0xca, 0xfe, 0xba, 0xbe]
-            | [0xbe, 0xba, 0xfe, 0xca]
-    ))
 }
 
 #[cfg(test)]
@@ -672,33 +645,27 @@ mod tests {
         assert!(!root.exists());
     }
 
+    /// `tree` as a gzipped tar with one root directory.
+    fn tar_gz(tree: &Path) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut bundle = tar::Builder::new(encoder);
+        bundle.follow_symlinks(false);
+        bundle.append_dir_all("package", tree).unwrap();
+        bundle.into_inner().unwrap().finish().unwrap()
+    }
+
     #[test]
-    fn clickhouse_extraction_requires_exactly_one_binary() {
-        for count in [0, 1, 2] {
-            let temporary = tempfile::tempdir().unwrap();
-            let archive = temporary.path().join("clickhouse.tgz");
-            let file = File::create(&archive).unwrap();
-            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            let mut bundle = tar::Builder::new(encoder);
-            for index in 0..count {
-                let payload = format!("clickhouse-{index}");
-                let mut header = tar::Header::new_gnu();
-                header.set_size(payload.len() as u64);
-                header.set_mode(0o755);
-                header.set_cksum();
-                bundle
-                    .append_data(
-                        &mut header,
-                        format!("package-{index}/usr/bin/clickhouse"),
-                        payload.as_bytes(),
-                    )
-                    .unwrap();
-            }
-            bundle.into_inner().unwrap().finish().unwrap();
-            let output = temporary.path().join("clickhouse");
-            let result = extract_clickhouse(&archive, &output);
-            assert_eq!(result.is_ok(), count == 1);
-        }
+    fn clickhouse_extraction_takes_only_the_binary() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let (tree, archive, output) = (root.join("tree"), root.join("tgz"), root.join("out"));
+        write_executable(&tree.join("usr/share/clickhouse"), b"completion");
+        std::fs::write(&archive, tar_gz(&tree)).unwrap();
+        extract_clickhouse(&archive, &output).unwrap_err();
+        write_executable(&tree.join("usr/bin/clickhouse"), b"binary");
+        std::fs::write(&archive, tar_gz(&tree)).unwrap();
+        extract_clickhouse(&archive, &output).unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), b"binary");
     }
 
     #[test]
@@ -713,14 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn checksum_mismatch_is_rejected() {
-        let error = validate_digest("artifact", "expected", "tampered").unwrap_err();
-        assert!(error.to_string().contains("SHA-256 mismatch"));
-    }
-
-    #[test]
     fn clickhouse_validation_requires_owner_execute_permission() {
-        let _serial = crate::serialize_process_test();
         let temporary = tempfile::tempdir().unwrap();
         let binary = temporary.path().join("clickhouse");
         std::fs::write(&binary, b"clickhouse").unwrap();
@@ -734,158 +694,143 @@ mod tests {
         validate_clickhouse(&binary, Some(&digest)).unwrap();
     }
 
-    #[tokio::test]
-    async fn chunked_downloads_are_verified_without_a_content_length() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request).unwrap();
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nexact\r\n0\r\n\r\n",
-                )
-                .unwrap();
-        });
+    #[test]
+    fn a_server_that_never_answers_fails_the_download() {
+        // Until the client hangs up.
+        let (url, server) = serve_request(|stream| assert_eq!(stream.read(&mut [0]).unwrap(), 0));
 
         let temporary = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
         paths.prepare().unwrap();
-        ensure_private_dir(&paths.downloads()).unwrap();
-        let artifact = Artifact {
-            product: "test",
-            version: "1".to_owned(),
-            filename: "archive".to_owned(),
-            url: format!("http://127.0.0.1:{port}/archive"),
-            archive_size: 5,
-            sha256: "fa79d4746c21cd960a17b92db8976ddef95a7e20b590721f8e0fa7847a05e486".to_owned(),
-            installed_sha256: None,
-            format: ArchiveFormat::Executable,
-        };
-
-        let downloaded = download_verified(&paths, &artifact).await.unwrap();
-        server.join().unwrap();
-        assert_eq!(std::fs::read(downloaded).unwrap(), b"exact");
-    }
-
-    #[tokio::test]
-    async fn a_server_that_never_answers_fails_the_download() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Accept and read the request, then hold the connection open without answering.
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request).unwrap();
-            std::thread::sleep(DOWNLOAD_IDLE_TIMEOUT * 3);
-        });
-
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        paths.prepare().unwrap();
-        ensure_private_dir(&paths.downloads()).unwrap();
         let mut artifact = installed_artifacts().postgresql;
-        artifact.url = format!("http://127.0.0.1:{port}/archive");
+        artifact.url = url;
 
-        let error = download_verified(&paths, &artifact).await.unwrap_err();
+        let error = block_on(download_verified(&paths, &artifact)).unwrap_err();
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");
         server.join().unwrap();
     }
 
-    #[test]
-    fn deterministic_partial_downloads_recover_or_are_removed() {
+    /// Run `respond` once the full request head has arrived. Joining returns the head for assertions.
+    fn serve_request(
+        respond: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0, "the request ended before its headers");
+                request.extend_from_slice(&buffer[..read]);
+            }
+            respond(&mut stream);
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        (format!("http://127.0.0.1:{port}/archive"), server)
+    }
+
+    #[tokio::test]
+    async fn downloads_resume_or_start_over() {
+        let serve_once = |response: &'static [u8]| {
+            serve_request(move |stream| stream.write_all(response).unwrap())
+        };
         let temporary = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
         paths.prepare().unwrap();
-        ensure_private_dir(&paths.downloads()).unwrap();
-        let artifact = Artifact {
+        // The five bytes `exact`.
+        let artifact = |url: &str| Artifact {
             product: "test",
             version: "1".to_owned(),
             filename: "archive".to_owned(),
-            url: "https://example.invalid/archive".to_owned(),
+            url: url.to_owned(),
             archive_size: 5,
             sha256: "fa79d4746c21cd960a17b92db8976ddef95a7e20b590721f8e0fa7847a05e486".to_owned(),
             installed_sha256: None,
             format: ArchiveFormat::Executable,
         };
-        let destination = paths.downloads().join(&artifact.filename);
-        let partial = paths.downloads().join(".archive.partial");
+        let partial = partial_download_path(&paths, &artifact(""));
+        let download = async |url: &str| {
+            let _ = std::fs::remove_file(paths.downloads().join("archive"));
+            download_verified(&paths, &artifact(url))
+                .await
+                .map(|path| std::fs::read(path).unwrap())
+        };
+        let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nexact";
+        let rest =
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nct";
 
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&partial)
-            .unwrap();
-        file.write_all(b"exact").unwrap();
-        file.sync_all().unwrap();
-        drop(file);
-        assert!(recover_verified_download(&partial, &destination, &artifact).unwrap());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"exact");
-
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&partial)
-            .unwrap();
-        file.write_all(b"bad").unwrap();
-        drop(file);
-        assert!(!recover_verified_download(&partial, &destination, &artifact).unwrap());
+        // A chunked response needs no length.
+        let (url, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nexact\r\n0\r\n\r\n",
+        );
+        assert_eq!(download(&url).await.unwrap(), b"exact");
+        server.join().unwrap();
+        // A response cut short keeps what arrived, and the next request resumes it.
+        let (url, server) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nexa");
+        download(&url).await.unwrap_err();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&partial).unwrap(), b"exa");
+        let (url, server) = serve_once(rest);
+        assert_eq!(download(&url).await.unwrap(), b"exact");
+        assert!(server.join().unwrap().contains("range: bytes=3-"));
+        // A complete verified partial is published without a request.
+        write_download(&partial, b"exact");
+        assert_eq!(download("").await.unwrap(), b"exact");
+        // An empty one, left by an attempt that failed before its first bytes, starts over.
+        write_download(&partial, b"");
+        let (url, server) = serve_once(whole);
+        assert_eq!(download(&url).await.unwrap(), b"exact");
+        assert!(!server.join().unwrap().contains("range:"));
+        // A failed resume must leave the prefix intact, even if the server ignores the range.
+        write_download(&partial, b"exa");
+        for response in [
+            b"HTTP/1.1 503 Unavailable\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nct",
+        ] {
+            let (url, server) = serve_once(response);
+            download(&url).await.unwrap_err();
+            assert!(server.join().unwrap().contains("range: bytes=3-"));
+            assert_eq!(std::fs::read(&partial).unwrap(), b"exa");
+        }
+        // A server that ignores the range sends the whole archive.
+        let (url, server) = serve_once(whole);
+        assert_eq!(download(&url).await.unwrap(), b"exact");
+        assert!(server.join().unwrap().contains("range: bytes=3-"));
+        // A complete partial that does not verify is removed, with no request, for the next attempt to start over.
+        write_download(&partial, b"wrong");
+        let error = download("").await.unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error:#}");
+        assert!(!partial.exists());
+        // A resumed download that does not verify is removed, for the next attempt to start over.
+        write_download(&partial, b"exb");
+        let (url, server) = serve_once(rest);
+        let error = download(&url).await.unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error:#}");
+        server.join().unwrap();
         assert!(!partial.exists());
     }
 
     #[test]
-    fn deterministic_artifact_staging_is_recovered() {
+    fn tree_extraction_strips_the_root_and_keeps_links_and_owner_permissions() {
         let temporary = tempfile::tempdir().unwrap();
-        let parent = temporary.path().canonicalize().unwrap().join("artifacts");
-        ensure_private_dir(&parent).unwrap();
-        let staging = parent.join(".17.10.0.installing");
-        ensure_private_dir(&staging).unwrap();
-        std::fs::write(staging.join("partial"), b"data").unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let (tree, archive, output) = (root.join("tree"), root.join("tgz"), root.join("out"));
+        write_executable(&tree.join("bin/postgres"), b"postgres");
+        std::fs::create_dir(tree.join("lib")).unwrap();
+        std::os::unix::fs::symlink("libpq.5.dylib", tree.join("lib/libpq.dylib")).unwrap();
+        std::fs::write(&archive, tar_gz(&tree)).unwrap();
 
-        recover_staging_directory(&staging).unwrap();
-        assert!(!staging.exists());
-    }
-
-    #[test]
-    fn tree_extraction_strips_one_root_and_preserves_confined_links() {
-        let temporary = tempfile::tempdir().unwrap();
-        let archive = temporary.path().join("postgresql.tgz");
-        let file = File::create(&archive).unwrap();
-        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        let mut bundle = tar::Builder::new(encoder);
-        let payload = b"postgres";
-        let mut file_header = tar::Header::new_gnu();
-        file_header.set_size(payload.len() as u64);
-        file_header.set_mode(0o755);
-        file_header.set_cksum();
-        bundle
-            .append_data(
-                &mut file_header,
-                "postgresql-17/bin/postgres",
-                payload.as_slice(),
-            )
-            .unwrap();
-        let mut link_header = tar::Header::new_gnu();
-        link_header.set_entry_type(tar::EntryType::Symlink);
-        link_header.set_size(0);
-        link_header.set_mode(0o755);
-        link_header.set_link_name("libpq.5.dylib").unwrap();
-        link_header.set_cksum();
-        bundle
-            .append_data(
-                &mut link_header,
-                "postgresql-17/lib/libpq.dylib",
-                std::io::empty(),
-            )
-            .unwrap();
-        bundle.into_inner().unwrap().finish().unwrap();
-
-        let output = temporary.path().join("tree");
+        std::fs::create_dir(&output).unwrap();
         extract_tree(&archive, &output).unwrap();
-        assert_eq!(std::fs::read(output.join("bin/postgres")).unwrap(), payload);
+        let binary = output.join("bin/postgres");
+        assert_eq!(std::fs::read(&binary).unwrap(), b"postgres");
+        // A private umask can remove the archive's group and other permissions, but nothing adds any.
+        let mode = binary.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o700, 0o700);
+        assert_eq!(mode & 0o7777, mode & 0o755);
         assert_eq!(
             std::fs::read_link(output.join("lib/libpq.dylib")).unwrap(),
             Path::new("libpq.5.dylib")
@@ -910,22 +855,22 @@ mod tests {
             product,
             version: version.to_owned(),
             filename: filename.to_owned(),
-            url: "https://example.invalid/archive".to_owned(),
+            url: String::new(),
             archive_size: 1,
             sha256: "0".repeat(64),
             installed_sha256: None,
             format,
         };
         let mut clickhouse = artifact(
-            "clickhouse",
+            "ClickHouse",
             "25.3.14.14",
             "clickhouse-test",
             ArchiveFormat::Executable,
         );
-        clickhouse.installed_sha256 = Some(format!("{:x}", Sha256::digest(FAKE_CLICKHOUSE)));
+        clickhouse.installed_sha256 = Some(sha256_of(FAKE_CLICKHOUSE).unwrap());
         TargetArtifacts {
             postgresql: artifact(
-                "postgresql",
+                "PostgreSQL",
                 "17.10.0",
                 "postgresql-17.10.0-test.tar.gz",
                 ArchiveFormat::TarGzTree,
@@ -934,36 +879,21 @@ mod tests {
         }
     }
 
-    /// A later catalog that replaces the installed PostgreSQL build with `archive`.
-    fn replacing_artifacts(installed: &TargetArtifacts, archive: &[u8]) -> TargetArtifacts {
-        let mut next = installed.clone();
-        next.postgresql.version = "17.11.0".to_owned();
-        next.postgresql.filename = "postgresql-17.11.0-test.tar.gz".to_owned();
-        next.postgresql.archive_size = archive.len() as u64;
-        next.postgresql.sha256 = format!("{:x}", Sha256::digest(archive));
-        next
-    }
-
-    fn postgresql_archive(postgres: &[u8]) -> Vec<u8> {
-        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut bundle = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(postgres.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        bundle
-            .append_data(&mut header, "postgresql/bin/postgres", postgres)
-            .unwrap();
-        bundle.into_inner().unwrap().finish().unwrap()
-    }
-
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Runtime::new().unwrap().block_on(future)
     }
 
-    /// An installation made from `artifacts` by an older launcher, stopped.
-    fn install_stand_in(paths: &RuntimePaths, artifacts: &TargetArtifacts) -> RuntimeManifest {
-        paths.prepare().unwrap();
+    /// A stopped installation made by an older launcher from `installed_artifacts`, in a directory that lasts as long as its guard.
+    fn install_stand_in() -> (
+        tempfile::TempDir,
+        RuntimePaths,
+        TargetArtifacts,
+        RuntimeManifest,
+    ) {
+        let temporary = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
+        let artifacts = installed_artifacts();
+        let _lock = prepare_and_lock_installation(&paths).unwrap();
         write_executable(
             &paths.postgresql_binary(&artifacts.postgresql.version),
             &fake_postgres("17.10"),
@@ -972,72 +902,122 @@ mod tests {
             &paths.clickhouse_binary(&artifacts.clickhouse.version),
             FAKE_CLICKHOUSE,
         );
-        let installation_uuid = initialize_installation_uuid(paths).unwrap();
+        let installation_uuid = initialize_installation_uuid(&paths).unwrap();
         ensure_private_dir(&paths.postgresql_data()).unwrap();
         std::fs::write(paths.postgresql_data().join("PG_VERSION"), b"17\n").unwrap();
-        let manifest =
-            RuntimeManifest::installed(artifacts, installation_uuid, "0.0.0-older", 40_001, 40_002);
+        let manifest = RuntimeManifest::installed(
+            &artifacts,
+            installation_uuid,
+            "0.0.0-older",
+            40_001,
+            40_002,
+        );
         manifest.write_atomic(&paths.manifest()).unwrap();
-        manifest
+        (temporary, paths, artifacts, manifest)
     }
 
     #[test]
     fn a_recorded_predecessor_build_is_left_for_the_start_to_replace() {
         let _serial = crate::serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        let installed = installed_artifacts();
-        let recorded = install_stand_in(&paths, &installed);
-        let next = replacing_artifacts(&installed, &postgresql_archive(&fake_postgres("17.11")));
+        let (_temporary, paths, installed, recorded) = install_stand_in();
+        let next = cached_postgresql_replacement(&paths, &installed, &fake_postgres("17.11"));
 
         for allow_install in [true, false] {
-            let manifest = block_on(ensure_installed(&paths, &next, allow_install)).unwrap();
-            assert_eq!(manifest, recorded);
+            // The user may have deleted the cache, which the replacement downloads to.
+            std::fs::remove_dir_all(&paths.cache).unwrap();
+            block_on(ensure_installed(&paths, &next, allow_install)).unwrap();
+            assert!(paths.downloads().is_dir());
         }
         assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
         assert!(!paths.postgresql_dir("17.11.0").exists());
     }
 
+    fn write_download(path: &Path, contents: &[u8]) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     /// A later catalog whose PostgreSQL build is already downloaded.
-    fn cached_replacement(
+    fn cached_postgresql_replacement(
         paths: &RuntimePaths,
         installed: &TargetArtifacts,
         postgres: &[u8],
     ) -> TargetArtifacts {
-        let archive = postgresql_archive(postgres);
-        let next = replacing_artifacts(installed, &archive);
-        ensure_private_dir(&paths.downloads()).unwrap();
-        let cached = paths.downloads().join(&next.postgresql.filename);
-        std::fs::write(&cached, &archive).unwrap();
-        std::fs::set_permissions(&cached, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let tree = temporary.path().canonicalize().unwrap();
+        write_executable(&tree.join("bin/postgres"), postgres);
+        let archive = tar_gz(&tree);
+        let mut next = installed.clone();
+        next.postgresql.version = "17.11.0".to_owned();
+        next.postgresql.filename = "postgresql-17.11.0-test.tar.gz".to_owned();
+        next.postgresql.archive_size = archive.len() as u64;
+        next.postgresql.sha256 = sha256_of(archive.as_slice()).unwrap();
+        write_download(&paths.downloads().join(&next.postgresql.filename), &archive);
         next
     }
 
     #[test]
     fn a_recorded_build_whose_files_are_gone_needs_an_install() {
         let _serial = crate::serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        let installed = installed_artifacts();
-        install_stand_in(&paths, &installed);
-        let next = replacing_artifacts(&installed, &postgresql_archive(&fake_postgres("17.11")));
+        let (_temporary, paths, installed, _) = install_stand_in();
+        let next = cached_postgresql_replacement(&paths, &installed, &fake_postgres("17.11"));
         std::fs::remove_dir_all(paths.postgresql_dir("17.10.0")).unwrap();
 
         let error = block_on(ensure_installed(&paths, &next, false)).unwrap_err();
         assert!(error.to_string().contains("kymo install"), "{error:#}");
+        block_on(ensure_installed(&paths, &next, true)).unwrap();
+        let restored = RuntimeManifest::read(&paths.manifest()).unwrap();
+        assert_eq!(restored.postgresql, next.postgresql.identity());
+        assert!(paths.postgresql_binary("17.11.0").is_file());
     }
 
-    #[test]
-    fn a_predecessor_build_is_replaced_by_the_catalog_build() {
-        let _serial = crate::serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        let installed = installed_artifacts();
-        let recorded = install_stand_in(&paths, &installed);
-        let next = cached_replacement(&paths, &installed, &fake_postgres("17.11"));
+    /// A later catalog whose ClickHouse build, the executable `clickhouse`, is already downloaded.
+    fn cached_clickhouse_replacement(
+        paths: &RuntimePaths,
+        installed: &TargetArtifacts,
+        clickhouse: &[u8],
+    ) -> TargetArtifacts {
+        let mut next = installed.clone();
+        next.clickhouse.version = "26.11.24.18".to_owned();
+        next.clickhouse.filename = "clickhouse-next-test".to_owned();
+        next.clickhouse.archive_size = clickhouse.len() as u64;
+        next.clickhouse.sha256 = sha256_of(clickhouse).unwrap();
+        // Running the stand-in does not rewrite it, as the macOS asset's first run does.
+        next.clickhouse.installed_sha256 = Some(next.clickhouse.sha256.clone());
+        write_download(
+            &paths.downloads().join(&next.clickhouse.filename),
+            clickhouse,
+        );
+        next
+    }
 
-        let manifest = block_on(replace_predecessor(&paths, &next, recorded.clone()));
+    const FAKE_CLICKHOUSE_26_11: &[u8] =
+        b"#!/bin/sh\necho 'ClickHouse local version 26.11.24.18 (official build).'\n";
+
+    #[test]
+    fn predecessor_builds_are_replaced_by_the_catalog_builds() {
+        let _serial = crate::serialize_process_test();
+        let (_temporary, paths, installed, recorded) = install_stand_in();
+        let next = cached_clickhouse_replacement(
+            &paths,
+            &cached_postgresql_replacement(&paths, &installed, &fake_postgres("17.11")),
+            FAKE_CLICKHOUSE_26_11,
+        );
+        // The first attempt installs PostgreSQL, then finds its ClickHouse download damaged.
+        std::fs::remove_file(paths.downloads().join(&next.clickhouse.filename)).unwrap();
+        let partial = partial_download_path(&paths, &next.clickhouse);
+        write_download(&partial, &[0; FAKE_CLICKHOUSE_26_11.len()]);
+        let manifest = block_on(replace_predecessors(&paths, &next, recorded.clone()));
+        assert_eq!(manifest, recorded);
+        assert!(!partial.exists());
+        // The next start keeps the PostgreSQL it installed, and needs only ClickHouse.
+        remove_unused_artifacts(&paths, &recorded, &next);
+        assert!(paths.postgresql_binary("17.11.0").is_file());
+        write_download(&partial, FAKE_CLICKHOUSE_26_11);
+
+        let manifest = block_on(replace_predecessors(&paths, &next, recorded.clone()));
         assert_eq!(manifest.postgresql, next.postgresql.identity());
+        assert_eq!(manifest.clickhouse, next.clickhouse.identity());
         assert_eq!(manifest.installation_uuid, recorded.installation_uuid);
         assert_eq!(
             (manifest.dashboard_port, manifest.cdn_port),
@@ -1046,41 +1026,179 @@ mod tests {
         assert_eq!(manifest.launcher_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), manifest);
         validate_postgresql(&paths.postgresql_binary("17.11.0"), "17.11.0").unwrap();
-        // The replaced build stays on disk.
+        assert!(paths.clickhouse_binary("26.11.24.18").is_file());
+        // The replaced builds stay until `remove_unused_artifacts` runs.
         assert!(paths.postgresql_binary("17.10.0").is_file());
+        assert!(paths.clickhouse_binary("25.3.14.14").is_file());
     }
 
     #[test]
-    fn a_replacement_that_cannot_open_the_data_keeps_the_recorded_build() {
+    fn an_install_leaves_no_staging_and_clears_what_a_killed_one_left() {
         let _serial = crate::serialize_process_test();
+        let (_temporary, paths, installed, recorded) = install_stand_in();
+        let staging = paths.clickhouse_dir(".installing");
+        let destination = paths.clickhouse_dir("26.11.24.18");
+
+        let broken = cached_clickhouse_replacement(&paths, &installed, b"#!/bin/sh\nexit 1\n");
+        let error = block_on(install_without_fallback(&paths, &broken)).unwrap_err();
+        assert!(error.to_string().contains("ClickHouse version check"));
+        assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
+        assert!(!staging.exists());
+        // The verified archive stays for the next attempt.
+        let archive = paths.downloads().join(&broken.clickhouse.filename);
+        assert!(archive.is_file());
+
+        // An attempt killed while expanding and a cleanup killed while deleting each leave part of a build.
+        for leftover in [&staging, &destination] {
+            write_executable(&leftover.join("rest"), b"rest");
+        }
+        let next = cached_clickhouse_replacement(&paths, &installed, FAKE_CLICKHOUSE_26_11);
+        let manifest = block_on(install_without_fallback(&paths, &next)).unwrap();
+        assert_eq!(manifest.clickhouse, next.clickhouse.identity());
+        assert!(!staging.exists());
+        assert!(!destination.join("rest").exists());
+    }
+
+    #[test]
+    fn only_recorded_and_catalog_artifacts_are_kept() {
+        let (_temporary, paths, installed, recorded) = install_stand_in();
+        let next = cached_clickhouse_replacement(&paths, &installed, FAKE_CLICKHOUSE);
+        write_executable(&paths.clickhouse_binary("26.11.24.18"), FAKE_CLICKHOUSE);
+        let downloads = paths.downloads();
+        let resumable = partial_download_path(&paths, &next.clickhouse);
+        let stale = [
+            paths.clickhouse_dir("24.8.1.1"),
+            // Left by an attempt that was killed.
+            paths.clickhouse_dir(".installing"),
+            downloads.join("clickhouse-older-test"),
+            downloads.join(".clickhouse-older-test.partial"),
+        ];
+        for path in &stale[..2] {
+            ensure_private_dir(path).unwrap();
+        }
+        for path in [&stale[2], &stale[3], &resumable] {
+            std::fs::write(path, b"bytes").unwrap();
+        }
+
+        // A start that could not replace the recorded builds keeps them beside the catalog's.
+        remove_unused_artifacts(&paths, &recorded, &next);
+        for path in &stale {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in [
+            paths.clickhouse_binary("25.3.14.14"),
+            paths.clickhouse_binary("26.11.24.18"),
+            paths.postgresql_binary("17.10.0"),
+            downloads.join(&next.clickhouse.filename),
+            resumable,
+        ] {
+            assert!(path.exists(), "{}", path.display());
+        }
+
+        let mut upgraded = recorded.clone();
+        upgraded.clickhouse = next.clickhouse.identity();
+        remove_unused_artifacts(&paths, &upgraded, &next);
+        assert!(!paths.clickhouse_dir("25.3.14.14").exists());
+        assert!(paths.clickhouse_binary("26.11.24.18").is_file());
+    }
+
+    #[test]
+    fn a_replacement_needs_room_for_what_it_has_not_yet_installed() {
         let temporary = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        let installed = installed_artifacts();
-        let recorded = install_stand_in(&paths, &installed);
-        let next = cached_replacement(
+        paths.prepare().unwrap();
+        let mut catalog = installed_artifacts();
+        catalog.postgresql.archive_size = 100;
+        catalog.clickhouse.archive_size = 1000;
+        let space = || replacement_space(&paths, &catalog);
+        assert_eq!(space(), 6600);
+        // A cached archive still needs room to expand. An installed build needs none.
+        ensure_private_dir(&paths.downloads()).unwrap();
+        write_download(
+            &paths.downloads().join(&catalog.postgresql.filename),
+            &[0; 100],
+        );
+        assert_eq!(space(), 6500);
+        write_executable(&paths.postgresql_binary(&catalog.postgresql.version), b"pg");
+        assert_eq!(space(), 6000);
+        std::fs::write(partial_download_path(&paths, &catalog.clickhouse), [0; 400]).unwrap();
+        assert_eq!(space(), 5600);
+        write_executable(&paths.clickhouse_binary(&catalog.clickhouse.version), b"ch");
+        assert_eq!(space(), 0);
+
+        require_free_space(&paths, 1).unwrap();
+        let error = require_free_space(&paths, u64::MAX).unwrap_err();
+        assert!(error.to_string().contains("MiB free"), "{error:#}");
+    }
+
+    #[test]
+    fn failed_database_probes_keep_the_recorded_builds() {
+        let _serial = crate::serialize_process_test();
+        let (_temporary, paths, installed, recorded) = install_stand_in();
+        let assert_kept = |next: &TargetArtifacts| {
+            let manifest = block_on(replace_predecessors(&paths, next, recorded.clone()));
+            assert_eq!(manifest, recorded);
+            assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
+        };
+
+        // PostgreSQL reports the right version but cannot open the data.
+        let postgres = br#"#!/bin/sh
+test "$1" = --version || exit 1
+echo 'postgres (PostgreSQL) 17.11'
+"#;
+        assert_kept(&cached_postgresql_replacement(&paths, &installed, postgres));
+
+        // The new ClickHouse cannot run on this host.
+        assert_kept(&cached_clickhouse_replacement(
             &paths,
             &installed,
-            b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'postgres (PostgreSQL) 17.11'; exit; fi\necho 'FATAL:  database files are incompatible with server' >&2\nexit 1\n",
-        );
-
-        let manifest = block_on(replace_predecessor(&paths, &next, recorded.clone()));
-        assert_eq!(manifest, recorded);
-        assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
+            b"#!/bin/sh\nexit 132\n",
+        ));
     }
 
     #[test]
-    fn a_failed_replacement_falls_back_to_the_recorded_build() {
+    fn a_download_past_the_budget_is_resumed_by_the_next_start() {
         let _serial = crate::serialize_process_test();
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        let installed = installed_artifacts();
-        let recorded = install_stand_in(&paths, &installed);
-        let next = replacing_artifacts(&installed, &postgresql_archive(&fake_postgres("17.11")));
+        let (_temporary, paths, installed, recorded) = install_stand_in();
+        let mut next = cached_clickhouse_replacement(&paths, &installed, FAKE_CLICKHOUSE_26_11);
+        std::fs::remove_file(paths.downloads().join(&next.clickhouse.filename)).unwrap();
+        let (first, rest) = FAKE_CLICKHOUSE_26_11.split_at(10);
 
-        let manifest = block_on(replace_predecessor(&paths, &next, recorded.clone()));
+        let (url, server) = serve_request(move |stream| {
+            let length = FAKE_CLICKHOUSE_26_11.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(first).unwrap();
+            // Past the budget but within the idle timeout, so only the budget can fail this response.
+            std::thread::sleep(REPLACEMENT_BUDGET * 2);
+            let _ = stream.write_all(rest);
+        });
+        next.clickhouse.url = url;
+        let manifest = block_on(replace_predecessors(&paths, &next, recorded.clone()));
         assert_eq!(manifest, recorded);
-        // The fallback writes no manifest.
         assert_eq!(RuntimeManifest::read(&paths.manifest()).unwrap(), recorded);
+        server.join().unwrap();
+        // The next start's cleanup keeps what arrived.
+        remove_unused_artifacts(&paths, &recorded, &next);
+        let partial = partial_download_path(&paths, &next.clickhouse);
+        assert_eq!(std::fs::read(partial).unwrap(), first);
+
+        let (url, server) = serve_request(move |stream| {
+            let length = rest.len();
+            write!(
+                stream,
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {length}\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(rest).unwrap();
+        });
+        next.clickhouse.url = url;
+        let manifest = block_on(replace_predecessors(&paths, &next, recorded));
+        assert_eq!(manifest.clickhouse, next.clickhouse.identity());
+        assert!(server.join().unwrap().contains("range: bytes=10-"));
     }
 
     #[test]
@@ -1106,28 +1224,13 @@ mod tests {
         assert!(format!("{error:#}").contains("libxml2.so.2"), "{error:#}");
     }
 
-    #[test]
-    fn existing_manifest_without_identity_does_not_mint_a_replacement() {
-        let temporary = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::under(temporary.path().join("kymo")).unwrap();
-        paths.prepare().unwrap();
+    #[tokio::test]
+    async fn existing_manifest_without_identity_does_not_mint_a_replacement() {
+        let (_temporary, paths, _) = crate::tests::installed_paths();
         let artifacts = for_target(SupportedTarget::current().unwrap()).unwrap();
-        let installation_uuid = initialize_installation_uuid(&paths).unwrap();
-        RuntimeManifest::installed(
-            &artifacts,
-            installation_uuid,
-            env!("CARGO_PKG_VERSION"),
-            40_001,
-            40_002,
-        )
-        .write_atomic(&paths.manifest())
-        .unwrap();
         std::fs::remove_file(paths.installation_id()).unwrap();
 
-        assert!(
-            RuntimeManifest::read_optional_validated(&paths, &artifacts, env!("CARGO_PKG_VERSION"))
-                .is_err()
-        );
+        assert!(ensure_installed(&paths, &artifacts, true).await.is_err());
         assert!(!paths.installation_id().exists());
     }
 }

@@ -25,7 +25,6 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from textwrap import dedent
 from urllib.request import urlopen
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -36,12 +35,13 @@ MANIFEST = ROOT / "state/runtime.json"
 SUPERVISOR_LOG = ROOT / "state/supervisor.log"
 # Logged when an idle stop begins, well before runtime.json shows the stop.
 IDLE_STOP_MARKER = "local stack reached idle shutdown after "
-# The newest release whose PostgreSQL build this catalog replaces; installations it made must upgrade in place.
+# A release whose PostgreSQL and ClickHouse builds this catalog both replace, so one start upgrades both in place.
 UPGRADE_FROM = "2026.9.30"
+DATABASES = ("postgresql", "clickhouse")
 
 
-def manifest():
-    return json.loads(MANIFEST.read_text())
+def manifest(root=ROOT):
+    return json.loads((root / "state/runtime.json").read_text())
 
 
 def install():
@@ -94,10 +94,8 @@ def recovery():
     with socket.socket() as conflict:
         conflict.bind(("127.0.0.1", json.loads(before)["dashboard_port"]))
         conflict.listen()
-        result = subprocess.run(
-            ["kymo", "ensure", "--json"], capture_output=True, text=True
-        )
-    assert result.returncode != 0, result.stdout
+        result = subprocess.run(["kymo", "ensure"], capture_output=True, text=True)
+    assert result.returncode != 0, "ensure accepted a dashboard port conflict"
     assert "pinned dashboard port" in result.stderr, result.stderr
     assert MANIFEST.read_bytes() == before, "port conflict mutated runtime.json"
     print("pinned browser-port conflict failed without manifest drift")
@@ -391,8 +389,70 @@ def offline_browser():
         raise fence_errors[0]
 
 
+def write_upgrade_run(name):
+    """Run with each wheel's own Python so both clients write the same fixture."""
+    import numpy as np
+
+    import kymo
+
+    kymo.init(
+        mode="local",
+        project_id="upgrade",
+        run_name=name,
+        config={"lr": 3e-4},
+        system_metrics=False,
+    )
+    deferred = name == "deferred"
+    for step in range(1000):
+        if deferred and step == 500:
+            # Simulate an idle stop between uploads. The second half must wake the stack without upgrading it.
+            assert kymo.wait_for_upload(timeout=60), "the first half did not upload"
+            subprocess.check_call(["kymo", "stop"])
+        kymo.log(
+            {"loss": 1.0 / (step + 1), "layers": [step, -step, step / 7]}, step=step
+        )
+    image = np.arange(48, dtype=np.uint8).reshape(4, 4, 3)
+    if deferred:
+        # An upload of its own, absent from the other runs.
+        image = 255 - image
+    kymo.log({"sample": kymo.Image(image)}, step=999)
+    for line in range(100):
+        print(f"upgrade line {line:03d}")
+    assert kymo.finish(flush_timeout=60), "the run did not flush"
+
+
+def read_upgrade_run(name):
+    """Read a complete snapshot with this build's client."""
+    import kymo
+
+    with kymo.Api(mode="local") as api:
+        [run] = [r for r in api.runs("upgrade") if r.name == name]
+        # finish() proves delivery of points. TerminateRun is best effort.
+        assert run.status == "finished", run
+        run_id = run.run_id
+        stored = {
+            metric: api.history("upgrade", run_id, metric)
+            for metric in ("loss", "layers")
+        }
+        # The fixture has exactly one gallery and one 4×4 image. Compare both byte for byte.
+        [(step, key)] = api.media("upgrade", run_id, "sample")
+        gallery = api.fetch(key).decode()
+        [item] = json.loads(gallery)["items"]
+        stored["sample"] = {
+            "step": step,
+            "gallery": gallery,
+            "image": api.fetch(item["resource"]).hex(),
+        }
+        lines = api.logs(
+            "upgrade", run_id, streams=("logs/std_out",), search="upgrade line"
+        )
+        stored["text"] = [line.text for line in lines.lines]
+        stored["config"] = api.run_info("upgrade", run_id)["config"]
+    print(json.dumps([run_id, stored]))
+
+
 def upgrade():
-    # A release's installation, with data, moves to this build's databases at its next start; until then this build attaches to its running stack, and stopping it fences nothing out.
+    # Keep the work directory for inspection on failure.
     work = pathlib.Path(tempfile.mkdtemp(prefix="kymo-upgrade-", dir=ROOT.parent))
     root = work / "root"
     env = {
@@ -400,77 +460,155 @@ def upgrade():
         "KYMO_LOCAL_ROOT": str(root),
         "KYMO_SPOOL_DIR": str(work / "spool"),
     }
-    # The release's ClickHouse is this build's, and the earlier phases cached it: do not download it again.
     root.mkdir(mode=0o700)
-    shutil.copytree(ROOT / "cache", root / "cache")
     release = work / "release"
-    subprocess.check_call([sys.executable, "-m", "venv", release])
-    subprocess.check_call(
-        [
-            release / "bin/python",
-            "-m",
-            "pip",
-            "install",
-            "--quiet",
-            f"kymo[local]=={UPGRADE_FROM}",
-        ]
-    )
-    log_run = work / "log_run.py"
-    log_run.write_text(
-        dedent("""\
-            import sys
+    try:
+        subprocess.check_call([sys.executable, "-m", "venv", release])
+        subprocess.check_call(
+            [
+                release / "bin/python",
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                f"kymo[local]=={UPGRADE_FROM}",
+            ]
+        )
+        upgrade_installation(root, env, release)
+    except BaseException:
+        # This build stops the release's stack as well as its own.
+        subprocess.run(["kymo", "stop"], env=env, check=False)
+        raise
+    subprocess.check_call(["kymo", "stop"], env=env)
+    shutil.rmtree(work)
 
-            import kymo
 
-            if __name__ == "__main__":
-                kymo.init(mode="local", project_id="upgrade", run_name=sys.argv[1])
-                for step in range(100):
-                    kymo.log({"loss": 1.0 / (step + 1)}, step=step)
-                kymo.finish()
-            """)
-    )
-    subprocess.check_call([release / "bin/python", log_run, "before"], env=env)
-    installed = json.loads((root / "state/runtime.json").read_text())
+def upgrade_installation(root, env, release):
+    no_install = {**env, "KYMO_LOCAL_NO_INSTALL": "1"}
+
+    def write_run(name, python=sys.executable):
+        subprocess.check_call([python, __file__, "write-upgrade-run", name], env=env)
+
+    def stored(run_name):
+        # A read must never perform the upgrade under test.
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, __file__, "read-upgrade-run", run_name], env=no_install
+            )
+        )
+
+    catalog = json.loads((KYMO / "shared/local-runtime-artifacts.json").read_text())
+    write_run("before", python=release / "bin/python")
+    # Seed the cache after the release installs. Both macOS ClickHouse assets have the same name.
+    shutil.copytree(ROOT / "cache", root / "cache", dirs_exist_ok=True)
+    installed = manifest(root)
     assert installed["running"], installed
-    catalog = json.loads((KYMO / "shared/local-runtime-artifacts.json").read_text())[
-        "postgresql"
-    ]
-    # Otherwise nothing below would be replaced, and the phase would prove nothing.
-    assert installed["postgresql"]["version"] != catalog["version"], installed
+    # The fixture must exercise both replacements.
+    for database in DATABASES:
+        assert installed[database]["version"] != catalog[database]["version"], installed
 
+    def check_release_builds(current):
+        for database in DATABASES:
+            assert current[database] == installed[database], current
+
+    # Attaching must keep both the running generation and its recorded builds.
     endpoints = json.loads(
         subprocess.check_output(["kymo", "ensure", "--json"], env=env)
     )
-    attached = json.loads((root / "state/runtime.json").read_text())
-    assert (
-        endpoints["endpoint_generation"] == installed["running"]["generation_uuid"]
-    ), endpoints
-    assert attached["postgresql"] == installed["postgresql"], attached
+    assert endpoints["endpoint_generation"] == installed["running"]["generation_uuid"]
+    check_release_builds(manifest(root))
+    before_id, before = stored("before")
+    assert len(before["loss"][""]) == 1000, before["loss"]
+    assert sorted(before["layers"]) == ["0", "1", "2"], before["layers"].keys()
+    assert all(len(points) == 1000 for points in before["layers"].values())
+    assert before["sample"]["step"] == 999, before["sample"]
+    expected_lines = [f"upgrade line {line:03d}" for line in range(100)]
+    assert before["text"] == expected_lines, before["text"]
+    assert before["config"] == {"lr": 3e-4}, before["config"]
     subprocess.check_call(["kymo", "stop"], env=env)
-    stopped = json.loads((root / "state/runtime.json").read_text())
+    stopped = manifest(root)
     assert stopped["launcher_version"] == UPGRADE_FROM, stopped
 
-    subprocess.check_call([sys.executable, log_run, "after"], env=env)
-    upgraded = json.loads((root / "state/runtime.json").read_text())
-    assert upgraded["postgresql"]["version"] == catalog["version"], upgraded
-    for key in ("installation_uuid", "dashboard_port", "cdn_port", "clickhouse"):
-        assert upgraded[key] == installed[key], key
-    read = dedent("""\
-        import kymo
+    # Save a cold copy for the direct upgrade, preserving ClickHouse's Atomic links.
+    # Even with installs off, this build records its launcher version and can update the schema.
+    data = root / "data"
+    store = data / "clickhouse/data/store"
+    runtime = root / "state/runtime.json"
+    original = root.parent / "original"
+    deferred = root.parent / "deferred"
+    shutil.copytree(data, original / "data", symlinks=True)
+    shutil.copy2(runtime, original / "runtime.json")
 
-        if __name__ == "__main__":
-            api = kymo.Api(mode="local")
-            print(sorted(run.name for run in api.runs("upgrade")))
-            api.close()
-        """)
-    assert (
-        subprocess.check_output(
-            [sys.executable, "-c", read], env=env, text=True
-        ).strip()
-        == "['after', 'before']"
+    def check_parts():
+        assert store.is_dir(), store
+        detached = list(store.glob("*/*/detached/*"))
+        assert not detached, f"ClickHouse detached parts {detached}"
+
+    def restore_and_start(backup, outgoing):
+        # Swap each stopped data tree with its manifest. Leave the installed builds and cache in place.
+        outgoing.mkdir()
+        runtime.rename(outgoing / "runtime.json")
+        data.rename(outgoing / "data")
+        (backup / "data").rename(data)
+        (backup / "runtime.json").rename(runtime)
+        subprocess.check_call(["kymo", "start"], env=env)
+        upgraded = manifest(root)
+        for database in DATABASES:
+            expected = catalog[database]["version"]
+            assert upgraded[database]["version"] == expected, upgraded
+        for key in ("installation_uuid", "dashboard_port", "cdn_port"):
+            assert upgraded[key] == installed[key], key
+        # Read before a new write could upload a lost image again.
+        assert stored("before") == [before_id, before], (
+            "the upgrade changed what the release stored"
+        )
+        check_parts()
+
+    # With installs off, this server uses the release's databases just as it would after a failed replacement.
+    subprocess.check_call(["kymo", "start"], env=no_install)
+    running = manifest(root)
+    check_release_builds(running)
+    assert running["launcher_version"] != UPGRADE_FROM, running
+    assert stored("before") == [before_id, before], (
+        "this build read the release's data differently"
     )
+    # Installs are allowed from here, so only the client keeps this run from upgrading.
+    write_run("deferred")
+    deferred_id, during = stored("deferred")
+    assert during["sample"]["step"] == 999, during["sample"]
+    assert during["sample"]["image"] != before["sample"]["image"], during["sample"]
+    for key in ("loss", "layers", "text", "config"):
+        assert during[key] == before[key], key
+    check_release_builds(manifest(root))
+    subprocess.check_call(["kymo", "stop"], env=env)
+
+    restore_and_start(original, deferred)
+    # The replacement start leaves the old builds in place until the next start.
+    artifacts = root / "state/artifacts"
+    for database in DATABASES:
+        old = artifacts / database / installed[database]["version"]
+        assert old.is_dir(), old
+    write_run("after")
+    # stored() restarts the stack, reopening the new ClickHouse parts and cleaning up the old builds.
+    subprocess.check_call(["kymo", "stop"], env=env)
+    assert stored("after")[1] == before, (
+        "the upgraded databases stored a run differently"
+    )
+    assert stored("before") == [before_id, before], (
+        "the upgraded databases changed what the release stored"
+    )
+    check_parts()
+    for database in DATABASES:
+        builds = sorted(path.name for path in (artifacts / database).iterdir())
+        assert builds == [catalog[database]["version"]], (database, builds)
+    target = "macos-arm64" if sys.platform == "darwin" else "linux-x86_64"
+    archives = sorted(path.name for path in (root / "cache/downloads").iterdir())
+    assert archives == sorted(
+        catalog[database]["targets"][target]["filename"] for database in DATABASES
+    ), archives
+
     refused = subprocess.run(
-        [release / "bin/kymo", "ensure", "--json"],
+        [release / "bin/kymo", "ensure"],
         env=env,
         capture_output=True,
         text=True,
@@ -478,10 +616,17 @@ def upgrade():
     assert (
         refused.returncode != 0 and "refusing launcher downgrade" in refused.stderr
     ), refused
+    # With the release's builds gone, restoring the deferred upgrade exercises installation without fallback.
     subprocess.check_call(["kymo", "stop"], env=env)
-    shutil.rmtree(work)
+    restore_and_start(deferred, root.parent / "upgraded")
+    assert stored("deferred") == [deferred_id, during], (
+        "the upgrade changed what this build wrote on the release's databases"
+    )
     print(
-        f"an installation by {UPGRADE_FROM} upgraded in place to PostgreSQL {catalog['version']}"
+        f"Upgraded {UPGRADE_FROM} directly and after a deferred start to "
+        f"PostgreSQL {catalog['postgresql']['version']} and "
+        f"ClickHouse {catalog['clickhouse']['version']}. "
+        "Both paths preserved every point, line, image and config."
     )
 
 
@@ -493,7 +638,9 @@ PHASES = {
     "seed": seed,
     "browser": offline_browser,
     "upgrade": upgrade,
+    "write-upgrade-run": write_upgrade_run,
+    "read-upgrade-run": read_upgrade_run,
 }
 
 if __name__ == "__main__":
-    PHASES[sys.argv[1]]()
+    PHASES[sys.argv[1]](*sys.argv[2:])

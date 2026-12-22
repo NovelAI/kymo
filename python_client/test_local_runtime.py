@@ -283,12 +283,37 @@ class LocalEndpointTests(unittest.TestCase):
         self.assertEqual(endpoint.upload_origin, "http://localhost")
         run.assert_called_once_with(
             ["/runtime/bin/kymo", "ensure", "--json"],
+            env=dict(os.environ),
             stdout=subprocess.PIPE,
             text=True,
             timeout=17,
             check=False,
             close_fds=False,
         )
+
+    def test_delivery_and_shutdown_wake_only_installed_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = os.path.join(directory, "kymo")
+            with open(launcher, "w") as file:
+                file.write(
+                    "#!/bin/sh\n"
+                    'test "$KYMO_LOCAL_NO_INSTALL" = 1 || exit 1\n'
+                    f"printf '%s\\n' {shlex.quote(json.dumps(endpoint_payload()))}\n"
+                )
+            os.chmod(launcher, 0o700)
+            with (
+                mock.patch.object(
+                    local_runtime, "_launcher_path", return_value=launcher
+                ),
+                mock.patch.dict(os.environ, {"KYMO_LOCAL_NO_INSTALL": "0"}),
+            ):
+                for own_session in (False, True):
+                    local_runtime.ensure_local_endpoint(
+                        expected_installation_uuid=INSTALLATION_UUID,
+                        no_install=True,
+                        own_session=own_session,
+                    )
+                    self.assertEqual(os.environ["KYMO_LOCAL_NO_INSTALL"], "0")
 
     def test_an_ensure_in_its_own_session_keeps_the_default_mask(self):
         # The ensure before a run's TerminateRun runs as a session leader, which a group Ctrl-C or SIGTERM never reaches, with no signal blocked though its caller blocks some, since a local stack it starts keeps its mask; past its timeout it is killed and reaped, as subprocess.run would. Where posix_spawn has no setsid (CPython built against glibc older than 2.26), it leads a process group of its own instead.

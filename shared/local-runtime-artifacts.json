@@ -19,21 +19,21 @@
     }
   },
   "clickhouse": {
-    "version": "25.3.14.14",
-    "base_url": "https://github.com/ClickHouse/ClickHouse/releases/download/v25.3.14.14-lts",
+    "version": "26.11.24.18",
+    "base_url": "https://github.com/ClickHouse/ClickHouse/releases/download/v26.11.24.18-stable",
     "targets": {
       "macos-arm64": {
         "filename": "clickhouse-macos-aarch64",
-        "size": 107227436,
-        "sha256": "468e33062f3cbfeb6bbaa8709b7fdd31c73a177e31cb60ed7933452a6685648b",
-        "installed_sha256": "31f60cd7ae73563e8a1ff5f46df9b8572561e04b7b8da1654d43aa4bd1a2b130",
+        "size": 195592498,
+        "sha256": "8d863581c48ac4b352847cc4e9c7a52d5474f328949dd7e2442960e3d4c1d747",
+        "installed_sha256": "28250cfe6cb35f68046f6caf67cd480e3a238a4807cbe58073c816b0d39e95e1",
         "format": "executable"
       },
       "linux-x86_64": {
-        "filename": "clickhouse-common-static-25.3.14.14-amd64.tgz",
-        "size": 164399833,
-        "sha256": "4fd9c705eb4952335c30ca09fa29a021e63d0e7e05da7f8d9f965e2f4cfb246a",
-        "installed_sha256": "a413905b60d914a684e054e61449c38ffbe1b4d61e3821367d7be038e107e438",
+        "filename": "clickhouse-common-static-26.11.24.18-amd64.tgz",
+        "size": 258375407,
+        "sha256": "57e7b8d77c955ce639c48ddd9772c7f08ae67426d1f1ccaeaa43097c3656e03b",
+        "installed_sha256": "c75f987acce285bf0a443cf62e6688605fa46d49ddad3dbe9ce901c8b3d78d9b",
         "format": "tar-gz-clickhouse"
       }
     }
