@@ -19,7 +19,7 @@ Nothing in hosted mode authenticates. Anyone who can reach the gRPC port can rea
 
 ## Databases
 
-Local mode runs PostgreSQL 17 and ClickHouse 26.11, the tested versions. Your own ClickHouse must be 25.3 or later: the server sends `use_query_condition_cache = 0`, which older versions reject. The server creates and upgrades its schema at startup and opens its listeners only after that finishes:
+Local mode runs PostgreSQL 17 and ClickHouse 26.11, the tested versions; hosted mode is also tested with ClickHouse 25.3 LTS. Your own ClickHouse must be 25.3 or later: the server sends `use_query_condition_cache = 0`, which older versions reject. Any ClickHouse after 25.3 needs kymo v2026.12.20 or later (see Upgrading ClickHouse). The server creates and upgrades its schema at startup and opens its listeners only after that finishes:
 
 - **PostgreSQL**: tables, indexes, and constraints in the `DATABASE_URL` database, so its role must be able to create and alter them. A connection pooler in front of it must pass the `options` startup parameter: the status watcher sets its statement timeout there, and a pooler that refuses it refuses the watcher's connection, so run liveness changes (running to stuck and on) are not pushed to dashboards and the server logs a warning every 5 s. A pooler that ignores it (PgBouncer's `ignore_startup_parameters`) runs the watcher without that timeout, and a statement the watcher gives up on after 13 s is not cancelled, so a long lock wait leaves one more backend running each tick.
 - **ClickHouse**: the database `mkdb2` (a fixed name), with tables and materialized views. The user needs full rights on `mkdb2.*` (create, alter, rename, drop, insert, select, truncate; the rename and drop are for one-time schema migrations), `SYSTEM FLUSH ASYNC INSERT QUEUE`, read access to `system` tables, and permission to set the settings it sends with every query (the `async_insert` settings among them), so no read-only or constrained profile. Hosted mode reaches ClickHouse over plain HTTP. At every start the server sets `fsync_after_insert`, `fsync_part_directory` and `min_compressed_bytes_to_fsync_after_merge` to 1 on its tables, existing ones included, so inserts and merges take longer where fsync is slow, as on network storage.
@@ -71,6 +71,60 @@ With `gcs`, restoring ClickHouse from a backup or running a server older than th
 
 Run one `kymo-server` per pair of databases, never two, not even briefly during an upgrade. The server keeps deletion fences and a copy of the metric registry in memory, and truncates its ClickHouse registry outbox at startup, all of which assume it is the only writer. For the same reason, restart the server after editing the `run_metrics` table by hand. Upgrade by stopping the old server before starting the new one. There is no health endpoint; the listeners open once startup work is done, so a TCP check on port 50051 or 8080 serves as readiness.
 
+## Upgrading ClickHouse
+
+This is for hosted mode; local mode installs and upgrades its own ClickHouse. ClickHouse no longer supports 25.x, and these steps move from 25.3 to 26.11, the newest version kymo is tested on.
+
+If you already run a version after 25.3, do step 1 now, whether or not you upgrade further. 25.8 to 26.10 write per-substream marks in Compact parts by default and can misread such parts; 26.11 reads them correctly. While you stay on one of those versions, set `write_marks_for_substreams_in_compact_parts` to 0 under `<merge_tree>` in `config.d/kymo-marks.xml`, restart ClickHouse, and check that `system.merge_tree_settings` shows 0. Parts written before the restart keep those marks until they merge.
+
+On x86-64, ClickHouse's default build and Docker image need AVX2 from 26.6; without it, use the `amd64compat` binary. From 26.8, ClickHouse refuses to start on an unknown top-level config element, so check your config against its backward-incompatible changes first.
+
+Running training jobs survive the upgrade and going back (step 2 names the exception). A client spools unacknowledged points to disk after 3 minutes, or sooner at its memory cap, and replays them itself once it can deliver again. A job that ends first leaves them for `python -m kymo.sync`; replay them before resuming its run (see Clients).
+
+While `kymo-server` is stopped, `kymo.init` fails, so hold new jobs until it is back, and a job that ends can lose its final status, leaving its run presumed dead. `kymo-server` can stay up through other ClickHouse restarts.
+
+1. Upgrade kymo to v2026.12.20 or later (see Building and running) before changing ClickHouse's version. An older `kymo-server` can get incomplete or outdated results from any ClickHouse after 25.3, and can't start on 26.9 or later with ClickHouse's default settings (`decompression error: incorrect magic number`).
+2. Stop `kymo-server` and ClickHouse, and once both have exited, back up the databases and media (see Storage and backups). Restoring that backup loses everything written after it: jobs running since before it carry on with a gap, and jobs started or resumed after it must be restarted.
+3. Optionally, if you're upgrading straight from 25.3, add this file to ClickHouse's `config.d/` as `kymo-rollback.xml` before 26.11 first starts, to go back without restoring the backup: without it, 25.3 can't read the parts 26.11 writes. This was tested only for kymo's tables, on a local case-sensitive disk. It doesn't work on an object-storage disk such as `plain_rewritable`, or on a case-insensitive filesystem (macOS's default, or a Docker bind mount from a Mac or Windows host).
+
+   ```xml
+   <clickhouse>
+     <merge_tree>
+       <string_serialization_version>single_stream</string_serialization_version>
+       <serialization_info_version>basic</serialization_info_version>
+       <write_marks_for_substreams_in_compact_parts>0</write_marks_for_substreams_in_compact_parts>
+       <propagate_types_serialization_versions_to_nested_types>0</propagate_types_serialization_versions_to_nested_types>
+       <escape_index_filenames>0</escape_index_filenames>
+       <packed_skip_index_max_bytes>0</packed_skip_index_max_bytes>
+     </merge_tree>
+   </clickhouse>
+   ```
+
+4. Install 26.11 on the existing data directory or volume, and start it if it isn't running. Check that:
+
+   - `SELECT version()` returns 26.11, and kymo's `mkdb2` tables are there with their rows;
+   - `system.detached_parts` lists no `mkdb2` part with a `modification_time` after you stopped the other version;
+   - if you added `kymo-rollback.xml`, `system.merge_tree_settings` shows its values (another config file can override them).
+
+   If 26.11 refuses your config, fix it and start again. If it still won't start or one of these checks fails, go back by restoring the backup. Otherwise, start `kymo-server`, and check that an existing run's charts load and that points arrive from a running or new job. If they don't, look for the cause in `kymo-server`'s log before going back.
+5. Once you no longer need to go back, if you added `kymo-rollback.xml` or `kymo-marks.xml`, remove it and restart ClickHouse.
+
+To go back, stop `kymo-server` and ClickHouse, and remove `kymo-rollback.xml` if you added it: 25.3 won't start with it. You can keep the data only if you upgraded straight from 25.3, the file was in effect the whole time 26.11 ran, and step 4's three ClickHouse checks passed; otherwise, set the current databases and media aside and restore the backup: that loses everything written since, and jobs started or resumed since must be restarted. To keep the data instead:
+
+1. Copy ClickHouse's data directory with its owners and links (`cp -a`), in case this fails.
+2. Delete `metadata/system` (a link) and `metadata/system.sql` from the data directory: 26.11 can write system-log definitions 25.3 won't start with, and 25.3 recreates both.
+
+Either way, reinstall the version you came from on that data directory or volume (25.8 to 26.10 with `kymo-marks.xml`, checked as above), start it if it isn't running, and repeat step 4's first two checks, expecting that version. If it won't start or a check fails, stop ClickHouse. Then:
+
+- after restoring the backup, fix the restore, or if you can't, put back what you set aside and reinstall 26.11;
+- after keeping the data, either restore the backup as above, or stay on 26.11 and lose nothing: replace the data directory with the copy, put `kymo-rollback.xml` back, and reinstall 26.11.
+
+After any of these, start ClickHouse if it isn't running, and repeat the same two checks for the version it now runs.
+
+Start `kymo-server`, which needs no downgrade, only once the checks pass.
+
+If you kept the data, `CHECK TABLE` on 25.3 fails on parts 26.11 wrote until 25.3 merges them, logging `Unexpected file columns_substreams.txt`. Reads and merges work.
+
 ## Trash
 
 Deleting a run moves it to Trash, where it can be restored for 7 days. After that it is unreadable, but its rows stay on disk until physical deletion is enabled with `KYMO_RUN_REAPER_ENABLED=true`. The reaper then runs hourly, first one hour after startup, and skips a pass unless ClickHouse has free disk of twice the project's largest part plus 10 GiB. Once it has deleted anything, do not downgrade to an older server.
@@ -115,4 +169,4 @@ kymo.init(
 )
 ```
 
-`KYMO_SERVER` and `KYMO_URL_BASE` supply the same values from the environment. Media uploads go to port 8080 on the server's host; pass `cdn_address="http://host:port"` if the HTTP listener lives elsewhere. Points a job could not deliver are spooled locally; replay them with `python -m kymo.sync`, which reads the server from each spool. Replay with a `kymo.sync` at least as new as the client that wrote the spool: an older one quarantines a spool whose config or metadata holds NaN or infinity (it renames the file `.rejected`); rename it back and replay it with a current one.
+`KYMO_SERVER` and `KYMO_URL_BASE` supply the same values from the environment. Media uploads go to port 8080 on the server's host; pass `cdn_address="http://host:port"` if the HTTP listener lives elsewhere. Points a job could not deliver are spooled locally; replay them with the `python -m kymo.sync` command and spool paths the job prints as it exits. If it printed no paths as it exited, for example because it was killed, pass the `.mkspool` files in its `spool_dir`, which defaults to `$KYMO_SPOOL_DIR` or `~/.cache/kymo/spool`. Without paths, `kymo.sync` searches only the default directories of the user who runs it, and succeeds even if it finds nothing. It reads the server from each spool. Replay before resuming the run (`kymo.init` with its `run_id`), or the spool's older points replace newer ones at the same steps. Replay with a `kymo.sync` at least as new as the client that wrote the spool: an older one quarantines a spool whose config or metadata holds NaN or infinity (it renames the file `.rejected`); rename it back and replay it with a current one.
