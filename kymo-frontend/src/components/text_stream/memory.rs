@@ -55,10 +55,6 @@ pub(super) fn remember_panel(key: &str, state: TextPanelState) {
     });
 }
 
-pub(super) fn text_run_key(project_id: &str, run_id: &str) -> String {
-    serde_json::to_string(&(project_id, run_id)).expect("run identity contains only JSON strings")
-}
-
 // Log identity also scopes persistence; search revisions refresh without remounting.
 pub(super) fn text_log_key(
     project_id: &str,
@@ -74,6 +70,7 @@ pub(super) fn text_log_key(
 mod tests {
     use super::*;
     use crate::state::panel_cache::panel_key;
+    use crate::util::run_key;
 
     #[test]
     fn text_log_keys_preserve_identity_boundaries() {
@@ -91,7 +88,7 @@ mod tests {
             key("a\u{1f}b", "c", &["metric"]),
         );
         assert_ne!(key("p", "r", &["a", "b"]), key("p", "r", &["b", "a"]));
-        assert_ne!(text_run_key("a", "b\u{1f}c"), text_run_key("a\u{1f}b", "c"));
+        assert_ne!(run_key("a", "b\u{1f}c"), run_key("a\u{1f}b", "c"));
     }
 
     #[test]
@@ -101,7 +98,7 @@ mod tests {
         let expected = TextPanelState {
             draft: " warning ".to_string(),
             committed: "warning".to_string(),
-            tab: Some(text_run_key("project", "run-b")),
+            tab: Some(run_key("project", "run-b")),
         };
         remember_panel(&panel, expected.clone());
         assert_eq!(remembered_panel(&panel), expected);

@@ -23,6 +23,11 @@ pub const OPTIONS_PANEL_ID: &str = "kymo-panel";
 /// The maximize overlay.
 pub const MAXIMIZE_OVERLAY_ID: &str = "kymo-maximize";
 
+/// A key for a run on a page that shows several projects.
+pub fn run_key(project_id: &str, run_id: &str) -> String {
+    serde_json::to_string(&(project_id, run_id)).expect("run identity contains only JSON strings")
+}
+
 /// Format epoch milliseconds in the viewer's local timezone.
 pub fn local_time(ms: i64) -> String {
     js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64))

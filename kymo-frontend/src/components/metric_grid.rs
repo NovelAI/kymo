@@ -3,6 +3,7 @@ use dioxus::web::WebEventExt;
 
 use crate::components::section::Section;
 use crate::components::section_drag::SectionDrag;
+use crate::components::uplot_chart::use_clear_grid_hover;
 use crate::state::DashboardState;
 
 #[component]
@@ -10,8 +11,16 @@ pub fn MetricGrid() -> Element {
     let mut state = use_context::<DashboardState>();
     let drag = SectionDrag::provide();
     let mut list = use_signal(|| None::<web_sys::Element>);
-    let layout = state.layout_config.read().clone();
+    let layout = state.layout_config.read();
     let needle = state.panel_needle();
+    let visible: Vec<_> = layout
+        .iter()
+        .flat_map(|config| &config.sections)
+        .filter(|section| section.matches_filter(&needle))
+        .collect();
+    // A section that comes, goes or moves (a rename re-sorts them) moves the charts after it.
+    let shown_sections: Vec<String> = visible.iter().map(|section| section.name.clone()).collect();
+    use_clear_grid_hover(shown_sections);
     use_effect(move || state.grid_mounted.set(true));
     use_drop(move || state.grid_mounted.set(false));
 
@@ -21,13 +30,11 @@ pub fn MetricGrid() -> Element {
     let no_runs_visible =
         state.current_run.read().is_none() && state.selected_runs.read().is_empty();
 
-    match layout {
+    match layout.as_ref() {
         None => rsx! {
             div { class: "empty-state", "Loading metrics..." }
         },
-        Some(config) => {
-            let any_visible = config.sections.iter().any(|s| s.matches_filter(&needle));
-            rsx! {
+        Some(config) => rsx! {
             div {
                 class: "metric-sections",
                 onmounted: move |event: MountedEvent| list.set(event.data().try_as_web_event()),
@@ -41,10 +48,10 @@ pub fn MetricGrid() -> Element {
                     } else {
                         div { class: "empty-state", "No sections. Add one to get started." }
                     }
-                } else if !any_visible {
+                } else if visible.is_empty() {
                     div { class: "empty-state", "No panels match the filter." }
                 }
-                for section in config.sections.iter().filter(|s| s.matches_filter(&needle)) {
+                for section in visible {
                     Section {
                         key: "{section.name}",
                         config: section.clone(),
@@ -52,7 +59,6 @@ pub fn MetricGrid() -> Element {
                     }
                 }
             }
-            }
-        }
+        },
     }
 }

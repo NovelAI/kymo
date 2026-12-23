@@ -1,7 +1,11 @@
 """Small, protobuf-independent helpers for browser qualification fixtures."""
 
+import re
 import struct
 import zlib
+
+# kymo's RPC socket, hosted or local, for `route_web_socket`: under dx serve, its development socket opens too.
+RPC_SOCKET = re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)")
 
 
 def request_frame(frame: bytes, route: str = "/grpc-ws") -> tuple[int, str, bytes]:
@@ -88,6 +92,20 @@ def render_turn(page) -> None:
     """Wait two animation frames; this is not an RPC-drain or idle barrier."""
     page.evaluate(
         "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
+
+
+def route_fixture(page, connect) -> None:
+    """Hands the page's RPC socket to `connect` and answers its other backend requests itself: no alerts, and no external stylesheet."""
+    page.route_web_socket(RPC_SOCKET, connect)
+    page.route(
+        "**/alerts",
+        lambda route: route.fulfill(content_type="application/json", body="[]"),
+    )
+    # dx's development shell may inject an external Inter stylesheet. The dashboard itself uses bundled fonts; keep startup independent of Google.
+    page.route(
+        "https://fonts.googleapis.com/**",
+        lambda route: route.fulfill(content_type="text/css", body=""),
     )
 
 

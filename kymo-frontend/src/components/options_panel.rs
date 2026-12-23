@@ -67,7 +67,7 @@ pub fn OptionsPanel(
             },
             // Dragged by util/width_drag.js, which sizes its parent: it must stay a direct child of this aside.
             div { class: "options-panel-resize", "data-help": crate::help::RESIZE }
-            div { class: "options-panel-header", "data-help": dashboard.map(|_| [crate::help::LIVE_EDITING].into_iter().chain(help).chain([crate::help::LAYOUT_SAVED]).collect::<Vec<_>>().join("\n")),
+            div { class: "options-panel-header", "data-help": dashboard.and_then(|_| crate::help::note([Some(crate::help::LIVE_EDITING), help, Some(crate::help::LAYOUT_SAVED)])),
                 div { class: "options-panel-heading",
                     h3 { id: "kymo-panel-title", "{title}" }
                     if let Some(target) = target {

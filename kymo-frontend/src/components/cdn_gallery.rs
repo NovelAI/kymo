@@ -8,8 +8,9 @@ use wasm_bindgen::JsCast;
 
 use crate::components::copy_text::CopyText;
 use crate::components::icons::{CaretDownIcon, CaretLeftIcon, CaretRightIcon, CaretUpIcon};
-use crate::components::metric_rect::CdnRunData;
+use crate::components::metric_rect::{CdnRunData, CdnSourceId};
 use crate::route::Route;
+use crate::state::app_state::CdnManifestClass;
 use crate::state::layout_config::CdnDisplayMode;
 use crate::state::panel_cache::Store;
 use crate::state::visibility::RETRY_WAIT;
@@ -41,9 +42,7 @@ fn unmodified(modifiers: dioxus::html::Modifiers) -> bool {
 /// The image the lightbox shows: its (project, run, metric) source and its index in that source's manifest, which together identify an entry in a panel. The image itself is looked up on every render, which keeps the lightbox open across step changes and refetches. Its `Debug` spelling is the thumbnail's `data-image`, which Esc matches.
 #[derive(Clone, Debug, PartialEq)]
 struct LightboxImage {
-    project_id: String,
-    run_id: String,
-    metric_name: String,
+    id: CdnSourceId,
     item: usize,
 }
 
@@ -139,9 +138,7 @@ fn gallery_image(
         image_index,
     );
     let open = LightboxImage {
-        project_id: run.project_id.clone(),
-        run_id: run.run_id.clone(),
-        metric_name: run.metric_name.clone(),
+        id: run.id.clone(),
         item: image_index,
     };
     rsx! {
@@ -181,28 +178,50 @@ fn gallery_thumbnail(
         .find(|link| link.get_attribute("data-image").as_deref() == Some(identity.as_str()))
 }
 
-fn gallery_run_image(
-    run: &RunManifest,
-    source_index: usize,
+/// Image `idx` of each run that has one, side by side.
+fn gallery_index_grid(
+    run_manifests: &[RunManifest],
     idx: usize,
     on_lightbox: EventHandler<LightboxImage>,
 ) -> Element {
-    let Some(item) = run.manifest.as_ref().and_then(|m| m.items.get(idx)) else {
-        return rsx! {};
-    };
+    let images = source_items(run_manifests)
+        .filter_map(|(index, run, items)| Some((index, run, items.get(idx)?)));
     rsx! {
-        div {
-            class: "cdn-image-item",
-            style: "background: {run.color}22;",
-            {gallery_image(item, run, source_index, idx, on_lightbox)}
-            div {
-                class: "cdn-run-label fade-overflow",
-                style: "color: {run.color};",
-                title: "{run.label}",
-                span { "{run.label}" }
+        div { class: "cdn-image-grid",
+            for (source_index, run, item) in images {
+                div {
+                    key: "{run.id:?}",
+                    class: "cdn-image-item",
+                    style: "background: {run.color}22;",
+                    {gallery_image(item, run, source_index, idx, on_lightbox)}
+                    div {
+                        class: "cdn-run-label fade-overflow",
+                        style: "color: {run.color};",
+                        title: "{run.label}",
+                        span { "{run.label}" }
+                    }
+                }
             }
         }
     }
+}
+
+/// The sources that have a manifest, each with its number among all of them, which image and file labels show, and its items.
+fn source_items(
+    runs: &[RunManifest],
+) -> impl Iterator<Item = (usize, &RunManifest, &[ManifestItem])> {
+    runs.iter().enumerate().filter_map(|(index, run)| {
+        let items = &run.manifest.as_ref()?.items;
+        Some((index, run, items.as_slice()))
+    })
+}
+
+/// How many images the run with the most has.
+fn max_items(run_manifests: &[RunManifest]) -> usize {
+    source_items(run_manifests)
+        .map(|(_, _, items)| items.len())
+        .max()
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,7 +229,7 @@ enum GalleryPresentation {
     Loading,
     Empty,
     PendingOnly,
-    Content,
+    Content(CdnManifestClass),
 }
 
 /// The status line for sources whose key at the step is still a placeholder: a live run's images may still arrive; an ended run's placeholder is an upload that did not finish. It also names the sources whose manifest is unreadable, those whose manifest failed to load, each asked again RETRY_WAIT after its failure, and those still loading past the grace.
@@ -235,15 +254,12 @@ fn pending_status(
     (!clauses.is_empty()).then(|| clauses.join(" · "))
 }
 
-fn gallery_presentation(
-    any_pending: bool,
-    parsed_manifest_count: Option<usize>,
-) -> GalleryPresentation {
-    match (any_pending, parsed_manifest_count) {
-        (_, Some(count)) if count > 0 => GalleryPresentation::Content,
-        (true, _) => GalleryPresentation::PendingOnly,
-        (false, None) => GalleryPresentation::Loading,
-        (false, Some(_)) => GalleryPresentation::Empty,
+fn gallery_presentation(has_status: bool, current: Option<&[RunManifest]>) -> GalleryPresentation {
+    match current.and_then(classify_manifests) {
+        Some(class) => GalleryPresentation::Content(class),
+        None if has_status => GalleryPresentation::PendingOnly,
+        None if current.is_some() => GalleryPresentation::Empty,
+        None => GalleryPresentation::Loading,
     }
 }
 
@@ -288,31 +304,10 @@ impl ManifestItem {
 /// A fetched manifest paired with its run info.
 #[derive(Clone, Debug, PartialEq)]
 struct RunManifest {
-    project_id: String,
-    run_id: String,
-    metric_name: String,
+    id: CdnSourceId,
     label: String,
     color: String,
     manifest: Option<Manifest>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CdnManifestClass {
-    ImageGallery,
-    Metadata,
-    FileList,
-    Mixed,
-}
-
-impl CdnManifestClass {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::ImageGallery => "image_gallery",
-            Self::Metadata => "metadata",
-            Self::FileList => "file_list",
-            Self::Mixed => "mixed",
-        }
-    }
 }
 
 fn classify_manifests(run_manifests: &[RunManifest]) -> Option<CdnManifestClass> {
@@ -340,9 +335,7 @@ fn classify_manifests(run_manifests: &[RunManifest]) -> Option<CdnManifestClass>
 /// What one source's manifest is fetched as: its run and metric, and its CDN key at the shown step. Label and color stay out, so a rename or recolor neither refetches nor blanks the panel; render attaches them.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ManifestSource {
-    project_id: String,
-    run_id: String,
-    metric_name: String,
+    id: CdnSourceId,
     key: String,
 }
 
@@ -441,40 +434,30 @@ fn sources_to_fetch(sources: &[ManifestSource], fetched: &FetchedManifests) -> V
         .collect()
 }
 
-/// A source's run and metric, which a preview's image belongs to at every step.
-type SourceIdentity = (String, String, String);
-
 /// What the open preview shows, per source identity: its last settled image manifest, for the shown step's `sources` only. A run with no key at this step has none; an answer settling with an image gallery replaces its run's, one settling without removes it (the step has none), and one still out or failing leaves the previous step's up. `fetched` can still hold the previous step's answers, which count for nothing. Returns what it holds, in `sources`' order.
 fn latch_settled(
-    latched: &mut HashMap<SourceIdentity, (ManifestSource, Manifest)>,
+    latched: &mut HashMap<CdnSourceId, (ManifestSource, Manifest)>,
     sources: &[ManifestSource],
     fetched: &FetchedManifests,
 ) -> Vec<(ManifestSource, Manifest)> {
-    let identity = |source: &ManifestSource| {
-        (
-            source.project_id.clone(),
-            source.run_id.clone(),
-            source.metric_name.clone(),
-        )
-    };
-    let present: HashSet<SourceIdentity> = sources.iter().map(identity).collect();
+    let present: HashSet<&CdnSourceId> = sources.iter().map(|source| &source.id).collect();
     latched.retain(|held, _| present.contains(held));
     for source in sources {
         match fetched.get(source) {
             Some(Fetched::Settled(Some(manifest))) if manifest.is_image_gallery() => {
-                if latched.get(&identity(source)).map(|(held, _)| held) != Some(source) {
-                    latched.insert(identity(source), (source.clone(), manifest.clone()));
+                if latched.get(&source.id).map(|(held, _)| held) != Some(source) {
+                    latched.insert(source.id.clone(), (source.clone(), manifest.clone()));
                 }
             }
             Some(Fetched::Settled(_) | Fetched::Unreadable) => {
-                latched.remove(&identity(source));
+                latched.remove(&source.id);
             }
             Some(Fetched::Failed | Fetched::Waiting) | None => {}
         }
     }
     sources
         .iter()
-        .filter_map(|source| latched.get(&identity(source)).cloned())
+        .filter_map(|source| latched.get(&source.id).cloned())
         .collect()
 }
 
@@ -486,10 +469,7 @@ fn open_source_state(
 ) -> (bool, bool) {
     let answer = sources
         .iter()
-        .find(|source| {
-            (&source.project_id, &source.run_id, &source.metric_name)
-                == (&open.project_id, &open.run_id, &open.metric_name)
-        })
+        .find(|source| source.id == open.id)
         .map(|source| fetched.get(source));
     (
         matches!(
@@ -502,65 +482,44 @@ fn open_source_state(
 
 /// `shown` (the step's sources as drawn, aligned with `sources`) with their manifests, once every source has answered or their grace passed; an unreadable, failed or waiting source draws as having none. A source joining the step (a pending: key resolving, a run shown) holds the rest back with it, so sources already settled are hidden for up to MANIFEST_GRACE.
 fn current_manifests(
-    shown: &[RunManifest],
+    mut shown: Vec<RunManifest>,
     sources: &[ManifestSource],
     fetched: &FetchedManifests,
 ) -> Option<Vec<RunManifest>> {
-    shown
-        .iter()
-        .zip(sources)
-        .map(|(run_manifest, source)| {
-            let manifest = match fetched.get(source)? {
-                Fetched::Settled(manifest) => manifest.clone(),
-                Fetched::Unreadable | Fetched::Failed | Fetched::Waiting => None,
-            };
-            Some(RunManifest {
-                manifest,
-                ..run_manifest.clone()
-            })
-        })
-        .collect()
+    for (run, source) in shown.iter_mut().zip(sources) {
+        run.manifest = match fetched.get(source)? {
+            Fetched::Settled(manifest) => manifest.clone(),
+            Fetched::Unreadable | Fetched::Failed | Fetched::Waiting => None,
+        };
+    }
+    Some(shown)
 }
 
 fn metadata_columns(
-    run_manifests: &[RunManifest],
+    run_manifests: Vec<RunManifest>,
     display_runs: &[crate::grpc::proto::RunInfo],
 ) -> Vec<crate::components::metadata_viewer::MetadataColumn> {
     run_manifests
-        .iter()
+        .into_iter()
         .filter_map(|run_manifest| {
-            let manifest = run_manifest.manifest.as_ref()?;
-            if manifest.class != "metadata" {
-                return None;
-            }
-            let mut data = manifest.data.clone()?;
-            if run_manifest.metric_name == "info/run_info" {
+            let manifest = run_manifest.manifest?;
+            let mut data = manifest.data?;
+            let is_run_info = run_manifest.id.metric_name == "info/run_info";
+            if is_run_info {
                 if let Some(run) = display_runs.iter().find(|run| {
-                    run.project_id == run_manifest.project_id && run.run_id == run_manifest.run_id
+                    run.project_id == run_manifest.id.project_id
+                        && run.run_id == run_manifest.id.run_id
                 }) {
                     data = crate::components::metadata_viewer::add_server_timing(data, run);
                 }
             }
             Some(crate::components::metadata_viewer::MetadataColumn {
-                label: run_manifest.label.clone(),
-                color: run_manifest.color.clone(),
+                source_key: format!("{:?}", run_manifest.id),
+                label: run_manifest.label,
+                color: run_manifest.color,
                 data,
-                ignore_server_timing_in_diff: run_manifest.metric_name == "info/run_info",
+                ignore_server_timing_in_diff: is_run_info,
             })
-        })
-        .collect()
-}
-
-fn file_groups(run_manifests: &[RunManifest]) -> Vec<(&str, &str, &[ManifestItem])> {
-    run_manifests
-        .iter()
-        .filter_map(|run_manifest| {
-            let items = run_manifest.manifest.as_ref()?.items.as_slice();
-            (!items.is_empty()).then_some((
-                run_manifest.label.as_str(),
-                run_manifest.color.as_str(),
-                items,
-            ))
         })
         .collect()
 }
@@ -769,10 +728,8 @@ pub(crate) fn parses_as_python_json(text: &str) -> bool {
 pub fn CdnGallery(
     runs: Vec<CdnRunData>,
     display_mode: CdnDisplayMode,
-    /// Signal the gallery writes to once the manifest class is known
-    /// ("image_gallery" / "metadata" / "file_list" / "mixed"). Lets the editor hide
-    /// panels that don't apply.
-    mut cdn_class: Signal<Option<String>>,
+    /// What the shown step's manifests hold, written once they load, so the editor shows only the panels that apply.
+    cdn_class: Signal<Option<CdnManifestClass>>,
     /// Metadata viewer: when true, hide rows whose values are identical
     /// across all runs (and any branches whose subtree contains no diffs).
     metadata_diff_only: bool,
@@ -842,17 +799,13 @@ pub fn CdnGallery(
             group.push(run.label.as_str());
         }
         shown.push(RunManifest {
-            project_id: run.project_id.clone(),
-            run_id: run.run_id.clone(),
-            metric_name: run.metric_name.clone(),
+            id: run.id.clone(),
             label: run.label.clone(),
             color: run.color.clone(),
             manifest: None,
         });
         sources.push(ManifestSource {
-            project_id: run.project_id.clone(),
-            run_id: run.run_id.clone(),
-            metric_name: run.metric_name.clone(),
+            id: run.id.clone(),
             key: key.clone(),
         });
     }
@@ -912,7 +865,6 @@ pub fn CdnGallery(
 
     let (status, presentation, run_manifests, lightbox_view) = {
         let fetched = fetched.read();
-        let current = current_manifests(&shown, &sources, &fetched);
         let labels = |answer: Fetched| -> Vec<&str> {
             shown
                 .iter()
@@ -928,12 +880,8 @@ pub fn CdnGallery(
             &labels(Fetched::Failed),
             &labels(Fetched::Waiting),
         );
-        let parsed_manifest_count = current.as_ref().map(|run_manifests| {
-            run_manifests
-                .iter()
-                .filter(|run_manifest| run_manifest.manifest.is_some())
-                .count()
-        });
+        let current = current_manifests(shown, &sources, &fetched);
+        let presentation = gallery_presentation(status.is_some(), current.as_deref());
         // An open lightbox shows each run's last settled image manifest, so its image stays up while the next step's is still out, and loads until the open image's own source settles. Closing it forgets them.
         let lightbox_view = match lightbox() {
             Some(open) => {
@@ -946,7 +894,6 @@ pub fn CdnGallery(
                 None
             }
         };
-        let presentation = gallery_presentation(status.is_some(), parsed_manifest_count);
         (
             status,
             presentation,
@@ -954,9 +901,12 @@ pub fn CdnGallery(
             lightbox_view,
         )
     };
-    // Publish the shown step's CDN sub-type upward so the BindingEditor only shows applicable panels.
-    let class = classify_manifests(&run_manifests).map(|class| class.as_str().to_string());
+    let class = match presentation {
+        GalleryPresentation::Content(class) => Some(class),
+        _ => None,
+    };
     set_if_changed(cdn_class, class);
+    // Limit: hiding all but one run swaps the whole view, so a focused thumbnail or caption loses focus.
     let effective_mode = if runs.len() <= 1 {
         CdnDisplayMode::GroupByRun
     } else {
@@ -1038,8 +988,9 @@ pub fn CdnGallery(
                 }
                 match presentation {
                     GalleryPresentation::PendingOnly => rsx! {},
-                    GalleryPresentation::Content => rsx! {
+                    GalleryPresentation::Content(class) => rsx! {
                         GalleryRenderer {
+                            class,
                             run_manifests,
                             mode: effective_mode,
                             metadata_diff_only,
@@ -1111,17 +1062,11 @@ fn GalleryLightbox(
         .map(|run| {
             shown
                 .iter()
-                .find(|(settled, _)| {
-                    (&settled.project_id, &settled.run_id, &settled.metric_name)
-                        == (&run.project_id, &run.run_id, &run.metric_name)
-                })
+                .find(|(settled, _)| settled.id == run.id)
                 .map(|(_, manifest)| manifest)
         })
         .collect();
-    let source = runs.iter().position(|run| {
-        (&run.project_id, &run.run_id, &run.metric_name)
-            == (&open.project_id, &open.run_id, &open.metric_name)
-    });
+    let source = runs.iter().position(|run| run.id == open.id);
     let run = source.map(|source| &runs[source]);
     let item = source
         .and_then(|source| manifests[source])
@@ -1134,11 +1079,8 @@ fn GalleryLightbox(
     let neighbours = source.map(|source| lightbox_neighbours(mode, &counts, (source, open.item)));
     let image = |image: Option<(usize, usize)>| {
         image.map(|(source, item)| {
-            let run = &runs[source];
             LightboxMove::Image(LightboxImage {
-                project_id: run.project_id.clone(),
-                run_id: run.run_id.clone(),
-                metric_name: run.metric_name.clone(),
+                id: runs[source].id.clone(),
                 item,
             })
         })
@@ -1312,6 +1254,7 @@ fn GalleryLightbox(
 /// Renders manifests according to the display mode.
 #[component]
 fn GalleryRenderer(
+    class: CdnManifestClass,
     run_manifests: Vec<RunManifest>,
     mode: CdnDisplayMode,
     metadata_diff_only: bool,
@@ -1321,24 +1264,24 @@ fn GalleryRenderer(
 ) -> Element {
     let state = use_context::<crate::state::DashboardState>();
 
-    match classify_manifests(&run_manifests) {
-        Some(CdnManifestClass::Mixed) => rsx! {
+    match class {
+        CdnManifestClass::Mixed => rsx! {
             div { class: "rect-error",
                 "Metadata cannot share a panel with image or file sources. Split them into separate panels."
             }
         },
-        Some(CdnManifestClass::Metadata) => {
+        CdnManifestClass::Metadata => {
             // Only read dashboard state if an actual run-info document needs
             // enrichment.
             let display_runs = if run_manifests
                 .iter()
-                .any(|run_manifest| run_manifest.metric_name == "info/run_info")
+                .any(|run_manifest| run_manifest.id.metric_name == "info/run_info")
             {
                 state.display_runs()
             } else {
                 Default::default()
             };
-            let metadata_columns = metadata_columns(&run_manifests, &display_runs);
+            let metadata_columns = metadata_columns(run_manifests, &display_runs);
             rsx! {
                 crate::components::metadata_viewer::MetadataViewer {
                     columns: metadata_columns,
@@ -1346,22 +1289,22 @@ fn GalleryRenderer(
                 }
             }
         }
-        Some(CdnManifestClass::FileList) => rsx! {
-        // Fallback: file list. Keep the source heading: different runs or
-        // metrics commonly publish resources with the same filename.
+        CdnManifestClass::FileList => rsx! {
             div { class: "cdn-file-list",
-                for (source_index, (source_label, color, items)) in file_groups(&run_manifests).into_iter().enumerate() {
+                // Different runs or metrics commonly publish resources with the same filename, so each source keeps its heading. Keyed by source, as the image views are, so hiding a run leaves the next run's player playing and a focused link its own run's.
+                for (source_index, source, items) in source_items(&run_manifests).filter(|(_, _, items)| !items.is_empty()) {
                     div {
+                        key: "{source.id:?}",
                         class: "cdn-file-group",
-                        style: "background: {color}11;",
-                        div { class: "cdn-file-group-label", style: "color: {color};", "{source_label}" }
+                        style: "background: {source.color}11;",
+                        div { class: "cdn-file-group-label", style: "color: {source.color};", "{source.label}" }
                         for (item_index, item) in items.iter().enumerate() {
                             {
                                 let url = crate::runtime::cdn_url(&item.resource);
                                 let label = item.display_name();
                                 let accessible_label = gallery_file_link_label(
                                     label,
-                                    source_label,
+                                    &source.label,
                                     source_index,
                                     item_index,
                                 );
@@ -1401,7 +1344,7 @@ fn GalleryRenderer(
                 }
             }
         },
-        Some(CdnManifestClass::ImageGallery) => match mode {
+        CdnManifestClass::ImageGallery => match mode {
             CdnDisplayMode::SelectIndex => rsx! {
                 SelectIndexView { run_manifests, selected_index, on_index, on_lightbox }
             },
@@ -1412,7 +1355,6 @@ fn GalleryRenderer(
                 InterleavedView { run_manifests, on_lightbox }
             },
         },
-        None => rsx! { div { class: "cdn-gallery-empty", "No manifests loaded" } },
     }
 }
 
@@ -1425,12 +1367,7 @@ fn SelectIndexView(
     on_index: EventHandler<usize>,
     on_lightbox: EventHandler<LightboxImage>,
 ) -> Element {
-    let max_items = run_manifests
-        .iter()
-        .filter_map(|rm| rm.manifest.as_ref().map(|m| m.items.len()))
-        .max()
-        .unwrap_or(0);
-
+    let max_items = max_items(&run_manifests);
     if max_items == 0 {
         return rsx! { div { class: "cdn-gallery-empty", "No items" } };
     }
@@ -1459,11 +1396,7 @@ fn SelectIndexView(
             span { class: "cdn-index-label", "{current}/{max_items}" }
         }
 
-        div { class: "cdn-image-grid",
-            for (source_index, rm) in run_manifests.iter().enumerate() {
-                {gallery_run_image(rm, source_index, idx, on_lightbox)}
-            }
-        }
+        {gallery_index_grid(&run_manifests, idx, on_lightbox)}
     }
 }
 
@@ -1474,15 +1407,13 @@ fn GroupByRunView(
     on_lightbox: EventHandler<LightboxImage>,
 ) -> Element {
     rsx! {
-        for (source_index, rm) in run_manifests.iter().enumerate() {
-            if let Some(m) = &rm.manifest {
-                div { class: "cdn-run-group", style: "background: {rm.color}11;",
-                    div { class: "cdn-run-group-label", style: "color: {rm.color};", "{rm.label}" }
-                    div { class: "cdn-image-grid",
-                        for (idx, item) in m.items.iter().enumerate() {
-                            div { class: "cdn-image-item",
-                                {gallery_image(item, rm, source_index, idx, on_lightbox)}
-                            }
+        for (source_index, run, items) in source_items(&run_manifests) {
+            div { key: "{run.id:?}", class: "cdn-run-group", style: "background: {run.color}11;",
+                div { class: "cdn-run-group-label", style: "color: {run.color};", "{run.label}" }
+                div { class: "cdn-image-grid",
+                    for (idx, item) in items.iter().enumerate() {
+                        div { class: "cdn-image-item",
+                            {gallery_image(item, run, source_index, idx, on_lightbox)}
                         }
                     }
                 }
@@ -1497,21 +1428,11 @@ fn InterleavedView(
     run_manifests: Vec<RunManifest>,
     on_lightbox: EventHandler<LightboxImage>,
 ) -> Element {
-    let max_items = run_manifests
-        .iter()
-        .filter_map(|rm| rm.manifest.as_ref().map(|m| m.items.len()))
-        .max()
-        .unwrap_or(0);
-
     rsx! {
-        for idx in 0..max_items {
+        for idx in 0..max_items(&run_manifests) {
             div { class: "cdn-index-group",
                 div { class: "cdn-index-group-label", "#{idx}" }
-                div { class: "cdn-image-grid",
-                    for (source_index, rm) in run_manifests.iter().enumerate() {
-                        {gallery_run_image(rm, source_index, idx, on_lightbox)}
-                    }
-                }
+                {gallery_index_grid(&run_manifests, idx, on_lightbox)}
             }
         }
     }
@@ -1520,10 +1441,10 @@ fn InterleavedView(
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_manifests, current_manifests, fetch_sources, file_groups, gallery_file_link_label,
+        classify_manifests, current_manifests, fetch_sources, gallery_file_link_label,
         gallery_presentation, gallery_thumbnail_label, latch_settled, metadata_columns,
         open_source_state, parse_manifest, pending_status, publish_changes, selected_step_index,
-        settle_body, sources_to_fetch, CdnManifestClass, Fetched, FetchedManifests,
+        settle_body, sources_to_fetch, CdnManifestClass, CdnSourceId, Fetched, FetchedManifests,
         GalleryPresentation, LightboxImage, Manifest, ManifestItem, ManifestSource, RunManifest,
     };
     use dioxus::html::Modifiers;
@@ -1699,29 +1620,24 @@ mod tests {
 
     #[test]
     fn pending_uploads_do_not_hide_settled_manifests() {
+        use GalleryPresentation::{Content, Empty, Loading, PendingOnly};
+
+        let mut runs = [drawn("a", "A"), drawn("b", "B")];
+        assert_eq!(gallery_presentation(false, None), Loading);
+        assert_eq!(gallery_presentation(true, None), PendingOnly);
+        assert_eq!(gallery_presentation(false, Some(&runs)), Empty);
+        assert_eq!(gallery_presentation(true, Some(&runs)), PendingOnly);
+        runs[1].manifest = Some(image_manifest());
+        // Source B keeps its number even before A has a manifest.
+        assert_eq!(super::source_items(&runs).next().unwrap().0, 1);
         assert_eq!(
-            gallery_presentation(true, Some(1)),
-            GalleryPresentation::Content
+            gallery_presentation(true, Some(&runs)),
+            Content(CdnManifestClass::ImageGallery)
         );
+        runs[0].manifest = Some(image_manifest());
         assert_eq!(
-            gallery_presentation(true, Some(0)),
-            GalleryPresentation::PendingOnly
-        );
-        assert_eq!(
-            gallery_presentation(true, None),
-            GalleryPresentation::PendingOnly
-        );
-        assert_eq!(
-            gallery_presentation(false, None),
-            GalleryPresentation::Loading
-        );
-        assert_eq!(
-            gallery_presentation(false, Some(0)),
-            GalleryPresentation::Empty
-        );
-        assert_eq!(
-            gallery_presentation(false, Some(2)),
-            GalleryPresentation::Content
+            gallery_presentation(false, Some(&runs)),
+            Content(CdnManifestClass::ImageGallery)
         );
     }
 
@@ -1762,9 +1678,7 @@ mod tests {
     fn mixed_metadata_sources_are_rejected_instead_of_partially_rendered() {
         fn source(manifest: Option<Manifest>) -> RunManifest {
             RunManifest {
-                project_id: "project".into(),
-                run_id: "run".into(),
-                metric_name: "metric".into(),
+                id: source_id("run", "metric"),
                 label: "run/metric".into(),
                 color: "#123456".into(),
                 manifest,
@@ -1818,11 +1732,17 @@ mod tests {
         );
     }
 
-    fn drawn(run_id: &str, label: &str) -> RunManifest {
-        RunManifest {
+    fn source_id(run_id: &str, metric_name: &str) -> CdnSourceId {
+        CdnSourceId {
             project_id: "project".to_string(),
             run_id: run_id.to_string(),
-            metric_name: "gallery".to_string(),
+            metric_name: metric_name.to_string(),
+        }
+    }
+
+    fn drawn(run_id: &str, label: &str) -> RunManifest {
+        RunManifest {
+            id: source_id(run_id, "gallery"),
             label: label.to_string(),
             color: "#123456".to_string(),
             manifest: None,
@@ -1831,9 +1751,7 @@ mod tests {
 
     fn source(run_id: &str, key: &str) -> ManifestSource {
         ManifestSource {
-            project_id: "project".to_string(),
-            run_id: run_id.to_string(),
-            metric_name: "gallery".to_string(),
+            id: source_id(run_id, "gallery"),
             key: key.to_string(),
         }
     }
@@ -1853,37 +1771,36 @@ mod tests {
 
     #[test]
     fn retained_answers_do_not_cross_manifest_key_generations() {
-        let shown = [drawn("run", "run")];
+        let shown = || vec![drawn("run", "run")];
         let fetched = FetchedManifests::from([(source("run", "old.json"), Fetched::Settled(None))]);
 
-        assert!(current_manifests(&shown, &[source("run", "pending:new")], &fetched).is_none());
-        assert!(current_manifests(&shown, &[source("run", "old.json")], &fetched).is_some());
+        assert!(current_manifests(shown(), &[source("run", "pending:new")], &fetched).is_none());
+        assert!(current_manifests(shown(), &[source("run", "old.json")], &fetched).is_some());
     }
 
     /// A source that keeps failing must not withhold the ones that loaded: it answers as failed, the panel draws the others and names it, and only it is asked again.
     #[test]
     fn a_failed_manifest_shows_beside_the_settled_ones_and_is_asked_again() {
-        let shown = [drawn("healthy", "Healthy"), drawn("broken", "Broken")];
+        let shown = vec![drawn("healthy", "Healthy"), drawn("broken", "Broken")];
         let sources = [source("healthy", "a.json"), source("broken", "b.json")];
         let mut fetched = FetchedManifests::new();
         assert_eq!(sources_to_fetch(&sources, &fetched), sources);
 
         fetched.insert(sources[0].clone(), Fetched::Settled(Some(image_manifest())));
         assert!(
-            current_manifests(&shown, &sources, &fetched).is_none(),
+            current_manifests(shown.clone(), &sources, &fetched).is_none(),
             "one source has not answered"
         );
         fetched.insert(sources[1].clone(), Fetched::Failed);
 
-        let current = current_manifests(&shown, &sources, &fetched).expect("every source answered");
+        let current = current_manifests(shown, &sources, &fetched).expect("every source answered");
         assert_eq!(current[0].manifest, Some(image_manifest()));
         assert_eq!(current[0].label, "Healthy");
         assert_eq!(current[1].manifest, None);
         assert_eq!(current[1].label, "Broken");
-        let parsed = current.iter().filter(|run| run.manifest.is_some()).count();
         assert_eq!(
-            gallery_presentation(true, Some(parsed)),
-            GalleryPresentation::Content
+            gallery_presentation(true, Some(&current)),
+            GalleryPresentation::Content(CdnManifestClass::ImageGallery)
         );
         assert_eq!(
             sources_to_fetch(&sources, &fetched),
@@ -1932,10 +1849,10 @@ mod tests {
                 .spawn_local(async move {
                     let fetch = async |source: &ManifestSource, deadline: u32| {
                         let (tx, rx) = futures::channel::oneshot::channel();
-                        fetches.borrow_mut().insert(source.run_id.clone(), tx);
+                        fetches.borrow_mut().insert(source.id.run_id.clone(), tx);
                         asking_log
                             .borrow_mut()
-                            .push((source.run_id.clone(), deadline));
+                            .push((source.id.run_id.clone(), deadline));
                         rx.await.unwrap()
                     };
                     let retry = || {
@@ -1950,7 +1867,7 @@ mod tests {
                     };
                     let publish = |answers: Vec<(ManifestSource, Fetched)>| {
                         sink.borrow_mut()
-                            .push(answers.into_iter().map(|(s, a)| (s.run_id, a)).collect())
+                            .push(answers.into_iter().map(|(s, a)| (s.id.run_id, a)).collect())
                     };
                     fetch_sources(asking, fetch, retry, grace, publish).await;
                     finished.set(true);
@@ -2059,13 +1976,13 @@ mod tests {
         assert_eq!(fetches.asks("stalled"), 2);
         assert!(!fetches.done.get());
         // Drawn: the loaded source beside the waiting one, which counts as answered.
-        let shown = [drawn("a", "A"), drawn("stalled", "Stalled")];
+        let shown = vec![drawn("a", "A"), drawn("stalled", "Stalled")];
         let sources = [source("a", "a.json"), source("stalled", "s.json")];
         let fetched = FetchedManifests::from([
             (sources[0].clone(), Fetched::Settled(Some(image_manifest()))),
             (sources[1].clone(), Fetched::Waiting),
         ]);
-        let current = current_manifests(&shown, &sources, &fetched).expect("drawn past the grace");
+        let current = current_manifests(shown, &sources, &fetched).expect("drawn past the grace");
         assert_eq!(current[1].manifest, None);
         assert_eq!(
             sources_to_fetch(&sources, &fetched),
@@ -2138,7 +2055,7 @@ mod tests {
         let sources = [source("garbled", "g.json")];
         let fetched = FetchedManifests::from([(sources[0].clone(), Fetched::Unreadable)]);
         assert!(sources_to_fetch(&sources, &fetched).is_empty());
-        let current = current_manifests(&[drawn("garbled", "Garbled")], &sources, &fetched)
+        let current = current_manifests(vec![drawn("garbled", "Garbled")], &sources, &fetched)
             .expect("an unreadable source has answered");
         assert_eq!(current[0].manifest, None);
     }
@@ -2155,9 +2072,7 @@ mod tests {
             ..image_manifest()
         };
         let open = LightboxImage {
-            project_id: "project".into(),
-            run_id: "run".into(),
-            metric_name: "gallery".into(),
+            id: source_id("run", "gallery"),
             item: 0,
         };
         let shows = |latched: &std::collections::HashMap<_, (ManifestSource, Manifest)>| {
@@ -2220,7 +2135,7 @@ mod tests {
         assert_eq!(shows(&latched), ["b1"]);
         // A preview open on A's image has nothing to load at step 2, where A has no source: its label says the step, not that it loads.
         let open_a = LightboxImage {
-            run_id: "a".into(),
+            id: source_id("a", "gallery"),
             ..open.clone()
         };
         assert_eq!(open_source_state(&open_a, &step2, &fetched), (false, false));
@@ -2254,9 +2169,7 @@ mod tests {
     fn metadata_columns_preserve_source_labels_and_colors() {
         fn source(metric_name: &str, label: &str, color: &str) -> RunManifest {
             RunManifest {
-                project_id: "project".to_string(),
-                run_id: "same-run".to_string(),
-                metric_name: metric_name.to_string(),
+                id: source_id("same-run", metric_name),
                 label: label.to_string(),
                 color: color.to_string(),
                 manifest: Some(Manifest {
@@ -2269,7 +2182,7 @@ mod tests {
         }
 
         let columns = metadata_columns(
-            &[
+            vec![
                 source("config/model", "run/config/model", "#111111"),
                 source("config/data", "run/config/data", "#222222"),
             ],
@@ -2277,47 +2190,12 @@ mod tests {
         );
 
         assert_eq!(columns.len(), 2);
+        assert_ne!(columns[0].source_key, columns[1].source_key);
         assert_eq!(columns[0].label, "run/config/model");
         assert_eq!(columns[0].color, "#111111");
         assert_eq!(columns[1].label, "run/config/data");
         assert_eq!(columns[1].color, "#222222");
         assert_ne!(columns[0].data, columns[1].data);
-    }
-
-    #[test]
-    fn file_groups_preserve_source_identity_for_duplicate_filenames() {
-        fn source(label: &str, color: &str, resource: &str) -> RunManifest {
-            RunManifest {
-                project_id: "project".to_string(),
-                run_id: label.to_string(),
-                metric_name: "artifacts/checkpoint".to_string(),
-                label: label.to_string(),
-                color: color.to_string(),
-                manifest: Some(Manifest {
-                    v: 1,
-                    class: "image_gallery".to_string(),
-                    items: vec![super::ManifestItem {
-                        resource: resource.to_string(),
-                        filename: Some("checkpoint.bin".to_string()),
-                        caption: None,
-                    }],
-                    data: None,
-                }),
-            }
-        }
-
-        let manifests = [
-            source("first run", "#111111", "first.bin"),
-            source("second run", "#222222", "second.bin"),
-        ];
-        let groups = file_groups(&manifests);
-
-        assert_eq!(groups.len(), 2);
-        assert_eq!((groups[0].0, groups[0].1), ("first run", "#111111"));
-        assert_eq!((groups[1].0, groups[1].1), ("second run", "#222222"));
-        assert_eq!(groups[0].2[0].display_name(), "checkpoint.bin");
-        assert_eq!(groups[1].2[0].display_name(), "checkpoint.bin");
-        assert_ne!(groups[0].2[0].resource, groups[1].2[0].resource);
     }
 
     #[test]

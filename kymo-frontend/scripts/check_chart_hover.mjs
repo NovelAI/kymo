@@ -9,6 +9,7 @@ const hoverScript = new vm.Script(
   { filename: "hover_points.js" },
 );
 function installHoverPoints(context) {
+  context.document ??= { addEventListener() {} };
   hoverScript.runInContext(context);
   return context.window.__kymo_hp;
 }
@@ -23,7 +24,7 @@ test("browser startup exposes only the namespaced helpers and preserves them on 
   const context = vm.createContext({ window: {} });
   const helper = installHoverPoints(context);
   assert.equal(typeof helper.createHoverPointLookup, "function");
-  for (const name of ["nullColumn", "nullGaps", "hasHoverPoint", "createHoverPointLookup", "plotPosition", "KYMO_HOVER_POINTS"]) {
+  for (const name of ["nullColumn", "nullGaps", "hasHoverPoint", "createHoverPointLookup", "plotPosition", "clearHover", "KYMO_HOVER_POINTS"]) {
     assert.equal(vm.runInContext(`typeof ${name}`, context), "undefined", `${name} stays out of the global scope`);
   }
   assert.equal(installHoverPoints(context), helper);
@@ -49,6 +50,36 @@ test("the shared pointer mapping reads the live overlay rect, clamps x past a si
   assert.equal(plotPosition(chart, 150, 49.9), null, "above the plot band");
   assert.equal(plotPosition(chart, 150, 250.1), null, "below the plot band");
   assert.equal(plotPosition({ over: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 200 }) } }, 0, 10), null, "an unsized plot");
+});
+
+test("clearHover clears the hover, or only its chart's, publishing the off-chart cursor while that chart is still the source", () => {
+  const cursors = [];
+  const window = { __kymo_hoversrc: "a", __kymo_charts: { a: { setCursor: ({ left, top }, _, publish) => cursors.push([left, top, publish, window.__kymo_hoversrc]) } } };
+  const { clearHover } = installHoverPoints(vm.createContext({ window }));
+  clearHover("b");
+  assert.equal(window.__kymo_hoversrc, "a", "a peer leaves the source's hover");
+  clearHover();
+  assert.deepEqual(cursors, [[-10, -10, true, "a"]], "the source publishes the off-chart cursor to its peers before it lets go");
+  assert.equal(window.__kymo_hoversrc, null);
+  clearHover();
+  assert.equal(cursors.length, 1, "no hover, nothing to clear");
+  window.__kymo_hoversrc = "gone";
+  clearHover();
+  assert.equal(window.__kymo_hoversrc, null, "a source whose chart is gone still lets go");
+});
+
+test("a scroll drops the hover only when it carries the hovered chart", () => {
+  const chart = {}, listeners = [];
+  const document = { addEventListener: (type, listener, options) => listeners.push([type, listener, options.capture]), getElementById: (id) => (id === "a" ? chart : null) };
+  const window = { __kymo_hoversrc: "a", __kymo_charts: { a: { setCursor() {} } } };
+  installHoverPoints(vm.createContext({ window, document }));
+  assert.equal(listeners.length, 1);
+  const [type, onScroll, capture] = listeners[0];
+  assert.deepEqual([type, capture], ["scroll", true], "a capturing scroll listener, since scroll events don't bubble");
+  onScroll({ target: { contains: () => false } });
+  assert.equal(window.__kymo_hoversrc, "a", "a scroller that doesn't hold the chart (a log, the run list) keeps the hover");
+  onScroll({ target: { contains: (node) => node === chart } });
+  assert.equal(window.__kymo_hoversrc, null, "a scroller that holds it drops the hover");
 });
 
 test("nearest is opt-in, measured by x, and keeps exact-column samples", () => {

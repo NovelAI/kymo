@@ -76,12 +76,22 @@ pub struct OpenPanel {
     pub take_focus: bool,
 }
 
+/// What a CDN panel's manifests hold together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CdnManifestClass {
+    ImageGallery,
+    Metadata,
+    FileList,
+    /// Metadata beside images or files, which no view shows together.
+    Mixed,
+}
+
 /// What a chart body learned about a chart's content, for the chart panel's editor (a body's own signals die with it), from the data sources it was learned from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChartFacts {
     pub rect_id: String,
     pub bindings: Vec<MetricBinding>,
-    pub cdn_class: Option<String>,
+    pub cdn_class: Option<CdnManifestClass>,
     pub display_type: Option<DisplayType>,
 }
 
@@ -89,12 +99,12 @@ pub struct ChartFacts {
 pub fn set_chart_facts(
     facts: Signal<Option<ChartFacts>>,
     rect: &RectConfig,
-    cdn_class: Option<String>,
+    cdn_class: Option<CdnManifestClass>,
     display_type: Option<DisplayType>,
 ) {
     let next = Some(ChartFacts {
         rect_id: rect.id.clone(),
-        bindings: rect.bindings.clone(),
+        bindings: rect.configured_bindings().cloned().collect(),
         cdn_class,
         display_type,
     });
@@ -588,19 +598,22 @@ impl DashboardState {
         Some(resolved.unwrap_or((snapshot, MAX_SECTION_COLUMNS)))
     }
 
-    /// What is known about `rect`'s content as (CDN class, display type): the maximized body's report, with what the grid copy handed over for these sources filling in what it hasn't learned yet. The report holds through a source edit, since the body re-reports right after it with what it knew then, so the editor's sections don't flip for a render in between. Subscribes the caller.
-    pub fn chart_facts(&self, rect: &RectConfig) -> (Option<String>, Option<DisplayType>) {
+    /// What is known about `rect`'s content as (CDN class, display type). The maximized chart's report holds through edits until it reports again; while it loads, the grid's fills in, if it was for the sources now shown. Subscribes the caller.
+    pub fn chart_facts(
+        &self,
+        rect: &RectConfig,
+    ) -> (Option<CdnManifestClass>, Option<DisplayType>) {
         let reported = self.reported_chart_facts.read();
         let handed_over = self.handed_over_chart_facts.read();
         let known = [
             reported.as_ref().filter(|f| f.rect_id == rect.id),
-            handed_over
-                .as_ref()
-                .filter(|f| f.rect_id == rect.id && f.bindings == rect.bindings),
+            handed_over.as_ref().filter(|f| {
+                f.rect_id == rect.id && f.bindings.iter().eq(rect.configured_bindings())
+            }),
         ];
         let known = known.iter().flatten();
         (
-            known.clone().find_map(|f| f.cdn_class.clone()),
+            known.clone().find_map(|f| f.cdn_class),
             known.clone().find_map(|f| f.display_type),
         )
     }

@@ -37,11 +37,7 @@ struct RunSources<'a> {
 }
 
 fn scopes_for(ctx: &ViewContext, layout: Option<&LayoutConfig>) -> Vec<(String, Vec<String>)> {
-    let bindings = layout
-        .into_iter()
-        .flat_map(|l| &l.sections)
-        .flat_map(|s| &s.rects)
-        .flat_map(|r| &r.bindings);
+    let bindings = layout.into_iter().flat_map(LayoutConfig::bindings);
     // Every panel bound to a project's Shown or All runs shares one expansion, so each source expands once per project rather than once per panel.
     let mut sources: HashMap<&str, RunSources> = HashMap::new();
     // The page's own runs poll even when no binding references them.
@@ -59,16 +55,16 @@ fn scopes_for(ctx: &ViewContext, layout: Option<&LayoutConfig>) -> Vec<(String, 
     sources
         .into_iter()
         .filter_map(|(project, source)| {
+            // Every project polls, even with no run yet: one just chosen in the editor has its version by the time its first run is picked, which GetRun waits for, and the page's own can discover its first run after an outcome-unknown Restore.
+            if project.is_empty() {
+                return None;
+            }
             let mut ids = source.listed;
             if source.selected {
                 ids.extend(run_ref_ids(&RunRef::Selected, ctx));
             }
             if source.all {
                 ids.extend(run_ref_ids(&RunRef::All, ctx));
-            }
-            // Other projects enter the poll only through a run; the current one (always a source) polls even with no active runs, so an outcome-unknown Restore can make its first run discoverable.
-            if project.is_empty() || (ids.is_empty() && project != ctx.current_project) {
-                return None;
             }
             ids.sort_unstable();
             ids.dedup();
@@ -199,23 +195,16 @@ fn apply_project_versions(
     }
 }
 
+/// The page's project and every one a source names, which the polls cover (`scopes_for`) and whose versions the page keeps.
 fn layout_project_scope(current_project: &str, layout: Option<&LayoutConfig>) -> HashSet<String> {
-    let mut scope = HashSet::new();
-    if !current_project.is_empty() {
-        scope.insert(current_project.to_string());
-    }
-    for binding in layout
+    layout
         .into_iter()
-        .flat_map(|layout| &layout.sections)
-        .flat_map(|section| &section.rects)
-        .flat_map(|rect| &rect.bindings)
-    {
-        let project = binding.project.id(current_project);
-        if !project.is_empty() {
-            scope.insert(project.to_string());
-        }
-    }
-    scope
+        .flat_map(LayoutConfig::bindings)
+        .map(|binding| binding.project.id(current_project))
+        .chain([current_project])
+        .filter(|project| !project.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Invisible component folding server-pushed change events into dashboard
@@ -370,15 +359,12 @@ mod tests {
             runs: RunRef::Selected,
             metric_name: String::new(),
         };
-        let bindings = layout
-            .into_iter()
-            .flat_map(|l| &l.sections)
-            .flat_map(|s| &s.rects)
-            .flat_map(|r| &r.bindings);
-        let mut buckets: HashMap<String, Vec<String>> = HashMap::new();
-        if !ctx.current_project.is_empty() {
-            buckets.entry(ctx.current_project.clone()).or_default();
-        }
+        let bindings = layout.into_iter().flat_map(LayoutConfig::bindings);
+        let mut buckets: HashMap<String, Vec<String>> =
+            layout_project_scope(&ctx.current_project, layout)
+                .into_iter()
+                .map(|project| (project, Vec::new()))
+                .collect();
         for b in std::iter::once(&page).chain(bindings) {
             for r in resolve_capped_bindings(std::slice::from_ref(b), ctx, 0) {
                 buckets.entry(r.project_id).or_default().push(r.run_id);
@@ -435,34 +421,29 @@ mod tests {
     }
 
     #[test]
-    fn resync_project_scope_tracks_layout_projects_without_run_resolution() {
-        let layout = LayoutConfig {
-            sections: vec![SectionConfig::auto(
-                "section".to_string(),
-                vec![RectConfig {
-                    id: "rect".to_string(),
-                    label: String::new(),
-                    bindings: vec![
-                        MetricBinding {
-                            project: ProjectRef::Current,
-                            runs: RunRef::Selected,
-                            metric_name: "loss".to_string(),
-                        },
-                        MetricBinding {
-                            project: ProjectRef::Specific("other".to_string()),
-                            runs: RunRef::Specific(vec!["run".to_string()]),
-                            metric_name: "loss".to_string(),
-                        },
-                    ],
-                    display_type: DisplayType::Numeric,
-                    options: RectOptions::default(),
-                }],
-            )],
+    fn a_layout_project_is_polled_even_before_a_source_names_its_run() {
+        let ctx = ViewContext::new("current".into(), None, &HashSet::new(), vec![]);
+        // Just chosen in the editor: no run or metric yet.
+        let other = MetricBinding {
+            project: ProjectRef::Specific("other".to_string()),
+            runs: RunRef::Specific(vec![]),
+            metric_name: String::new(),
         };
-
+        let section = SectionConfig::auto("section".to_string(), vec![rect("rect", vec![other])]);
+        let layout = LayoutConfig {
+            sections: vec![section],
+        };
+        let polled = scopes(&ctx, Some(&layout));
+        assert_eq!(
+            polled,
+            BTreeMap::from([
+                ("current".to_string(), vec![]),
+                ("other".to_string(), vec![])
+            ])
+        );
         assert_eq!(
             layout_project_scope("current", Some(&layout)),
-            HashSet::from(["current".to_string(), "other".to_string()])
+            polled.into_keys().collect()
         );
         assert_eq!(
             layout_project_scope("current", None),

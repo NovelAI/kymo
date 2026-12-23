@@ -214,45 +214,39 @@ fn override_chips(
         return rsx! {};
     };
     let mut cleared = chips.cleared;
-    let hits: Vec<OptionOverride> = chips
-        .pins
-        .read()
-        .iter()
-        .filter(|o| o.field == field)
-        .cloned()
-        .collect();
-    if hits.is_empty() {
+    let pins = chips.pins.read();
+    let mut hits = pins.iter().filter(|o| o.field == field).peekable();
+    if hits.peek().is_none() {
         return rsx! {};
     }
     rsx! {
         div { class: "override-chips",
             span { class: "override-chips-label", "overrides:" }
-            for o in hits {
-                {
-                    let (prefix, kind) = match &o.target {
-                        OverrideTarget::Section(_) => ("§ ", "Section"),
-                        OverrideTarget::Rect(_) => ("", "Chart"),
-                    };
-                    let text = format!("{prefix}{} = {}", o.label, pretty_option_value(field, &o.value));
-                    // The chip's own text names what overrides; its accessible name says the rest.
-                    let name = format!("{kind} \"{}\" overrides this field — click to clear so it re-inherits", o.label);
-                    rsx! {
-                        button {
-                            key: "{o.target:?}",
-                            class: "override-chip",
-                            title: crate::help::CLEAR_OVERRIDE,
-                            aria_label: "{name}",
-                            "data-help": crate::help::CLEAR_OVERRIDE,
-                            onmousedown: primary(move |_| {
-                                state.clear_option_pin(&o);
-                                cleared.write().push(o.clone());
-                            }),
-                            "{text}"
-                            span { class: "override-chip-x", CloseIcon {} }
-                        }
+            // Straight from an iterator, so clearing a chip keeps focus on the ones after it.
+            {hits.cloned().map(|o| {
+                let (prefix, kind) = match &o.target {
+                    OverrideTarget::Section(_) => ("§ ", "Section"),
+                    OverrideTarget::Rect(_) => ("", "Chart"),
+                };
+                let text = format!("{prefix}{} = {}", o.label, pretty_option_value(field, &o.value));
+                // The chip's own text names what overrides; its accessible name says the rest.
+                let name = format!("{kind} \"{}\" overrides this field — click to clear so it re-inherits", o.label);
+                rsx! {
+                    button {
+                        key: "{o.target:?}",
+                        class: "override-chip",
+                        title: crate::help::CLEAR_OVERRIDE,
+                        aria_label: "{name}",
+                        "data-help": crate::help::CLEAR_OVERRIDE,
+                        onmousedown: primary(move |_| {
+                            state.clear_option_pin(&o);
+                            cleared.write().push(o.clone());
+                        }),
+                        "{text}"
+                        span { class: "override-chip-x", CloseIcon {} }
                     }
                 }
-            }
+            })}
         }
     }
 }

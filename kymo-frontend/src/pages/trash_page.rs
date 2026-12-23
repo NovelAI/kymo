@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use dioxus::prelude::*;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 
 use crate::grpc::proto::{
     ListTrashRequest, ListTrashResponse, RestoreRunOutcome, RunLifecycleState, RunRecord,
@@ -14,28 +14,12 @@ use crate::state::trash::{
     clock_wait_ms, compact_duration, effective_lifecycle, extrapolated_now_ms, lookup_trashed_runs,
     monotonic_now_ms,
 };
-use crate::util::{js_bridge::js_string, local_time, primary, use_clock_tick};
+use crate::util::{local_time, primary, run_key, use_clock_tick};
 
 const TRASH_PAGE_SIZE: u32 = 100;
 const RESTORE: &str = "Restore";
 const RESTORING: &str = "Restoring…";
 const UNAVAILABLE: &str = "Unavailable";
-
-fn run_key(project_id: &str, run_id: &str) -> String {
-    serde_json::to_string(&(project_id, run_id))
-        .expect("trash row identity contains only JSON strings")
-}
-
-/// The page's count of Restore, Load more and Retry presses. Only the reply to the last one moves focus (a Retry's moves none): a pressed button disables itself while its request is pending, and Chromium then drops focus to the page, where an earlier press's reply, or its move waiting frames for its row to go, would otherwise find it and take it from the control pressed since.
-const PRESS_COUNT: &str = "window.__kymoTrashPresses";
-
-/// Count a press; its number, which its reply's focus move must still find the count at.
-fn note_press() -> i64 {
-    js_sys::eval(&format!("{PRESS_COUNT}=({PRESS_COUNT}|0)+1"))
-        .ok()
-        .and_then(|count| count.as_f64())
-        .map_or(0, |count| count as i64)
-}
 
 fn record_is(record: &RunRecord, project_id: &str, run_id: &str) -> bool {
     record
@@ -50,8 +34,9 @@ fn iso_time(ms: i64) -> String {
         .into()
 }
 
-fn restore_failure(outcome: RestoreRunOutcome, detail: &str) -> String {
+fn restore_message(outcome: RestoreRunOutcome, detail: &str) -> String {
     match outcome {
+        RestoreRunOutcome::Restored | RestoreRunOutcome::AlreadyActive => "Run restored.".into(),
         RestoreRunOutcome::Expired => "Recovery has expired; this run is being deleted.".into(),
         RestoreRunOutcome::NotFound => "This run no longer exists.".into(),
         RestoreRunOutcome::Unknown => "The server returned an unknown restore result.".into(),
@@ -70,27 +55,25 @@ fn append_snapshot_page(first: &mut ListTrashResponse, next: ListTrashResponse) 
     true
 }
 
+async fn list_page(after: Option<TrashCursor>) -> Result<ListTrashResponse, tonic::Status> {
+    crate::grpc::wait_until_page_visible().await;
+    GrpcClient::new()
+        .list_trash(ListTrashRequest {
+            page_size: TRASH_PAGE_SIZE,
+            after,
+            ..Default::default()
+        })
+        .await
+}
+
 async fn list_trash_prefix(min_rows: usize) -> Result<ListTrashResponse, tonic::Status> {
     'snapshot: loop {
-        crate::grpc::wait_until_page_visible().await;
-        let mut response = GrpcClient::new()
-            .list_trash(ListTrashRequest {
-                page_size: TRASH_PAGE_SIZE,
-                ..Default::default()
-            })
-            .await?;
+        let mut response = list_page(None).await?;
         while response.runs.len() < min_rows {
-            let Some(cursor) = response.next.clone() else {
+            let Some(cursor) = response.next.take() else {
                 break;
             };
-            crate::grpc::wait_until_page_visible().await;
-            let next = GrpcClient::new()
-                .list_trash(ListTrashRequest {
-                    page_size: TRASH_PAGE_SIZE,
-                    after: Some(cursor),
-                    ..Default::default()
-                })
-                .await?;
+            let next = list_page(Some(cursor)).await?;
             if !append_snapshot_page(&mut response, next) {
                 continue 'snapshot;
             }
@@ -99,68 +82,40 @@ async fn list_trash_prefix(min_rows: usize) -> Result<ListTrashResponse, tonic::
     }
 }
 
-/// Once the final page's rows land, focus moves from the vanished Load more to the first new row's Restore (else the last earlier one, else the back link), and only if it went with Load more, `press` still the last press: still on it, or left on the page when it vanished. Focus the user moved while the page loaded stays.
-async fn focus_after_final_page(previous_count: usize, press: i64) {
-    let script = format!(
-        "(()=>{{\
-            let attempts=0;\
-            const focus=()=>{{\
-                if(({PRESS_COUNT}|0)!=={press})return;\
-                if(document.querySelector('.trash-load-more button')&&attempts++<10){{requestAnimationFrame(focus);return}}\
-                const active=document.activeElement;\
-                if(active&&active!==document.body&&!active.closest('.trash-load-more'))return;\
-                const rows=[...document.querySelectorAll('tr.trash-run')];\
-                const action=row=>row.querySelector('.trash-run-action button:not(:disabled)');\
-                const target=rows.slice({previous_count}).map(action).find(Boolean)\
-                    ||rows.slice(0,{previous_count}).reverse().map(action).find(Boolean)\
-                    ||document.querySelector('.trash-back-link');\
-                target?.focus();\
-            }};\
-            requestAnimationFrame(focus);\
-        }})()"
-    );
-    let _ = document::eval(&script).await;
+// Notes which row has focus now, or Load more, which follows the rows, and returns the move to make once the page is redrawn (undefined if focus is elsewhere). Rows are keyed, so one that stays keeps its element.
+const HAND_ON_FOCUS: &str = r#"
+(() => {
+  const list = () => [...document.querySelectorAll('tr.trash-run, .trash-load-more')];
+  const before = list(), held = before.findIndex(item => item.contains(document.activeElement));
+  if (held < 0) return;
+  const above = before.slice(0, held);
+  return () => {
+    if (document.activeElement !== document.body) return;
+    // Where it stood: below the last item that was above it. A newly trashed run joins at the top.
+    const now = list(), place = now.findLastIndex(item => above.includes(item)) + 1;
+    const nearest = [...now.slice(place), ...now.slice(0, place).reverse()];
+    const target = nearest.map(item => item.querySelector('.trash-run-action button:not([aria-disabled="true"])')).find(Boolean)
+      || document.querySelector('.trash-load-more button')
+      || document.querySelector('.trash-back-link');
+    target?.focus();
+  };
+})()
+"#;
+
+/// Call before rows or Load more may go. If the one that has focus goes, the next render moves focus to the next usable Restore, a new row's included, else the last one before it, else Load more, else the back link. Focus anywhere else stays.
+fn hand_on_focus() {
+    let Some(focus) = js_sys::eval(HAND_ON_FOCUS)
+        .ok()
+        .and_then(|focus| focus.dyn_into::<js_sys::Function>().ok())
+    else {
+        return;
+    };
+    dioxus::core::queue_effect(move || {
+        let _ = focus.call0(&JsValue::NULL);
+    });
 }
 
-/// Removes the row, moving focus from it to the next row's Restore (else the previous row's, else Load more or the back link) only if focus went with it: the row's Restore, `press`, is still the last press, and focus is still inside the row (on its own disabled Restore) or was left on the page when the row went. Focus the user moved while the request was pending stays, on another control or on another row's Restore that their press disabled.
-async fn remove_trash_row_with_focus(
-    mut data: Signal<TrashPageData>,
-    press: i64,
-    project_id: &str,
-    run_id: &str,
-) {
-    let encoded_project_id = js_string(project_id);
-    let encoded_run_id = js_string(run_id);
-    let script = format!(
-        "(()=>{{\
-            const rows=[...document.querySelectorAll('tr.trash-run')];\
-            const i=rows.findIndex(row=>row.dataset.projectId==={encoded_project_id}&&row.dataset.runId==={encoded_run_id});\
-            let target=null;\
-            if(i>=0){{\
-                for(let j=i+1;j<rows.length&&!target;j++)target=rows[j].querySelector('.trash-run-action button:not(:disabled)');\
-                for(let j=i-1;j>=0&&!target;j--)target=rows[j].querySelector('.trash-run-action button:not(:disabled)');\
-            }}\
-            const removed=()=>[...document.querySelectorAll('tr.trash-run')].find(row=>row.dataset.projectId==={encoded_project_id}&&row.dataset.runId==={encoded_run_id});\
-            const otherRestore=()=>[...document.querySelectorAll('tr.trash-run')].filter(row=>row.dataset.projectId!=={encoded_project_id}||row.dataset.runId!=={encoded_run_id}).map(row=>row.querySelector('.trash-run-action button:not(:disabled)')).find(Boolean);\
-            const fallback=()=>otherRestore()||document.querySelector('.trash-load-more button:not(:disabled)')||document.querySelector('.trash-back-link');\
-            const row=i>=0?rows[i]:null;\
-            let attempts=0;\
-            const focus=()=>{{\
-                if(({PRESS_COUNT}|0)!=={press})return;\
-                if(removed()&&attempts++<10){{requestAnimationFrame(focus);return}}\
-                const active=document.activeElement;\
-                if(active&&active!==document.body&&!row?.contains(active))return;\
-                if(target?.isConnected&&!target.disabled)target.focus();\
-                else fallback()?.focus();\
-            }};\
-            requestAnimationFrame(focus);\
-        }})()"
-    );
-    let _ = document::eval(&script).await;
-    data.write().remove(project_id, run_id);
-}
-
-#[derive(Clone, Default, PartialEq)]
+#[derive(Default)]
 struct TrashPageData {
     runs: Vec<RunRecord>,
     total_count: u64,
@@ -176,6 +131,10 @@ struct TrashPageData {
 }
 
 impl TrashPageData {
+    fn busy(&self) -> bool {
+        self.loading || self.loading_more
+    }
+
     fn now_ms(&self) -> i64 {
         extrapolated_now_ms(self.server_now_ms, self.observed_monotonic_ms)
     }
@@ -214,24 +173,106 @@ impl TrashPageData {
         }
     }
 
-    fn replace_record(&mut self, replacement: RunRecord, project_id: &str, run_id: &str) {
-        if let Some(record) = self
-            .runs
+    fn record_mut(&mut self, project_id: &str, run_id: &str) -> Option<&mut RunRecord> {
+        self.runs
             .iter_mut()
             .find(|record| record_is(record, project_id, run_id))
-        {
-            *record = replacement;
-        }
     }
+}
 
-    fn mark_expired(&mut self, project_id: &str, run_id: &str) {
-        if let Some(record) = self
-            .runs
-            .iter_mut()
-            .find(|record| record_is(record, project_id, run_id))
-        {
-            record.state = RunLifecycleState::Expired as i32;
+fn load_more(mut data: Signal<TrashPageData>, refresh: Signal<u64>) {
+    if data.peek().busy() {
+        return;
+    }
+    let (cursor, version) = {
+        let mut page = data.write();
+        let Some(cursor) = page.next.clone() else {
+            return;
+        };
+        page.loading_more = true;
+        page.load_more_error = None;
+        (cursor, page.version)
+    };
+    let generation = *refresh.peek();
+    spawn(async move {
+        let response = list_page(Some(cursor)).await;
+        if *refresh.peek() != generation {
+            // The newer refresh owns both the rows and the busy state.
+            return;
         }
+        data.write().loading_more = false;
+        match response {
+            Ok(reply) if reply.global_version == version && data.peek().version == version => {
+                hand_on_focus();
+                let mut page = data.write();
+                page.note_clock(reply.server_now_ms);
+                page.runs.extend(reply.runs);
+                page.next = reply.next;
+            }
+            Ok(_) => request_refresh(refresh),
+            Err(status) => data.write().load_more_error = Some(status.message().to_string()),
+        }
+    });
+}
+
+/// Apply a definitive reply immediately. Only an ambiguous outcome needs a membership lookup.
+async fn restore_run(
+    mut data: Signal<TrashPageData>,
+    mut action_message: Signal<String>,
+    project_id: String,
+    run_id: String,
+) -> String {
+    use RestoreRunOutcome::{AlreadyActive, Error, Expired, NotFound, Restored, Unknown};
+
+    let diagnostic = match GrpcClient::new().restore_run(&project_id, &run_id).await {
+        Ok(response) => {
+            let outcome = response.outcome();
+            let message = restore_message(outcome, &response.error);
+            match outcome {
+                Restored | AlreadyActive | NotFound => {
+                    hand_on_focus();
+                    data.write().remove(&project_id, &run_id);
+                    return message;
+                }
+                Expired => {
+                    if let Some(record) = data.write().record_mut(&project_id, &run_id) {
+                        record.state = RunLifecycleState::Expired as i32;
+                    }
+                    return message;
+                }
+                Unknown | Error => message,
+            }
+        }
+        Err(status) if crate::grpc::not_sent(&status) => {
+            return format!("Couldn’t restore the run: {}.", status.message());
+        }
+        Err(status) => format!(
+            "The Restore request did not return a result: {}",
+            status.message()
+        ),
+    };
+
+    action_message.set("Verifying the restore outcome…".to_string());
+    let records = match lookup_trashed_runs(&project_id, std::slice::from_ref(&run_id)).await {
+        Ok(records) => records,
+        Err(error) => {
+            return format!(
+                "Couldn’t verify the restore outcome: {error}. Refresh Trash before retrying."
+            );
+        }
+    };
+    if let Some(trashed) = records
+        .into_iter()
+        .find(|record| record_is(record, &project_id, &run_id))
+    {
+        if let Some(record) = data.write().record_mut(&project_id, &run_id) {
+            *record = trashed;
+        }
+        diagnostic
+    } else {
+        hand_on_focus();
+        data.write().remove(&project_id, &run_id);
+        "Run is no longer in Trash.".to_string()
     }
 }
 
@@ -269,7 +310,10 @@ pub fn TrashPage() -> Element {
             }
             let min_rows = data.peek().runs.len().max(TRASH_PAGE_SIZE as usize);
             match list_trash_prefix(min_rows).await {
-                Ok(response) => data.write().replace_page(response),
+                Ok(response) => {
+                    hand_on_focus();
+                    data.write().replace_page(response);
+                }
                 Err(status) => {
                     let mut page = data.write();
                     page.loading = false;
@@ -291,7 +335,7 @@ pub fn TrashPage() -> Element {
         )
     });
 
-    let page = data.read().clone();
+    let page = data.read();
     let now_ms = page.now_ms();
     let loaded_count = page.runs.len();
     let count_label = if page.total_count == 1 {
@@ -318,11 +362,7 @@ pub fn TrashPage() -> Element {
                         span { "Couldn’t load Trash: {error}" }
                         button {
                             class: "btn btn-ghost",
-                            disabled: page.loading,
-                            onmousedown: primary(move |_| {
-                                note_press();
-                                request_refresh(refresh);
-                            }),
+                            onmousedown: primary(move |_| request_refresh(refresh)),
                             "Retry"
                         }
                     }
@@ -368,9 +408,8 @@ pub fn TrashPage() -> Element {
                         }
                         if !page.runs.is_empty() {
                             tbody { role: "rowgroup",
-                                for record in page.runs {
-                                    {trash_row(record, now_ms, restoring, action_message, data, refresh)}
-                                }
+                                // Return keyed rows directly so the next Restore keeps its element. The page owns the task even if a refresh removes its row.
+                                {page.runs.iter().filter_map(|record| trash_row(record, now_ms, restoring, action_message, data, refresh))}
                             }
                         }
                     }
@@ -381,7 +420,7 @@ pub fn TrashPage() -> Element {
                         div { class: "trash-empty", role: "status", h3 { "Trash is empty" } }
                     }
 
-                    if let Some(cursor) = page.next.clone() {
+                    if page.next.is_some() {
                         div { class: "trash-load-more",
                             if let Some(error) = page.load_more_error.as_ref() {
                                 span { role: "alert", "Couldn’t load more: {error}" }
@@ -390,60 +429,9 @@ pub fn TrashPage() -> Element {
                             }
                             button {
                                 class: "btn btn-ghost",
-                                disabled: page.loading_more || page.loading,
-                                onmousedown: primary(move |_| {
-                                    if data.peek().loading_more || data.peek().loading {
-                                        return;
-                                    }
-                                    let press = note_press();
-                                    {
-                                        let mut page = data.write();
-                                        page.loading_more = true;
-                                        page.load_more_error = None;
-                                    }
-                                    let cursor = cursor.clone();
-                                    let expected_version = page.version;
-                                    let expected_refresh = *refresh.peek();
-                                    spawn(async move {
-                                        crate::grpc::wait_until_page_visible().await;
-                                        let response = GrpcClient::new()
-                                            .list_trash(ListTrashRequest {
-                                                page_size: TRASH_PAGE_SIZE,
-                                                after: Some(cursor),
-                                                ..Default::default()
-                                            })
-                                            .await;
-                                        if *refresh.peek() != expected_refresh {
-                                            return;
-                                        }
-                                        match response {
-                                            Ok(response)
-                                                if response.global_version == expected_version
-                                                    && data.peek().version == expected_version => {
-                                                let previous_count = data.peek().runs.len();
-                                                let final_page = response.next.is_none();
-                                                let mut page = data.write();
-                                                page.note_clock(response.server_now_ms);
-                                                page.runs.extend(response.runs);
-                                                page.next = response.next;
-                                                page.loading_more = false;
-                                                drop(page);
-                                                if final_page {
-                                                    focus_after_final_page(previous_count, press).await;
-                                                }
-                                            }
-                                            Ok(_) => {
-                                                data.write().loading_more = false;
-                                                request_refresh(refresh);
-                                            }
-                                            Err(status) => {
-                                                let mut page = data.write();
-                                                page.loading_more = false;
-                                                page.load_more_error = Some(status.message().to_string());
-                                            }
-                                        }
-                                    });
-                                }),
+                                // Not `disabled`, which drops keyboard focus: the button stays focusable and ignores presses while busy.
+                                aria_disabled: page.busy(),
+                                onmousedown: primary(move |_| load_more(data, refresh)),
                                 if page.loading_more { "Loading…" } else { "Load more" }
                             }
                         }
@@ -456,23 +444,21 @@ pub fn TrashPage() -> Element {
 }
 
 fn trash_row(
-    record: RunRecord,
+    record: &RunRecord,
     now_ms: i64,
     mut restoring: Signal<HashSet<String>>,
     mut action_message: Signal<String>,
-    mut data: Signal<TrashPageData>,
+    data: Signal<TrashPageData>,
     refresh: Signal<u64>,
-) -> Element {
-    let Some(run) = record.run.as_ref() else {
-        return rsx! {};
-    };
+) -> Option<Element> {
+    let run = record.run.as_ref()?;
     let project_id = &run.project_id;
     let run_id = &run.run_id;
     let run_name = &run.run_name;
     let ordinal = run.ordinal;
     let key = run_key(project_id, run_id);
     let is_restoring = restoring.read().contains(&key);
-    let lifecycle = effective_lifecycle(&record, now_ms);
+    let lifecycle = effective_lifecycle(record, now_ms);
     let is_expired = matches!(
         lifecycle,
         RunLifecycleState::Expired | RunLifecycleState::Purging
@@ -503,12 +489,11 @@ fn trash_row(
         None => "Deletion scheduled".to_string(),
     };
 
-    rsx! {
+    Some(rsx! {
         tr {
             key: "{key}",
             role: "row",
             class: "trash-run",
-            "data-project-id": "{project_id}",
             "data-run-id": "{run_id}",
             td { role: "cell",
                 div { class: "trash-run-title-line",
@@ -553,101 +538,25 @@ fn trash_row(
                 button {
                     class: "btn btn-ghost",
                     r#type: "button",
-                    disabled: is_expired || is_restoring,
+                    // Not `disabled`, as for Load more: a Restore that fails keeps focus, and one whose row goes has it for hand_on_focus to move.
+                    aria_disabled: is_expired || is_restoring,
                     aria_label: "{button_name}",
                     onmousedown: primary({
                         let project_id = project_id.clone();
                         let run_id = run_id.clone();
                         let key = key.clone();
                         move |_| {
-                            if restoring.peek().contains(&key) {
+                            if is_expired || restoring.peek().contains(&key) {
                                 return;
                             }
                             restoring.write().insert(key.clone());
-                            let press = note_press();
                             action_message.set(String::new());
                             let project_id = project_id.clone();
                             let run_id = run_id.clone();
                             let key = key.clone();
                             spawn(async move {
-                                match GrpcClient::new().restore_run(&project_id, &run_id).await {
-                                    Ok(response)
-                                        if matches!(
-                                            response.outcome(),
-                                            RestoreRunOutcome::Restored
-                                                | RestoreRunOutcome::AlreadyActive
-                                        ) =>
-                                    {
-                                        remove_trash_row_with_focus(
-                                            data,
-                                            press,
-                                            &project_id,
-                                            &run_id,
-                                        )
-                                        .await;
-                                        action_message.set("Run restored.".to_string());
-                                    }
-                                    Ok(response) if response.outcome() == RestoreRunOutcome::NotFound => {
-                                        remove_trash_row_with_focus(
-                                            data,
-                                            press,
-                                            &project_id,
-                                            &run_id,
-                                        )
-                                        .await;
-                                        action_message.set(restore_failure(response.outcome(), &response.error));
-                                    }
-                                    Ok(response) if response.outcome() == RestoreRunOutcome::Expired => {
-                                        data.write().mark_expired(&project_id, &run_id);
-                                        action_message.set(restore_failure(response.outcome(), &response.error));
-                                    }
-                                    Err(status) if crate::grpc::not_sent(&status) => {
-                                        action_message.set(format!("Couldn’t restore the run: {}.", status.message()));
-                                    }
-                                    result => {
-                                        let diagnostic = match &result {
-                                            Ok(response) => restore_failure(response.outcome(), &response.error),
-                                            Err(status) => format!(
-                                                "The Restore request did not return a result: {}",
-                                                status.message()
-                                            ),
-                                        };
-                                        action_message.set("Verifying the restore outcome…".to_string());
-                                        match lookup_trashed_runs(
-                                            &project_id,
-                                            std::slice::from_ref(&run_id),
-                                        )
-                                        .await
-                                        {
-                                            Ok(records) => {
-                                                if let Some(record) = records.into_iter().find(|record| {
-                                                    record_is(record, &project_id, &run_id)
-                                                }) {
-                                                    data.write().replace_record(
-                                                        record,
-                                                        &project_id,
-                                                        &run_id,
-                                                    );
-                                                    action_message.set(diagnostic);
-                                                } else {
-                                                    remove_trash_row_with_focus(
-                                                        data,
-                                                        press,
-                                                        &project_id,
-                                                        &run_id,
-                                                    )
-                                                    .await;
-                                                    action_message.set(
-                                                        "Run is no longer in Trash.".to_string(),
-                                                    );
-                                                }
-                                            }
-                                            Err(error) => action_message.set(format!(
-                                                "Couldn’t verify the restore outcome: {error}. Refresh Trash before retrying."
-                                            )),
-                                        }
-                                    }
-                                }
+                                let message = restore_run(data, action_message, project_id, run_id).await;
+                                action_message.set(message);
                                 request_refresh(refresh);
                                 restoring.write().remove(&key);
                             });
@@ -657,7 +566,7 @@ fn trash_row(
                 }
             }
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -676,17 +585,15 @@ mod tests {
     }
 
     #[test]
-    fn trash_row_keys_preserve_identity_boundaries() {
-        assert_ne!(run_key("a", "b\u{1f}c"), run_key("a\u{1f}b", "c"));
-        assert_eq!(run_key("project", "run"), run_key("project", "run"));
-    }
-
-    #[test]
     fn restore_outcomes_have_specific_terminal_messages() {
-        assert!(restore_failure(RestoreRunOutcome::Expired, "").contains("expired"));
-        assert!(restore_failure(RestoreRunOutcome::NotFound, "").contains("no longer"));
         assert_eq!(
-            restore_failure(RestoreRunOutcome::Error, "database busy"),
+            restore_message(RestoreRunOutcome::AlreadyActive, ""),
+            "Run restored."
+        );
+        assert!(restore_message(RestoreRunOutcome::Expired, "").contains("expired"));
+        assert!(restore_message(RestoreRunOutcome::NotFound, "").contains("no longer"));
+        assert_eq!(
+            restore_message(RestoreRunOutcome::Error, "database busy"),
             "database busy"
         );
     }

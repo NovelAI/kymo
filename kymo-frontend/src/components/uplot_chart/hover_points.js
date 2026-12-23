@@ -61,5 +61,18 @@
     return { left: Math.min(Math.max(left, 0), rect.width), top };
   }
 
-  window.__kymo_hp = { nullGaps, createHoverPointLookup, plotPosition };
+  // Drops the hover if `id` (by default the current source) is still the source: the source publishes an off-chart cursor first, so its hook hides the readouts and drops the hover highlight (a kept one holds, highlight.js).
+  function clearHover(id = window.__kymo_hoversrc) {
+    if (window.__kymo_hoversrc !== id) return;
+    window.__kymo_charts?.[id]?.setCursor({ left: -10, top: -10 }, true, true);
+    window.__kymo_hoversrc = null;
+  }
+
+  // A scroll that carries the hovered chart sends it no mousemove in Chromium or Firefox, so its readouts would stay where they were, over whatever scrolled under them: drop the hover. A scroll that leaves the chart in place (a log, the run list) keeps it.
+  document.addEventListener("scroll", (event) => {
+    const source = window.__kymo_hoversrc && document.getElementById(window.__kymo_hoversrc);
+    if (source && event.target.contains(source)) clearHover();
+  }, { capture: true, passive: true });
+
+  window.__kymo_hp = { nullGaps, createHoverPointLookup, plotPosition, clearHover };
 })();

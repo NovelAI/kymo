@@ -628,6 +628,11 @@ impl DisplayType {
 }
 
 impl RectConfig {
+    /// The sources this panel shows: those with a metric chosen. A new editor row (its picker still at "— Select metric —") is no source yet, so a metric really named "" isn't shown.
+    pub fn configured_bindings(&self) -> impl Iterator<Item = &MetricBinding> {
+        self.bindings.iter().filter(|b| !b.metric_name.is_empty())
+    }
+
     /// Whether this panel matches the navbar filter. `needle` is pre-trimmed and lowercased by the caller; empty matches everything. Substring-matches the label and each binding's full metric name, so `system/` selects those charts.
     pub fn matches_filter(&self, needle: &str) -> bool {
         needle.is_empty()
@@ -640,6 +645,14 @@ impl RectConfig {
 }
 
 impl LayoutConfig {
+    /// Every panel's sources, those with no metric chosen included.
+    pub fn bindings(&self) -> impl Iterator<Item = &MetricBinding> {
+        self.sections
+            .iter()
+            .flat_map(|section| &section.rects)
+            .flat_map(|rect| &rect.bindings)
+    }
+
     /// Auto-generate a layout from discovered metrics.
     /// All bindings use (Current, Selected, metric_name) so they adapt to context.
     pub fn auto_generate(metrics: &[MetricInfo]) -> Self {
@@ -1376,6 +1389,12 @@ mod filter_tests {
             display_type: DisplayType::Numeric,
             options: RectOptions::default(),
         }
+    }
+
+    #[test]
+    fn a_source_with_no_metric_chosen_is_not_configured() {
+        let rect = rect("", &["info/run_info", ""]);
+        assert!(rect.configured_bindings().eq(&rect.bindings[..1]));
     }
 
     #[test]

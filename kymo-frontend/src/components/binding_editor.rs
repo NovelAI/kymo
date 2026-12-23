@@ -9,6 +9,7 @@ use crate::components::options_editor::{
 use crate::components::options_panel::OptionsPanel;
 use crate::components::sidebar::{sidebar_needs_run_ordinals, sidebar_run_label};
 use crate::grpc::proto::{MetricInfo, RunInfo};
+use crate::state::app_state::CdnManifestClass;
 use crate::state::layout_config::{
     run_ref_ids, CdnDisplayMode, DisplayType, MetricBinding, ProjectRef, RectConfig, RectOptions,
     RunRef, XAxisMode,
@@ -211,14 +212,6 @@ fn required_kind(
     kinds.all(|kind| kind == first).then_some(first)
 }
 
-/// (gallery, metadata) panels; an unknown class keeps the gallery panel so an editor opened before the manifest loads can still set its mode.
-fn cdn_option_panels(cdn_class: Option<&str>) -> (bool, bool) {
-    (
-        matches!(cdn_class, None | Some("image_gallery")),
-        matches!(cdn_class, Some("metadata")),
-    )
-}
-
 /// `None` until the runs of `effective_project` have loaded.
 fn matching_project_runs<'a>(
     effective_project: &str,
@@ -267,16 +260,16 @@ pub fn BindingEditor(
     max_columns: u32,
 ) -> Element {
     let state = use_context::<crate::state::DashboardState>();
-    // The gallery's resolved CDN sub-type ("image_gallery", "metadata", "file_list" or "mixed"), None until its manifest loads, and the type the chart resolved to.
+    // What the gallery's manifests hold, None until they load, and the type the chart resolved to.
     let (cdn_class, display_type) = state.chart_facts(&rect);
     let display_type = display_type.unwrap_or(rect.display_type);
     let rect_id = rect.id.clone();
     let is_numeric = matches!(display_type, DisplayType::Numeric);
     let is_cdn = matches!(display_type, DisplayType::Cdn);
-    let (class_has_gallery_panel, class_has_metadata_panel) =
-        cdn_option_panels(cdn_class.as_deref());
-    let show_gallery_panel = is_cdn && class_has_gallery_panel;
-    let show_metadata_panel = is_cdn && class_has_metadata_panel;
+    // Until the class is known the gallery section shows, so an editor opened before the manifests load can still set its mode.
+    let show_gallery_panel =
+        is_cdn && matches!(cdn_class, None | Some(CdnManifestClass::ImageGallery));
+    let show_metadata_panel = is_cdn && cdn_class == Some(CdnManifestClass::Metadata);
     // The chart's options level as stored: its own patch over what it inherits from its section and the project. A draft field differing from what it inherits is a chart-level override, and is highlighted.
     let baseline = use_hook(|| state.rect_options_baseline(&rect_id));
     // The draft keeps the saved width: only the Width control clamps it to the section's columns, as rendering does.
@@ -557,15 +550,6 @@ pub fn BindingEditor(
 mod tests {
     use super::*;
     use crate::grpc::proto::metric_info::MetricType;
-
-    #[test]
-    fn mixed_cdn_sources_expose_only_the_source_editor() {
-        assert_eq!(cdn_option_panels(None), (true, false));
-        assert_eq!(cdn_option_panels(Some("image_gallery")), (true, false));
-        assert_eq!(cdn_option_panels(Some("file_list")), (false, false));
-        assert_eq!(cdn_option_panels(Some("metadata")), (false, true));
-        assert_eq!(cdn_option_panels(Some("mixed")), (false, false));
-    }
 
     #[test]
     fn retained_run_options_never_cross_project_changes() {

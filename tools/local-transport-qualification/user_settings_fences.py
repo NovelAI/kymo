@@ -319,11 +319,27 @@ def assert_run_color_repaints(page: Page) -> None:
         ) from error
 
 
+def icon_press_reaches_its_button(page: Page) -> None:
+    """A press on the theme button's icon, which the press swaps, lands on the button (kymo.css `.icon`), so the fences' Chromium and Firefox focus the button as they do any pressed button (WebKit, like Safari, focuses none; real Firefox on a Mac too, press_target.js)."""
+    theme = page.locator('.page-action[title^="Switch to"]')
+    title = theme.get_attribute("title")
+    assert theme.evaluate(
+        "theme => { const box = theme.getBoundingClientRect(); return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === theme; }"
+    ), "a press on the theme button lands on its icon"
+    theme.click()
+    expect(theme).not_to_have_attribute("title", title)
+    if page.context.browser.browser_type.name != "webkit":
+        expect(theme).to_be_focused()
+    theme.click()
+    expect(theme).to_have_attribute("title", title)
+
+
 def run_fences(page: Page, *, dashboard_path: str | None = None) -> None:
     parsed = urlsplit(page.url)
     origin = f"{parsed.scheme}://{parsed.netloc}/"
     reset(page)
     trigger = settings_trigger(page)
+    icon_press_reaches_its_button(page)
 
     # The keyboard opens the panel with focus inside it and nothing to revert.
     panel = open_settings(page, key="Enter")

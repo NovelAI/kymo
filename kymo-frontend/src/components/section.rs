@@ -6,6 +6,7 @@ use crate::components::icons::{
 };
 use crate::components::metric_rect::MetricRect;
 use crate::components::section_drag::SectionDrag;
+use crate::components::uplot_chart::use_clear_grid_hover;
 use crate::state::layout_config::{MetricBinding, ProjectRef, RectOptions, RunRef};
 use crate::state::{
     DashboardState, DisplayType, PanelTarget, RectConfig, SectionConfig, UserConfigState,
@@ -18,27 +19,33 @@ use crate::util::{
 
 /// Greedy row-pack: each rect consumes its `column_span` units of the current
 /// row; overflow wraps to the next row; `rows_per_page` rows = one page.
-/// Returns the global rect indices grouped per page (always at least one page).
+/// Returns where each page starts (always at least one page).
 /// `max_columns` is at least 1 (the caller clamps it).
-fn pack_into_pages(rects: &[RectConfig], max_columns: u32, rows_per_page: u32) -> Vec<Vec<usize>> {
-    let mut pages: Vec<Vec<usize>> = vec![Vec::new()];
+fn pack_into_pages(
+    spans: impl IntoIterator<Item = u32>,
+    max_columns: u32,
+    rows_per_page: u32,
+) -> Vec<usize> {
+    let mut starts = vec![0];
+    if rows_per_page == 0 {
+        return starts;
+    }
     let mut units_in_row: u32 = 0;
     let mut rows_in_page: u32 = 0;
 
-    for (i, rect) in rects.iter().enumerate() {
-        let span = rect.options.column_span.clamp(1, max_columns);
+    for (i, span) in spans.into_iter().enumerate() {
+        let span = span.clamp(1, max_columns);
         if units_in_row + span > max_columns {
             units_in_row = 0;
             rows_in_page += 1;
-            if rows_per_page > 0 && rows_in_page >= rows_per_page {
-                pages.push(Vec::new());
+            if rows_in_page == rows_per_page {
+                starts.push(i);
                 rows_in_page = 0;
             }
         }
-        pages.last_mut().unwrap().push(i);
         units_in_row += span;
     }
-    pages
+    starts
 }
 
 /// Parse the pager's one-based display value into the zero-based index used
@@ -82,18 +89,18 @@ pub fn Section(
         }
     });
 
-    let display_rects: Vec<RectConfig> = config
+    let display_rects: Vec<&RectConfig> = config
         .rects
         .iter()
         .filter(|r| r.matches_filter(&filter))
-        .cloned()
         .collect();
     let sections_visible = use_context::<UserConfigState>().sections_visible();
     let collapsed = config.is_collapsed(sections_visible);
 
     let max_columns = config.max_columns.max(1);
-    let pages = pack_into_pages(&display_rects, max_columns, config.rows_per_page);
-    let total_pages = pages.len();
+    let spans = display_rects.iter().map(|rect| rect.options.column_span);
+    let starts = pack_into_pages(spans, max_columns, config.rows_per_page);
+    let total_pages = starts.len();
     // Clamp the page signal so config changes (rows_per_page, max_columns,
     // rect deletions) can't leave us pointing past the end.
     let page = (*current_page.read()).min(total_pages - 1);
@@ -108,6 +115,17 @@ pub fn Section(
             page.saturating_add_signed(by).min(total_pages - 1),
         );
     };
+    let end = starts.get(page + 1).copied().unwrap_or(display_rects.len());
+    let shown = &display_rects[starts[page]..end];
+    // What places this section's panels, and the charts below them. Its columns and chart height count too: a panel that isn't a chart has no resize observer (create.js).
+    let layout = (!collapsed).then(|| {
+        let panels: Vec<_> = shown
+            .iter()
+            .map(|rect| (rect.id.clone(), rect.options.column_span))
+            .collect();
+        (max_columns, config.chart_height, panels)
+    });
+    use_clear_grid_hover(layout);
 
     // Every panel's content sizes itself by the section's chart height (kymo.css), so a height change changes no panel props.
     let grid_style = format!(
@@ -277,7 +295,7 @@ pub fn Section(
                     }
                     span { class: "section-count", "{display_rects.len()}" }
                 } else {
-                    // The toggle's keyboard face, with no handler of its own: a press bubbles to the bar's mousedown, and Enter or Space on it reaches the same handler through KB_ACTIVATE_JS (main.rs).
+                    // The toggle's keyboard face, with no handler of its own: a press bubbles to the bar's mousedown, and Enter or Space on it reaches the same handler through util/kb_activate.js.
                     button {
                         r#type: "button",
                         class: "section-toggle",
@@ -401,18 +419,12 @@ pub fn Section(
                             }
                         }
                     }
-                    for i in pages[page].iter().copied() {
-                        {
-                            let rect = &display_rects[i];
-                            let span = rect.options.column_span.clamp(1, max_columns);
-                            let span_style = format!("grid-column: span {};", span);
-                            rsx! {
-                                div {
-                                    key: "{rect.id}",
-                                    style: "{span_style}",
-                                    MetricRect { config: rect.clone() }
-                                }
-                            }
+                    for &rect in shown {
+                        // The keyed div stays the loop body's root, so filtering keeps the plots that stay.
+                        div {
+                            key: "{rect.id}",
+                            style: "grid-column: span {rect.options.column_span.clamp(1, max_columns)};",
+                            MetricRect { config: rect.clone() }
                         }
                     }
                 }
@@ -424,7 +436,18 @@ pub fn Section(
 
 #[cfg(test)]
 mod tests {
-    use super::page_index_from_input;
+    use super::{pack_into_pages, page_index_from_input};
+
+    #[test]
+    fn packing_wraps_rows_into_pages() {
+        // A row wraps when the next span would overflow it, and rows_per_page rows make a page.
+        assert_eq!(pack_into_pages([2, 2, 2, 2, 2], 4, 2), [0, 4]);
+        // A span clamps to max_columns.
+        assert_eq!(pack_into_pages([9, 1], 4, 1), [0, 1]);
+        // rows_per_page 0 keeps one page, and no rects give one empty page.
+        assert_eq!(pack_into_pages([4, 4, 4], 4, 0), [0]);
+        assert_eq!(pack_into_pages([], 4, 2), [0]);
+    }
 
     #[test]
     fn page_input_is_one_based_and_clamped() {

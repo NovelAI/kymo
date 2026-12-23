@@ -8,7 +8,7 @@ use js_sys::{Array, Float64Array, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 
 use crate::grpc::chart_delta::DenseChart;
-use crate::state::UserConfigState;
+use crate::state::{DashboardState, UserConfigState};
 use crate::util::set_if_changed;
 use create_js::{build_create_js, esc_js, ChartJsConfig};
 
@@ -105,6 +105,21 @@ fn push_data_to_js(id: &str, x: &[f64], series: &[Vec<f64>], step_open: bool) {
     let _ = Reflect::set(&data_store, &JsValue::from_str(id), &data_array);
 }
 
+/// Drops the hover, as the hovered chart's mouseleave does: its readout and its peers' hide until the pointer moves again.
+pub fn clear_hover() {
+    let _ = js_sys::eval("window.__kymo_hp.clearHover()");
+}
+
+/// Drops the hover when `layout`, which places charts in the grid, changes: a chart it moves without resizing would leave its readout behind (create.js). A maximized chart's hover stays, since the grid under it moves nothing in it.
+pub fn use_clear_grid_hover<T: Clone + PartialEq + 'static>(layout: T) {
+    let maximized = use_context::<DashboardState>().maximized;
+    use_effect(use_reactive((&layout,), move |_| {
+        if maximized.peek().is_none() {
+            clear_hover();
+        }
+    }));
+}
+
 fn destroy_js(id: &str) -> String {
     let id = esc_js(id);
     format!(
@@ -114,13 +129,12 @@ if(window.__kymo_ro&&window.__kymo_ro['{id}']){{
   delete window.__kymo_ro['{id}'];
 }}
 if(window.__kymo_zg&&window.__kymo_zg.srcId==='{id}')window.__kymo_zg.cancel();
+// An unmounting hover source gets no mouseleave, so drop its hover here.
+window.__kymo_hp.clearHover('{id}');
 if(window.__kymo_charts&&window.__kymo_charts['{id}']){{
-  // An unmounting hover source gets no mouseleave: clear its cursor through the normal path so synced readouts and the highlight go with it.
-  if(window.__kymo_hoversrc==='{id}')window.__kymo_charts['{id}'].setCursor({{left:-10,top:-10}},true,true);
   window.__kymo_charts['{id}'].destroy();
   delete window.__kymo_charts['{id}'];
 }}
-if(window.__kymo_hoversrc==='{id}')window.__kymo_hoversrc=null;
 document.getElementById('{id}-tip')?.remove();
 if(window.__kymo_data) delete window.__kymo_data['{id}'];
 }})();"#,
@@ -558,7 +572,7 @@ mod tests {
         assert!(destroy.contains("window.__kymo_zg.cancel()"));
         // An unmounting hover source publishes its clear before destroy, so synced readouts don't outlive it.
         assert!(destroy.contains(
-            "if(window.__kymo_hoversrc==='__KYMO_ID__')window.__kymo_charts['__KYMO_ID__'].setCursor({left:-10,top:-10},true,true);\n  window.__kymo_charts['__KYMO_ID__'].destroy();"
+            "window.__kymo_hp.clearHover('__KYMO_ID__');\nif(window.__kymo_charts&&window.__kymo_charts['__KYMO_ID__']){\n  window.__kymo_charts['__KYMO_ID__'].destroy();"
         ));
     }
 

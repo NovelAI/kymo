@@ -3,7 +3,7 @@ mod viewport;
 
 use memory::{
     remember_panel, remember_scroll, remembered_panel, remembered_scroll, text_log_key,
-    text_run_key, text_scroll_key, TextPanelState,
+    text_scroll_key, TextPanelState,
 };
 use viewport::{
     observe_height, MeasuredViewport, ScrollAnchor, ScrollViewport, VirtualWindow,
@@ -20,7 +20,7 @@ use crate::state::app_state::find_run;
 use crate::state::visibility::{self, Zone};
 use crate::state::{stamp_covers, DashboardState, UserConfigState};
 use crate::util::resize_observer::ElementResizeObserver;
-use crate::util::{is_app_escape, primary, set_if_changed};
+use crate::util::{is_app_escape, primary, run_key, set_if_changed};
 
 /// A line's time since the stream's first line, for its tooltip: captured output is stepped by its timestamp in ms.
 fn format_elapsed(step: i64, first_step: i64) -> String {
@@ -165,7 +165,7 @@ pub fn TextStreamViewer(
     let tab_labels = text_run_labels(&runs, &display_runs);
     let run_keys = runs
         .iter()
-        .map(|run| text_run_key(&run.project_id, &run.run_id))
+        .map(|run| run_key(&run.project_id, &run.run_id))
         .collect::<Vec<_>>();
     // Until a tab is clicked, the first run shown counts as chosen, so a newer run sorting first cannot take the panel over.
     let first_key = run_keys.first().cloned();
@@ -189,17 +189,13 @@ pub fn TextStreamViewer(
         )
     });
     // Dioxus keeps tab nodes only when the keyed button is the loop body's root.
-    let tabs = runs
-        .iter()
-        .zip(tab_labels.iter().cloned())
-        .zip(run_keys)
-        .enumerate()
-        .map(|(index, ((run, (text, full)), run_key))| {
+    let tabs = runs.iter().zip(&tab_labels).zip(run_keys).enumerate().map(
+        |(index, ((run, (text, full)), run_key))| {
             let ordinal = find_run(&display_runs, &run.run_id).map_or(0, |info| info.ordinal);
             let color = run_color(&run.run_id, ordinal);
             (run_key, color, text, full, index == active)
-        })
-        .collect::<Vec<_>>();
+        },
+    );
     let count_label = line_count
         .read()
         .as_ref()
@@ -281,22 +277,17 @@ pub fn TextStreamViewer(
             }
 
             if let (Some(run), Some(log_key)) = (runs.get(active), active_log) {
-                {
-                    let live = find_run(&display_runs, &run.run_id).is_some_and(crate::state::app_state::is_live);
-                    rsx! {
-                        VirtualTextLog {
-                            key: "{log_key}",
-                            source: run.clone(),
-                            display_name: tab_labels[active].1.clone(),
-                            live,
-                            search: committed_search.clone(),
-                            search_revision,
-                            zone,
-                            scroll_key: text_scroll_key(&persist_key, &log_key),
-                            log_key: log_key.clone(),
-                            line_count,
-                        }
-                    }
+                VirtualTextLog {
+                    key: "{log_key}",
+                    source: run.clone(),
+                    display_name: tab_labels[active].1.clone(),
+                    live: find_run(&display_runs, &run.run_id).is_some_and(crate::state::app_state::is_live),
+                    search: committed_search.clone(),
+                    search_revision,
+                    zone,
+                    scroll_key: text_scroll_key(&persist_key, &log_key),
+                    log_key: log_key.clone(),
+                    line_count,
                 }
             }
         }
@@ -531,33 +522,30 @@ fn VirtualTextLog(
                             .total_lines
                             .saturating_sub(rendered_end)
                             .saturating_mul(u64::from(line_height_px));
+                        // Key each line by its index, its row in the log, not its row in the window: a response can skip indices past a chunk that vanished mid-query.
+                        // A response can also repeat an index while a chunk's replacement races it (kymo-server/src/clickhouse.rs), so the key adds the line's ordinal among those carrying it. Limit: a selection on a repeated line can then move to another line or collapse, and isn't restored when the repeat heals.
+                        let mut repeats = std::collections::HashMap::<u64, u32>::new();
+                        let lines = value.lines.iter().map(|line| {
+                            let repeat = repeats.entry(line.line_index).or_default();
+                            *repeat += 1;
+                            (line, *repeat, hash_color(&line.metric_name))
+                        });
                         rsx! {
                             div { class: "text-stream-spacer", style: "height: {top_height}px;" }
-                            for line in &value.lines {
-                                {
-                                    let color = hash_color(&line.metric_name);
-                                    let source_label = metric_label(&source.metric_names, &line.metric_name);
-                                    let tooltip = format_elapsed(line.step, value.first_step);
-                                    let line_key = format!(
-                                        "{}:{}:{}",
-                                        line.metric_name, line.step, line.line_index
-                                    );
-                                    rsx! {
-                                        div {
-                                            key: "{line_key}",
-                                            class: "text-stream-line",
-                                            style: "background: {color}22;",
-                                            title: "{tooltip}",
-                                            if let Some(label) = source_label {
-                                                span {
-                                                    class: "text-stream-metric-label",
-                                                    style: "color: {color};",
-                                                    "[{label}]"
-                                                }
-                                            }
-                                            "{line.text}"
+                            for (line, repeat, color) in lines {
+                                div {
+                                    key: "{line.line_index}:{repeat}",
+                                    class: "text-stream-line",
+                                    style: "background: {color}22;",
+                                    title: "{format_elapsed(line.step, value.first_step)}",
+                                    if let Some(label) = metric_label(&source.metric_names, &line.metric_name) {
+                                        span {
+                                            class: "text-stream-metric-label",
+                                            style: "color: {color};",
+                                            "[{label}]"
                                         }
                                     }
+                                    "{line.text}"
                                 }
                             }
                             div { class: "text-stream-spacer", style: "height: {bottom_height}px;" }

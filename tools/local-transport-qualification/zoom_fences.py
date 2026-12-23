@@ -7,7 +7,6 @@ bounded and open-ended refetches and shared single-click reset against
 
 import argparse
 import math
-import re
 import struct
 import sys
 import time
@@ -16,9 +15,10 @@ from contextlib import contextmanager
 from typing import Any
 
 from kymo._generated import kymo_pb2 as pb
-from playwright.sync_api import Page, TimeoutError, sync_playwright
+from playwright.sync_api import Locator, Page, TimeoutError, sync_playwright
 
 from fences_common import (
+    RPC_SOCKET,
     drag_chart_height,
     encode_response,
     fitted_box,
@@ -56,14 +56,16 @@ def single_click_enabled(page: Page) -> Iterator[None]:
         clear_events(page)
 
 
+def titled(page: Page, title: str) -> Locator:
+    return page.locator(f".metric-rect:has(.rect-title-pop:text-is('{title}'))")
+
+
 def chart_id(page: Page, title: str) -> str:
-    candidate = page.locator(".metric-rect").filter(has_text=title)
+    candidate = titled(page, title)
     if candidate.count() != 1:
         raise AssertionError(
             f"expected one chart titled {title!r}, found {candidate.count()}"
         )
-    if candidate.locator(".rect-title-pop").inner_text().strip() != title:
-        raise AssertionError(f"chart title selector was not exact for {title!r}")
     identifier = candidate.locator(".chart-container").get_attribute("id")
     if identifier is None:
         raise AssertionError(f"chart {title!r} has no container id")
@@ -1221,17 +1223,12 @@ def missing_chart_returns_at_an_unchanged_reply(page: Page) -> None:
     def answered() -> bool:
         return all(done for sent in polls.values() for _, done in sent)
 
-    tab.route_web_socket(
-        re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)"), connect
-    )
+    tab.route_web_socket(RPC_SOCKET, connect)
     try:
         started = time.monotonic()
         tab.goto(page.url, wait_until="domcontentloaded")
         for title in polls:
-            tab.wait_for_selector(
-                f".metric-rect:has(.rect-title-pop:text-is('{title}')) .u-over",
-                timeout=30_000,
-            )
+            titled(tab, title).locator(".u-over").wait_for(timeout=30_000)
         source, peer = chart_id(tab, SOURCE_TITLE), chart_id(tab, PEER_TITLE)
         # Quiet: every query answered, and none sent for a second.
         sent = -1
@@ -1288,6 +1285,92 @@ def missing_chart_returns_at_an_unchanged_reply(page: Page) -> None:
         tab.close()
 
 
+def filtering_keeps_charts(page: Page) -> None:
+    """A section keys its charts, so the panel filter hiding a chart and showing it again keeps the charts after it, plots and all, instead of rebuilding each of them."""
+    source = titled(page, SOURCE_TITLE)
+    after = (PEER_TITLE, SPARSE_TITLE)
+
+    # A plot is built into its chart's element, so a title still over the same plot node is a chart kept.
+    def plot(title: str):
+        return titled(page, title).locator(".uplot")
+
+    titles = page.locator(".rect-title-pop").all_inner_texts()
+    assert titles.index(SOURCE_TITLE) < min(map(titles.index, after)), titles
+    originals = {title: plot(title).element_handle() for title in after}
+
+    def kept(title: str) -> bool:
+        return plot(title).evaluate("(now, old) => now === old", originals[title])
+
+    panel_filter = page.get_by_placeholder("Filter panels", exact=True)
+    # Of the section's four charts, "p" keeps only the peer and the sparse one.
+    panel_filter.fill("p")
+    source.wait_for(state="detached")
+    for title in after:
+        assert kept(title), f"hiding the source chart rebuilt {title}"
+    panel_filter.fill("")
+    source.locator(".u-over").wait_for()
+    for title in after:
+        assert kept(title), f"showing the source chart again rebuilt {title}"
+
+
+def layout_changes_drop_moved_readouts(page: Page) -> None:
+    """Every change that moves charts under a resting pointer drops the hover, so a synced chart the change moved shows no readout where it was, over whatever took its place. Each change comes from the keyboard or the wheel with the pointer on the source chart, which none of them moves: Chromium sends a chart moved from under the pointer a mouseleave, which drops the hover by itself."""
+    readouts = page.locator(".kymo-tip").filter(visible=True)
+    plot = titled(page, SOURCE_TITLE).locator(".u-over")
+
+    def drops_readouts(change) -> None:
+        # Hover once the last resize and scroll have landed: each drops the hover a frame later.
+        settle(page)
+        plot.hover()
+        # The source's readout and a synced one.
+        readouts.nth(1).wait_for()
+        change()
+        readouts.first.wait_for(state="hidden")
+
+    # A scrolled page would move the charts under the pointer as a change shortens it, and WebKit's classic scrollbar, going when the page fits, would resize every chart, so a step would meet the resize observer instead of its own trigger.
+    page.locator(".main-content").evaluate("main => { main.scrollTop = 0; }")
+    page.add_style_tag(content=".main-content { overflow-y: scroll; }")
+    panel_filter = page.get_by_placeholder("Filter panels", exact=True)
+    panel_filter.focus()
+    # "m" hides only run_info, so its section goes; Backspace brings it back.
+    drops_readouts(lambda: page.keyboard.type("m"))
+    drops_readouts(lambda: page.keyboard.press("Backspace"))
+    page.keyboard.type("m")
+    # "s" for "m" keeps the sections but hides the peer (and the gutter chart), so the sparse chart takes the peer's place.
+    panel_filter.select_text()
+    drops_readouts(lambda: page.keyboard.type("s"))
+    panel_filter.fill("")
+    titled(page, PEER_TITLE).locator(".u-over").wait_for()
+    # Three columns instead of four wrap the gutter chart onto a second row; closing the docked panel widens every chart.
+    page.locator(".section").first.get_by_title("Configure section").click()
+    columns = page.get_by_role("spinbutton", name="Columns", exact=True)
+    columns.focus()
+    drops_readouts(lambda: columns.press("ArrowDown"))
+    columns.press("ArrowUp")
+    drops_readouts(lambda: page.keyboard.press("Escape"))
+    columns.wait_for(state="detached")
+    # Renaming info as typed re-sorts it below the system section, which moves up, as it does when info collapses.
+    info = page.locator('.section[data-section-id="info"]')
+    info.get_by_title("Configure section").click()
+    name = page.get_by_role("textbox", name="Name", exact=True)
+    name.focus()
+    drops_readouts(lambda: name.press("z"))
+    name.press("Backspace")
+    # Info holds no chart, so no resize observer sees its layout change (one column to two): the section drops the hover itself.
+    columns.focus()
+    drops_readouts(lambda: columns.press("ArrowUp"))
+    columns.press("ArrowDown")
+    page.keyboard.press("Escape")
+    name.wait_for(state="detached")
+    toggle = info.locator(".section-toggle")
+    toggle.focus()
+    drops_readouts(lambda: toggle.press("Enter"))
+    toggle.press("Enter")
+    # A wheel scroll that leaves the pointer on the source; WebKit moves the hover with the page itself.
+    if page.context.browser.browser_type.name != "webkit":
+        drops_readouts(lambda: page.mouse.wheel(0, 60))
+
+
 def run_fences(page: Page) -> None:
     page_errors = []
 
@@ -1297,10 +1380,7 @@ def run_fences(page: Page) -> None:
     page.on("pageerror", record_page_error)
     try:
         for title in (SOURCE_TITLE, PEER_TITLE, SPARSE_TITLE, GUTTER_TITLE):
-            page.wait_for_selector(
-                f".metric-rect:has(.rect-title-pop:text-is('{title}')) .u-over",
-                timeout=30_000,
-            )
+            titled(page, title).locator(".u-over").wait_for(timeout=30_000)
 
         set_single_click_unzoom(page, False)
         install_event_capture(page)
@@ -1333,15 +1413,14 @@ def run_fences(page: Page) -> None:
         if system.locator(".section-grid").count() == 0:
             system.locator(".section-name").click()
         for title in (CLIENT_SOURCE_TITLE, CLIENT_PEER_TITLE):
-            page.wait_for_selector(
-                f".metric-rect:has(.rect-title-pop:text-is('{title}')) .u-over",
-                timeout=30_000,
-            )
+            titled(page, title).locator(".u-over").wait_for(timeout=30_000)
         client_source = chart_snapshot(page, chart_id(page, CLIENT_SOURCE_TITLE))
         client_peer = chart_snapshot(page, chart_id(page, CLIENT_PEER_TITLE))
         client_zoom_fences(page, client_source, client_peer)
         settle(page)
         missing_chart_returns_at_an_unchanged_reply(page)
+        filtering_keeps_charts(page)
+        layout_changes_drop_moved_readouts(page)
         if page_errors:
             raise AssertionError("uncaught browser errors")
     finally:

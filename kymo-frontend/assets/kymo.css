@@ -82,7 +82,8 @@ h1 { font-size: var(--font-size-24); }
 :where(.run-marker, .run-menu-color-swatch, .color-swatch) { forced-color-adjust: none; }
 @media (forced-colors: active) {
     input[type="checkbox"]:not(.run-marker) { appearance: auto; }
-    button[aria-disabled="true"] { color: GrayText; }
+    /* As the browser colors a disabled button, over Trash's own color. */
+    button[aria-disabled="true"] { color: GrayText !important; }
     :is(.run-marker, .color-swatch):focus-visible { outline-color: CanvasText; }
 }
 
@@ -773,7 +774,7 @@ input::placeholder { color: var(--text-placeholder); }
     border: 1px solid var(--bg3);
     background: var(--bg0);
 }
-.trash-section .btn:enabled:hover {
+.trash-section .btn:not([aria-disabled="true"]):hover {
     border-color: var(--text-headings);
     background: var(--bg2);
 }
@@ -788,7 +789,7 @@ input::placeholder { color: var(--text-placeholder); }
     visibility: hidden;
 }
 /* Not the dimmer color of other disabled buttons: these labels say what is going on ("Restoring…"). */
-.trash-section .btn:disabled { color: var(--text-disabled); }
+.trash-section .btn[aria-disabled="true"] { color: var(--text-disabled); }
 .trash-load-more {
     display: flex;
     flex-wrap: wrap;
@@ -1300,7 +1301,7 @@ input::placeholder { color: var(--text-placeholder); }
 }
 
 .btn-ghost { color: var(--text-disabled); }
-.btn-ghost:enabled:hover { color: var(--text-main); }
+.btn-ghost:not(:disabled, [aria-disabled="true"]):hover { color: var(--text-main); }
 
 .btn-primary {
     background: var(--text-headings);
@@ -2189,6 +2190,8 @@ input::placeholder { color: var(--text-placeholder); }
     height: 1em;
     vertical-align: -0.125em;
     overflow: visible;
+    /* Presses land on the host, so a press that swaps the icon can't remove its own target: docs/icon-buttons.md. */
+    pointer-events: none;
 }
 .text-disabled { color: var(--text-disabled); }
 

@@ -78,11 +78,6 @@ class CreationFixture(Fixture):
                 run_versions={ref.run_id: 1 for ref in request.y_series},
             )
             socket.send(encode_response(identifier, response.SerializeToString()))
-        # A new panel starts numeric while its chosen metric's type is discovered.
-        elif path == "/kymo.Kymo/QueryChart":
-            socket.send(
-                encode_response(identifier, pb.ChartResponse().SerializeToString())
-            )
         # A run page asks for its run.
         elif path == "/kymo.Kymo/GetRun":
             run = pb.GetRunRequest.FromString(payload).run_id
@@ -659,8 +654,12 @@ def checks(page, url):
         ("   ", "Enter", "New Section"),
         ("Blur saves", "blur", "Blur saves"),
     ):
-        add_section.press("Enter")
+        add_section.focus()
+        page.keyboard.down("Enter")
         expect(name).to_be_focused()
+        # Held, it repeats in the field, which it leaves open.
+        page.keyboard.down("Enter")
+        page.keyboard.up("Enter")
         new = named_section(page, name)
         name.fill(value)
         name.dispatch_event(

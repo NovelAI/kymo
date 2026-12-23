@@ -9,7 +9,7 @@ use crate::components::icons::{CloseIcon, GearIcon, MaximizeIcon, SpinnerIcon, T
 use crate::components::text_stream::TextStreamViewer;
 use crate::grpc::proto::{CdnSeries, RunStatus, SeriesRef};
 use crate::route::focus_chart;
-use crate::state::app_state::set_chart_facts;
+use crate::state::app_state::{set_chart_facts, CdnManifestClass};
 use crate::state::chart_sync::ChartCacheEntry;
 use crate::state::layout_config::{CdnDisplayMode, MetricBinding, RectOptions, RunRef};
 use crate::state::panel_cache::{panel_key, Store};
@@ -93,13 +93,10 @@ fn cdn_cache_hit(
         })
 }
 
-/// Whether two lists of refs name the same metrics, whatever runs they bind. A chart or gallery answer for other metrics (a retargeted source) is no answer for the panel's refs, which show "Loading..." until theirs lands; one for other runs of the same metrics (a run toggle, the max_runs slide) keeps showing meanwhile. A source with no metric chosen names nothing.
+/// Whether two lists of refs name the same metrics, whatever runs they bind. A chart or gallery answer for other metrics (a retargeted source) is no answer for the panel's refs, which show "Loading..." until theirs lands; one for other runs of the same metrics (a run toggle, the max_runs slide) keeps showing meanwhile.
 fn same_metric_names(answered: &[SeriesRef], current: &[SeriesRef]) -> bool {
     fn names(refs: &[SeriesRef]) -> std::collections::HashSet<&str> {
-        refs.iter()
-            .map(|r| r.metric_name.as_str())
-            .filter(|name| !name.is_empty())
-            .collect()
+        refs.iter().map(|r| r.metric_name.as_str()).collect()
     }
     names(answered) == names(current)
 }
@@ -152,11 +149,17 @@ fn evict_panel_caches(cache_key: &str) {
     TYPE_CACHE.with(|c| c.borrow_mut().remove(cache_key));
 }
 
+/// A CDN source's identity, unique within a panel (`resolve_capped_bindings` drops repeated sources). Its `Debug` spelling is the Dioxus key of what the source renders.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct CdnSourceId {
+    pub project_id: String,
+    pub run_id: String,
+    pub metric_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CdnRunData {
-    pub project_id: String,
-    pub run_id: String, // UUID, for localStorage color override key
-    pub metric_name: String,
+    pub id: CdnSourceId,
     pub label: String, // display text (e.g. "my-run" or "my-run/loss_img")
     pub color: String, // hex color resolved by the caller
     pub keys: Vec<(i64, String)>,
@@ -192,9 +195,11 @@ fn decorate_cdn_series(
                 (label, color)
             };
             CdnRunData {
-                project_id: series.project_id,
-                run_id: series.run_id,
-                metric_name: series.metric_name,
+                id: CdnSourceId {
+                    project_id: series.project_id,
+                    run_id: series.run_id,
+                    metric_name: series.metric_name,
+                },
                 label,
                 color,
                 keys: series
@@ -293,12 +298,8 @@ fn MetricRectBody(
     // use_version_bridge).
     let loading = use_signal(|| false);
 
-    // Sub-type of a CDN metric, learned from the manifest's `class` field as
-    // the gallery resolves. None until known; "image_gallery", "metadata",
-    // or "file_list" once a manifest has been parsed. Reported in the chart
-    // facts so the chart panel shows only modes that apply (e.g. hides Image
-    // Gallery mode for metadata trees).
-    let cdn_class = use_signal(|| Option::<String>::None);
+    // What the gallery's manifests hold, None until they load. Reported in the chart facts, so the chart panel shows only the sections that apply (no Image Gallery for metadata).
+    let cdn_class = use_signal(|| Option::<CdnManifestClass>::None);
     let resolved_display_type = use_signal(|| Option::<DisplayType>::None);
 
     let display_title = rect_title(&config);
@@ -312,7 +313,7 @@ fn MetricRectBody(
             set_chart_facts(
                 state.reported_chart_facts,
                 &config,
-                cdn_class.read().clone(),
+                *cdn_class.read(),
                 *resolved_display_type.read(),
             );
         }
@@ -440,7 +441,7 @@ fn MetricRectBody(
                                     state.open_options_panel(PanelTarget::Chart, trigger_id.clone());
                                     if !is_maximized {
                                         // Configure edits beside the maximized chart: maximize a grid chart, handing the maximized copy what this one already knows so the editor opens on the right sections.
-                                        set_chart_facts(state.handed_over_chart_facts, &rect, cdn_class.peek().clone(), *resolved_display_type.peek());
+                                        set_chart_facts(state.handed_over_chart_facts, &rect, *cdn_class.peek(), *resolved_display_type.peek());
                                         focus_chart(Some(rect.id.clone()));
                                     }
                                 }
@@ -478,7 +479,7 @@ fn MetricRectBody(
 
             AutoContent {
                 rect_id: config.id.clone(),
-                bindings: config.bindings.clone(),
+                bindings: config.configured_bindings().cloned().collect::<Vec<_>>(),
                 display_type_hint: config.display_type,
                 options: config.options.clone(),
                 loading: loading,
@@ -537,15 +538,12 @@ fn MetricRectBody(
     }
 }
 
-/// Whether a panel detects its type instead of taking the discovery hint: a metric other than the one it is named for (`rect_id`), which several names always include, or specific runs, so a legacy saved override can be reconstructed after its discovery metric vanishes without guessing its type. A source with no metric chosen (the editor's "— Select metric —") names nothing, so it is skipped: adding one keeps the panel on its renderer.
+/// Whether a panel detects its type instead of taking the discovery hint: a metric other than the one it is named for (`rect_id`), which several names always include, or specific runs, so a legacy saved override can be reconstructed after its discovery metric vanishes without guessing its type.
 fn needs_metric_type_check(rect_id: &str, bindings: &[MetricBinding]) -> bool {
-    bindings
-        .iter()
-        .filter(|binding| !binding.metric_name.is_empty())
-        .any(|binding| {
-            binding.metric_name != rect_id
-                || matches!(&binding.runs, RunRef::Specific(run_ids) if !run_ids.is_empty())
-        })
+    bindings.iter().any(|binding| {
+        binding.metric_name != rect_id
+            || matches!(&binding.runs, RunRef::Specific(run_ids) if !run_ids.is_empty())
+    })
 }
 
 /// What a panel's sources detect from their runs' registries.
@@ -600,13 +598,14 @@ fn merged_types(
 #[component]
 fn AutoContent(
     rect_id: String,
+    /// The panel's [`RectConfig::configured_bindings`].
     bindings: ReadSignal<Vec<MetricBinding>>,
     display_type_hint: ReadSignal<DisplayType>,
     options: ReadSignal<RectOptions>,
     loading: Signal<bool>,
     /// CDN sub-type bubbled up from the manifest renderer. Numeric and text
     /// paths leave it None.
-    cdn_class: Signal<Option<String>>,
+    cdn_class: Signal<Option<CdnManifestClass>>,
     /// Viewport zone from the slot (see MetricRect) — the leaves gate
     /// fetching (and, for charts, rendering) on it.
     zone: Signal<Zone>,
@@ -777,10 +776,15 @@ fn AutoContent(
         crate::state::heal_loading(loading);
         return rsx! { div { class: "rect-loading", "Loading..." } };
     }
-    // A ready panel with no refs has no runs to show: knowledge, not a wait. No leaf mounts.
+    // A ready panel with no refs has no metric or no runs to show: knowledge, not a wait. No leaf mounts.
     if refs.read().is_empty() {
         crate::state::heal_loading(loading);
-        return rsx! { div { class: "rect-empty", "No runs shown" } };
+        let missing = if bindings.read().is_empty() {
+            "No metric chosen"
+        } else {
+            "No runs shown"
+        };
+        return rsx! { div { class: "rect-empty", "{missing}" } };
     }
 
     let read = detected_types.read();
@@ -836,7 +840,7 @@ fn CdnContent(
     refs: Memo<Rc<Vec<SeriesRef>>>,
     cdn_display_mode: CdnDisplayMode,
     mut loading: Signal<bool>,
-    cdn_class: Signal<Option<String>>,
+    cdn_class: Signal<Option<CdnManifestClass>>,
     metadata_diff_only: bool,
     zone: Signal<Zone>,
     cache_key: String,
@@ -1086,10 +1090,7 @@ mod tests {
             "loss",
             &[binding(RunRef::Specific(vec![]), "loss")]
         ));
-        assert!(!needs_metric_type_check(
-            "new-panel-id",
-            &[binding(RunRef::Selected, "")]
-        ));
+        assert!(!needs_metric_type_check("new-panel-id", &[]));
         assert!(needs_metric_type_check(
             "loss",
             &[binding(RunRef::Selected, "logs/std_out")]
@@ -1106,22 +1107,6 @@ mod tests {
             "loss",
             &[
                 binding(RunRef::Selected, "loss"),
-                binding(RunRef::Selected, "accuracy"),
-            ]
-        ));
-        // A source with no metric chosen names nothing, whatever its runs.
-        assert!(!needs_metric_type_check(
-            "loss",
-            &[
-                binding(RunRef::Selected, "loss"),
-                binding(RunRef::Selected, ""),
-                binding(RunRef::Specific(vec!["run".to_string()]), ""),
-            ]
-        ));
-        assert!(needs_metric_type_check(
-            "loss",
-            &[
-                binding(RunRef::Selected, ""),
                 binding(RunRef::Selected, "accuracy"),
             ]
         ));
@@ -1262,14 +1247,14 @@ mod tests {
         ));
     }
 
-    /// An answer serves the refs while it names the same metrics, whatever runs, order or repeats, or sources with no metric: a run toggle keeps it, a retarget doesn't.
+    /// An answer serves the refs while it names the same metrics, whatever runs, order or repeats: a run toggle keeps it, a retarget doesn't.
     #[test]
     fn an_answer_serves_refs_naming_the_same_metrics() {
         use super::same_metric_names;
         let answered = [source("a", "m"), source("b", "m"), source("a", "n")];
         assert!(same_metric_names(
             &answered,
-            &[source("c", "n"), source("c", "m"), source("c", "")]
+            &[source("c", "n"), source("c", "m")]
         ));
         assert!(!same_metric_names(
             &answered,

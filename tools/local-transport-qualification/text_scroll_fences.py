@@ -25,7 +25,7 @@ from playwright.sync_api import (
 )
 
 
-from fences_common import encode_response, request_frame
+from fences_common import encode_response, request_frame, route_fixture
 from fences_common import render_turn as settle
 from user_settings_fences import close_settings, open_settings, set_font_size
 
@@ -91,21 +91,11 @@ class Fixture:
         self.text_revisions = {}
         self.wide_rows = {}
         self.rejections = []
+        self.missing = set()
 
     def serve(self, page: Page) -> None:
         """Answer `page`'s RPC socket from this fixture, with no alerts and an empty Google Fonts stylesheet."""
-        page.route_web_socket(
-            re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)"), self.connect
-        )
-        page.route(
-            "**/alerts",
-            lambda route: route.fulfill(content_type="application/json", body="[]"),
-        )
-        # dx's development shell may inject an external Inter stylesheet. The dashboard itself uses bundled fonts; keep startup independent of Google.
-        page.route(
-            "https://fonts.googleapis.com/**",
-            lambda route: route.fulfill(content_type="text/css", body=""),
-        )
+        route_fixture(page, self.connect)
 
     def connect(self, socket: WebSocketRoute) -> None:
         self.sockets.append(socket)
@@ -214,6 +204,7 @@ class Fixture:
                     request.line_offset,
                     min(total, request.line_offset + request.line_limit),
                 )
+                if (metric, line) not in self.missing
             ],
         )
 
@@ -341,14 +332,19 @@ def expect_runs(page: Page, expected: dict[str, dict], panel: str = GRID) -> Non
         expect_position(page, body(page, panel), expected[run])
 
 
-def scroll_to_line(page: Page, log: Locator, line: int, fractional: int = 5) -> dict:
+def scroll_to_row(log: Locator, row: int, fractional: int = 0) -> None:
+    """A missing line can put a different line index at this scroll position."""
     log.evaluate(
-        """(element, {line, fractional}) => {
+        """(element, [row, fractional]) => {
             const height = parseFloat(getComputedStyle(element).getPropertyValue('--kymo-text-line-height'));
-            element.scrollTop = line * height + fractional;
+            element.scrollTop = row * height + fractional;
         }""",
-        {"line": line, "fractional": fractional},
+        [row, fractional],
     )
+
+
+def scroll_to_line(page: Page, log: Locator, line: int, fractional: int = 5) -> dict:
+    scroll_to_row(log, line, fractional)
     page.wait_for_function(
         """({element, line}) => [...element.querySelectorAll('.text-stream-line')]
             .some(row => row.textContent.endsWith(`line ${String(line).padStart(5, '0')}`))""",
@@ -1265,9 +1261,53 @@ def new_run_keeps_unclicked_tab(page: Page, fixture: Fixture) -> None:
     print("A newly started run does not take over a panel whose tab was never clicked")
 
 
+def selection_survives_band_shift(
+    page: Page, fixture: Fixture, gap: int | None = None
+) -> None:
+    """A selection in the overlap survives a one-band shift, even if the server skipped a missing chunk."""
+    log = body(page, SIBLING_GRID)
+    if gap is not None:
+        fixture.missing.add((SIBLING, gap))
+        # Leave the windows that hold it, so the next one comes without it.
+        scroll_to_line(page, log, 1_000, 0)
+
+    def line(index: int) -> Locator:
+        return log.locator(".text-stream-line").filter(
+            has_text=re.compile(f"line {index:05d}$")
+        )
+
+    scroll_to_row(log, 2 * BAND - 6)
+    settle(page)
+    expect(log.locator(".text-stream-line").first).to_contain_text("line 00000")
+    if gap is not None:
+        expect(line(gap)).to_have_count(0)
+    selected = [line(index).element_handle() for index in (2 * BAND - 4, 2 * BAND - 3)]
+    before = page.evaluate(
+        "([first, last]) => { getSelection().setBaseAndExtent(first, 0, last, last.childNodes.length); return getSelection().toString(); }",
+        selected,
+    )
+    assert before.strip(), "the setup selected no log text"
+    scroll_to_row(log, 2 * BAND + 4)
+    # The window moves from row 0 to row BAND.
+    expect(log.locator(".text-stream-line").first).to_contain_text(f"line {BAND:05d}")
+    after = page.evaluate("getSelection().toString()")
+    kept = all(row.evaluate("row => row.isConnected") for row in selected)
+    assert kept and after == before, (
+        f"a band shift moved the selection {before!r} to {after!r}"
+    )
+    page.evaluate("getSelection().removeAllRanges()")
+    fixture.missing.clear()
+    print(
+        "A band shift keeps a text selection on the lines both windows hold"
+        + ("" if gap is None else f", past a skipped index {gap}")
+    )
+
+
 def run(page: Page, fixture: Fixture, url: str) -> None:
     prepare(page, fixture, url)
     saved = tab_switching(page)
+    selection_survives_band_shift(page, fixture)
+    selection_survives_band_shift(page, fixture, gap=40)
     sibling = scroll_to_line(page, body(page, SIBLING_GRID), 1_579, 3)
     near_restore(page, saved)
     remount(page, fixture, saved, interrupt=True)

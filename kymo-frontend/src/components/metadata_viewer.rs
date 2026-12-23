@@ -78,6 +78,8 @@ pub(crate) fn add_server_timing(metadata: Value, run: &RunInfo) -> Value {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MetadataColumn {
+    /// The column's `CdnSourceId`, spelled as the key of its heading and value cells, so a focused value's copy and a selection in a heading stay their run's when columns before them come or go.
+    pub(crate) source_key: String,
     pub(crate) label: String,
     pub(crate) color: String,
     pub(crate) data: Value,
@@ -99,7 +101,8 @@ pub fn MetadataViewer(
         return rsx! { div { class: "metadata-empty", "No metadata" } };
     }
 
-    let display_keys = if diff_only && columns.len() > 1 {
+    let diff_only = diff_only && columns.len() > 1;
+    let display_keys = if diff_only {
         filter_diff_only(&all_keys, &columns, "")
     } else {
         all_keys
@@ -109,13 +112,13 @@ pub fn MetadataViewer(
     }
 
     rsx! {
-        div { class: "metadata-viewer", "data-help": if diff_only && columns.len() > 1 { format!("{}\n{}", crate::help::METADATA_COPY, crate::help::METADATA_DIFF_ONLY) } else { crate::help::METADATA_COPY.to_string() },
+        div { class: "metadata-viewer", "data-help": crate::help::note([Some(crate::help::METADATA_COPY), diff_only.then_some(crate::help::METADATA_DIFF_ONLY)]),
             table { class: "metadata-table",
                 thead {
                     tr {
                         th { class: "metadata-key-col", "Key" }
                         for column in &columns {
-                            th { class: "metadata-val-col", style: "color: {column.color};", "{column.label}" }
+                            th { key: "{column.source_key}", class: "metadata-val-col", style: "color: {column.color};", "{column.label}" }
                         }
                     }
                 }
@@ -204,77 +207,72 @@ fn render_rows(
     let indent = 8 + depth * 12;
 
     rsx! {
-        for key_node in keys {
-            {match key_node {
-                KeyNode::Leaf(key) => {
-                    let path = child_pointer(parent_path, key);
-                    let tints = difference_tints(&comparable_row(columns, &path));
+        // Rows straight from an iterator, each keyed by its JSON Pointer, so a row keeps its elements when the rows before it change (a focused caret stays its own branch's); a `for` whose body is a block is diffed by position.
+        {keys.iter().map(|key_node| match key_node {
+            KeyNode::Leaf(key) => {
+                let path = child_pointer(parent_path, key);
+                let tints = difference_tints(&comparable_row(columns, &path));
 
-                    rsx! {
-                        tr { class: "metadata-row",
-                            td {
-                                class: "metadata-key-cell",
-                                role: "rowheader",
-                                style: "padding-left: {indent + 16}px;",
+                rsx! {
+                    tr { key: "{path}", class: "metadata-row",
+                        td {
+                            class: "metadata-key-cell",
+                            role: "rowheader",
+                            style: "padding-left: {indent + 16}px;",
+                            "{key}"
+                        }
+                        {columns.iter().zip(tints).map(|(column, tint)| {
+                            let value = resolve_path(&column.data, &path);
+                            value_cell(column, tint, value, value.is_none())
+                        })}
+                    }
+                }
+            },
+            KeyNode::Branch(key, children) => {
+                let path = child_pointer(parent_path, key);
+                let cells = empty_object_cells(columns, &path);
+                let tints = cells.iter().any(Option::is_some).then(|| difference_tints(&cells));
+                let is_collapsed = collapsed.read().contains(&path);
+                let toggle_path = path.clone();
+
+                rsx! {
+                    tr { key: "{path}", class: "metadata-row",
+                        td {
+                            class: "metadata-key-cell metadata-branch-cell",
+                            role: "rowheader",
+                            button {
+                                r#type: "button",
+                                class: "metadata-branch-toggle",
+                                style: "padding-left: {indent}px;",
+                                aria_expanded: !is_collapsed,
+                                onmousedown: primary(move |_| {
+                                    let mut set = collapsed.write();
+                                    if !set.remove(&toggle_path) {
+                                        set.insert(toggle_path.clone());
+                                    }
+                                }),
+                                span { class: "metadata-arrow",
+                                    if is_collapsed { CaretRightIcon {} } else { CaretDownIcon {} }
+                                }
                                 "{key}"
                             }
-                            for (column, tint) in columns.iter().zip(tints) {
-                                {
-                                    let value = resolve_path(&column.data, &path);
-                                    value_cell(column, tint, value, value.is_none())
-                                }
+                        }
+                        if let Some(tints) = tints {
+                            // A branch row's blanks carry no note: the rows under it say which keys a run lacks.
+                            {columns.iter().zip(cells).zip(tints).map(|((column, cell), tint)| value_cell(column, tint, cell, false))}
+                        } else {
+                            // No `{}` on this row: plain cells, which skip value_cell's style edit and placeholder node.
+                            for _ in columns {
+                                td { class: "metadata-val-cell" }
                             }
                         }
                     }
-                },
-                KeyNode::Branch(key, children) => {
-                    let path = child_pointer(parent_path, key);
-                    let cells = empty_object_cells(columns, &path);
-                    let tints = cells.iter().any(Option::is_some).then(|| difference_tints(&cells));
-                    let is_collapsed = collapsed.read().contains(&path);
-                    let toggle_path = path.clone();
-
-                    rsx! {
-                        tr { class: "metadata-row",
-                            td {
-                                class: "metadata-key-cell metadata-branch-cell",
-                                role: "rowheader",
-                                button {
-                                    r#type: "button",
-                                    class: "metadata-branch-toggle",
-                                    style: "padding-left: {indent}px;",
-                                    aria_expanded: !is_collapsed,
-                                    onmousedown: primary(move |_| {
-                                        let mut set = collapsed.write();
-                                        if !set.remove(&toggle_path) {
-                                            set.insert(toggle_path.clone());
-                                        }
-                                    }),
-                                    span { class: "metadata-arrow",
-                                        if is_collapsed { CaretRightIcon {} } else { CaretDownIcon {} }
-                                    }
-                                    "{key}"
-                                }
-                            }
-                            if let Some(tints) = tints {
-                                for ((column, cell), tint) in columns.iter().zip(cells).zip(tints) {
-                                    // A branch row's blanks carry no note: the rows under it say which keys a run lacks.
-                                    {value_cell(column, tint, cell, false)}
-                                }
-                            } else {
-                                // No `{}` on this row: plain cells, which skip value_cell's style edit and placeholder node.
-                                for _ in columns {
-                                    td { class: "metadata-val-cell" }
-                                }
-                            }
-                        }
-                        if !is_collapsed {
-                            {render_rows(children, columns, &path, depth + 1, collapsed)}
-                        }
+                    if !is_collapsed {
+                        {render_rows(children, columns, &path, depth + 1, collapsed)}
                     }
-                },
-            }}
-        }
+                }
+            },
+        })}
     }
 }
 
@@ -295,7 +293,7 @@ fn value_cell(
     ]);
     rsx! {
         // An untinted cell has no style: Dioxus keeps the old background when it sets `style: ""`.
-        td { class: "metadata-val-cell", style: tint.then(|| format!("background: {}22;", column.color)), "data-help": help,
+        td { key: "{column.source_key}", class: "metadata-val-cell", style: tint.then(|| format!("background: {}22;", column.color)), "data-help": help,
             if let Some((text, display)) = cell {
                 CopyText { text, display, class: "metadata-copy-value" }
             }
@@ -348,8 +346,8 @@ fn difference_tints<T: Eq + Hash>(values: &[T]) -> Vec<bool> {
         .collect()
 }
 
-/// A leaf's per-run values under the diff's notion of equality, as JSON text (serde_json maps are sorted; numbers stay as written, but for serde_json's spelling of an exponent), so a row groups in linear time. A run that ignores server timing compares as absent under `/meta/server_time`; a `/meta` leaf (some present `meta` is not an object) compares with its timing.
-fn comparable_row(columns: &[MetadataColumn], path: &str) -> Vec<Option<String>> {
+/// A leaf's per-run values as the diff compares them: by hash, in linear time, with object keys sorted and numbers as written, but for serde_json's spelling of an exponent. A run that ignores server timing compares as absent under `/meta/server_time`; a `/meta` leaf (some present `meta` is not an object) compares with its timing.
+fn comparable_row<'a>(columns: &'a [MetadataColumn], path: &str) -> Vec<Option<&'a Value>> {
     let server_timing = path == "/meta/server_time" || path.starts_with("/meta/server_time/");
     columns
         .iter()
@@ -357,7 +355,7 @@ fn comparable_row(columns: &[MetadataColumn], path: &str) -> Vec<Option<String>>
             if server_timing && column.ignore_server_timing_in_diff {
                 None
             } else {
-                resolve_path(&column.data, path).map(Value::to_string)
+                resolve_path(&column.data, path)
             }
         })
         .collect()
@@ -398,6 +396,7 @@ mod tests {
             .map(|(label, data)| {
                 let label = label.into();
                 MetadataColumn {
+                    source_key: label.clone(),
                     color: format!("#{label}"),
                     label,
                     data,
@@ -847,69 +846,49 @@ mod tests {
         );
     }
 
-    /// The edits that re-rendering a table in place makes when its runs or diff-only mode change from before to after.
-    fn edits_on_update(
-        before: (Vec<(&'static str, Value)>, bool),
-        after: (Vec<(&'static str, Value)>, bool),
-    ) -> Vec<Mutation> {
-        thread_local! {
-            static TABLE: std::cell::RefCell<(Vec<(&'static str, Value)>, bool)> = const { std::cell::RefCell::new((Vec::new(), false)) };
-        }
-        fn panel() -> Element {
-            let (runs, diff_only) = TABLE.with_borrow(Clone::clone);
-            rsx! { MetadataViewer { columns: columns(runs), diff_only } }
-        }
-        TABLE.set(before);
-        let mut dom = VirtualDom::new(panel);
-        dom.rebuild_in_place();
-        TABLE.set(after);
-        dom.mark_dirty(ScopeId::APP);
-        dom.render_immediate_to_vec().edits
-    }
-
     #[test]
     fn a_cell_that_loses_its_tint_drops_its_style() {
         // Dioxus keeps the old properties when it sets a style, so `style: ""` would leave the stale background: the style is removed instead.
-        let branch = vec![
-            ("one", json!({"config": {}})),
-            ("two", json!({"config": {"lr": 1}})),
-            ("three", json!({"config": {}})),
-        ];
-        let rows = vec![
-            ("one", json!({"a": 1, "b": 1})),
-            ("two", json!({"a": 1, "b": 2})),
-        ];
-        for (before, after) in [
-            // The third run makes `{}` the config row's plurality and a blank the lr row's, so run one's `{}` and its blank lr cell lose their tints.
-            ((branch[..2].to_vec(), false), (branch, false)),
-            // Turning diff-only off, as the sidebar does, puts the equal a in the row where the tinted b was.
-            ((rows.clone(), true), (rows, false)),
-        ] {
-            let styles: Vec<_> = edits_on_update(before, after)
-                .into_iter()
-                .filter_map(|edit| match edit {
-                    Mutation::SetAttribute {
-                        name: "style",
-                        value,
-                        ..
-                    } => Some(value),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                styles
-                    .iter()
-                    .any(|value| matches!(value, AttributeValue::None)),
-                "{styles:?}"
-            );
-            assert!(
-                !styles.iter().any(|value| matches!(
-                    value,
-                    AttributeValue::Text(text) if text.trim().is_empty()
-                )),
-                "{styles:?}"
-            );
+        fn panel(shown: std::rc::Rc<std::cell::Cell<usize>>) -> Element {
+            let branch = [
+                ("one", json!({"config": {}})),
+                ("two", json!({"config": {"lr": 1}})),
+                ("three", json!({"config": {}})),
+            ];
+            rsx! { MetadataViewer { columns: columns(branch[..shown.get()].to_vec()), diff_only: false } }
         }
+        // The third run makes `{}` the config row's plurality and a blank the lr row's, so run one's `{}` and its blank lr cell lose their tints.
+        let shown = std::rc::Rc::new(std::cell::Cell::new(2));
+        let mut dom = VirtualDom::new_with_props(panel, shown.clone());
+        dom.rebuild_in_place();
+        shown.set(3);
+        dom.mark_dirty(ScopeId::APP);
+        let styles: Vec<_> = dom
+            .render_immediate_to_vec()
+            .edits
+            .into_iter()
+            .filter_map(|edit| match edit {
+                Mutation::SetAttribute {
+                    name: "style",
+                    value,
+                    ..
+                } => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            styles
+                .iter()
+                .any(|value| matches!(value, AttributeValue::None)),
+            "{styles:?}"
+        );
+        assert!(
+            !styles.iter().any(|value| matches!(
+                value,
+                AttributeValue::Text(text) if text.trim().is_empty()
+            )),
+            "{styles:?}"
+        );
     }
 
     #[test]

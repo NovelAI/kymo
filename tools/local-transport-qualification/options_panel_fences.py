@@ -4,10 +4,12 @@ It only changes browser-local layout/settings; it never mutates runs.
 """
 
 import argparse
+import io
 import json
 import math
 import re
 import time
+import wave
 from contextlib import contextmanager
 from urllib.parse import unquote, urlencode, urlsplit
 
@@ -15,9 +17,11 @@ from playwright.sync_api import Locator, Page, expect, sync_playwright
 
 from fences_common import (
     CHART_HEIGHT,
+    RPC_SOCKET,
     drag_chart_height,
     drag_handle,
     fitted_box,
+    render_turn,
     request_frame,
 )
 
@@ -82,6 +86,17 @@ def open_and_escape(page: Page, trigger: Locator, name: str) -> None:
         page.keyboard.press("Enter")
         expect(panel_body(panel)).to_be_focused()
         dismiss(page, panel, trigger, "Escape" if key == "Enter" else "Close")
+
+    # Enter held on Close repeats once focus is back on the button that opened the panel, and leaves the panel closed.
+    if not configure_maximizes(trigger):
+        panel = open_editor(page, trigger, name)
+        panel.get_by_role("button", name="Close", exact=True).focus()
+        page.keyboard.down("Enter")
+        expect(trigger).to_be_focused()
+        page.keyboard.down("Enter")
+        page.keyboard.up("Enter")
+        render_turn(page)
+        expect(panel).to_have_count(0)
 
     # Esc from outside the panel keeps its page meaning: on a chart that Configure maximized, it closes the chart and the chart's panel with it.
     panel = open_editor(page, trigger, name)
@@ -556,11 +571,14 @@ def chart_option_override_chips(
     panel = open_editor(page, defaults, "Project settings")
     chips = panel.get_by_role("button").filter(has_text=re.compile(r" = 131\s*$"))
     expect(chips).to_have_count(2)
-    first = chips.first.element_handle()
+    first, second = chips.element_handles()
     chips.first.click(position={"x": 4, "y": 4})
     expect(chips).to_have_count(1)
     assert not first.evaluate("chip => chip.isConnected"), (
         "the cleared chip's button was reused"
+    )
+    assert second.evaluate("chip => chip.isConnected"), (
+        "clearing a chip rebuilt the one after it"
     )
     page.mouse.down(click_count=2)
     expect(chips).to_have_count(0)
@@ -1154,6 +1172,8 @@ def panel_keys_and_tips(page: Page, metric: Locator, section: Locator) -> None:
     page.evaluate(
         "document.documentElement.style.setProperty('--kymo-options-w', '60vw')"
     )
+    # The narrower column resizes the chart, whose resize observer drops the hover a frame later: hover once it has.
+    expect(tip).to_be_hidden()
     try:
         column = page.locator(".main-wrap").bounding_box()
         assert column is not None
@@ -1194,27 +1214,6 @@ def panel_keys_and_tips(page: Page, metric: Locator, section: Locator) -> None:
         )
 
 
-def source_edit_keeps_sections(page: Page) -> None:
-    """Adding a source to a metadata chart leaves its editor's Metadata section mounted: the maximized chart's report holds until it reports again."""
-    rect = page.locator('.metric-rect[data-slot-id="info/run_info"]')
-    rect.scroll_into_view_if_needed()
-    rect.hover()
-    trigger = pin_trigger(page, rect.locator('button[title="Chart settings"]'))
-    panel = open_editor(page, trigger, "Chart settings")
-    section = panel.get_by_role("button", name="Metadata", exact=True)
-    expect(section).to_be_visible()
-    # A remount, even for one render, leaves this node disconnected.
-    shown = section.element_handle()
-    panel.get_by_role("button", name="+ Add data source", exact=True).click()
-    expect(
-        panel.get_by_role("textbox", name="Source 2 metric filter", exact=True)
-    ).to_be_visible()
-    page.wait_for_timeout(500)
-    assert shown.evaluate("e => e.isConnected"), "the Metadata section remounted"
-    panel.get_by_role("button", name="Revert", exact=True).click()
-    dismiss(page, panel, trigger, "Close")
-
-
 class RpcTap:
     """Proxies a tab's RPC socket, recording each request's method in `sent` and holding back requests for the method `hold` until `release()`."""
 
@@ -1222,9 +1221,7 @@ class RpcTap:
         self.sent: list[str] = []
         self.hold = hold
         self.held: list = []
-        tab.route_web_socket(
-            re.compile(r"/(?:grpc-ws|trash/_kymo-grpc-ws-local-v1)"), self.connect
-        )
+        tab.route_web_socket(RPC_SOCKET, self.connect)
 
     def connect(self, ws) -> None:
         server = ws.connect_to_server()
@@ -1575,7 +1572,109 @@ def other_tab_edit_survives(
         other.close()
 
 
-def media_sections_open(page: Page) -> None:
+def metadata_rows_keep_their_branch(page: Page) -> None:
+    """The metadata viewer keys its rows by JSON Pointer and its headings and value cells by run, so hiding a run, which changes the branches and columns the table shows, leaves each on its own branch or run: a caret (and so a pressed caret's focus), a focused value (which Enter copies) and a heading's selection."""
+    info = page.locator('.metric-rect[data-slot-id="info/run_info"]')
+    info.scroll_into_view_if_needed()
+    caret = info.get_by_role("button", name="time", exact=True)
+    original = caret.element_handle()
+    # The second run's column comes first, so hiding it moves the first run's heading and value into its place.
+    heading = info.locator("thead th").nth(2)
+    label = heading.inner_text()
+    value = (
+        info.locator("tr.metadata-row")
+        .filter(has=page.get_by_role("rowheader", name="start_unix", exact=True))
+        .locator(".metadata-copy-value")
+        .nth(1)
+    )
+    text = value.inner_text()
+    value.focus()
+    focused_value = value.element_handle()
+    heading.select_text()
+    marker = page.locator(
+        '.sidebar-run[data-run-id="browser-e2e-second"] .run-marker-input'
+    )
+    marker.click()
+    expect(info.locator("thead th")).to_have_count(2)
+    assert caret.evaluate("(now, old) => now === old", original), (
+        "hiding a run moved the time caret's element onto another branch"
+    )
+    assert focused_value.evaluate(
+        "(value, text) => value === document.activeElement && value.textContent === text",
+        text,
+    ), "hiding a run moved the focused value off its run"
+    assert page.evaluate("getSelection().toString()") == label, (
+        "hiding a run lost the selection in the other run's heading"
+    )
+    marker.click()
+    expect(info.locator("thead th")).to_have_count(3)
+
+
+def hiding_a_run_leaves_the_next_playing(page: Page) -> None:
+    """The gallery keys what it shows by source, so hiding a run leaves the media of the runs after it alone. In a tab of its own, whose run_info manifests are swapped for one audio file each."""
+    sound = io.BytesIO()
+    with wave.open(sound, "wb") as wav:
+        wav.setparams((1, 2, 8000, 0, "NONE", ""))
+        wav.writeframes(bytes(2 * 8000))
+
+    def one_sound(route) -> None:
+        response = route.fetch()
+        if b'"metadata"' not in response.body():
+            route.fulfill(response=response)
+            return
+        item = {"resource": f"{hash(route.request.url)}.wav", "filename": "a.wav"}
+        route.fulfill(
+            json={"v": 1, "class": "image_gallery", "items": [item]},
+            headers={"access-control-allow-origin": "*"},
+        )
+
+    tab = page.context.new_page()
+    tab.route("**/cdn/**", one_sound)
+    tab.route(
+        "**/*.wav",
+        lambda route: route.fulfill(body=sound.getvalue(), content_type="audio/wav"),
+    )
+    tab.goto(page.url, wait_until="domcontentloaded")
+    players = tab.locator('.metric-rect[data-slot-id="info/run_info"] audio')
+    expect(players).to_have_count(2)
+    # The second run's column comes first, so hiding it moves the first run's player into its place.
+    player = players.nth(1).element_handle()
+    player.evaluate(
+        "audio => { audio.muted = audio.loop = true; return audio.play(); }"
+    )
+    marker = tab.locator(
+        '.sidebar-run[data-run-id="browser-e2e-second"] .run-marker-input'
+    )
+    marker.click()
+    expect(players).to_have_count(1)
+    assert player.evaluate("audio => audio.isConnected && !audio.paused"), (
+        "hiding a run stopped the next run's player"
+    )
+    marker.click()
+    expect(players).to_have_count(2)
+    tab.close()
+
+
+def source_edit_keeps_section(
+    panel: Locator, section: Locator, storage_key: str, tap: RpcTap
+) -> None:
+    """Adding a blank source, and reverting it, leave the editor's Metadata section mounted (a remount, even for one render, disconnects this element) and query nothing."""
+    shown = section.element_handle()
+    second = panel.get_by_role("textbox", name="Source 2 metric filter", exact=True)
+    asked = tap.sent.count("QueryCdnKeys")
+    assert asked, "the tap missed the chart's own query"
+    for action, rows in (("+ Add data source", 1), ("Revert", 0)):
+        button = panel.get_by_role("button", name=action, exact=True)
+        saving(panel.page, storage_key, button.click)
+        expect(second).to_have_count(rows)
+        render_turn(panel.page)
+        assert shown.evaluate("e => e.isConnected"), f"{action} remounted Metadata"
+        assert tap.sent.count("QueryCdnKeys") == asked, f"{action} queried the source"
+    # Revert disables itself, and the panel body takes its focus a frame later.
+    expect(panel_body(panel)).to_be_focused()
+
+
+def media_sections_open(page: Page, storage_key: str, tap: RpcTap) -> None:
     """Configure on a grid gallery or metadata chart opens on its own section, expanded, while the maximized copy's manifest is still on its way; the metadata chart's still does after the panel follows ←/→ to a chart added beside it and back, since the grid copy's hand-over outlives the maximize it was made for."""
     info = page.locator('.metric-rect[data-slot-id="info/run_info"]')
     neighbours = info.locator(SECTION_OF).locator(".metric-rect")
@@ -1621,10 +1720,16 @@ def media_sections_open(page: Page) -> None:
             for key in away_and_back:
                 follow(page, panel, key)
             expect(section).to_have_attribute("aria-expanded", "true")
+            # Before the maximized copy learns its type, and after.
+            if title == "Metadata":
+                source_edit_keeps_section(panel, section, storage_key, tap)
         finally:
             for route in held:
                 route.continue_()
             page.unroute("**/cdn/*.json")
+        if title == "Metadata":
+            page.locator(".maximize-overlay").locator(content).first.wait_for()
+            source_edit_keeps_section(panel, section, storage_key, tap)
         dismiss(page, panel, trigger, "Escape")
     neighbours.last.hover()
     page.once("dialog", lambda dialog: dialog.accept())
@@ -1728,7 +1833,6 @@ def run_fences(page: Page) -> None:
     chart_panel_ahead_of_the_sweep(page, chart, defaults, storage_key)
     follow_reuses_discovery(page, chart)
     editor_waits_for_the_run_list(page, chart)
-    source_edit_keeps_sections(page)
     metric_picker(page, metric, storage_key)
 
     # Deleting the edited section closes its panel.
@@ -1749,6 +1853,7 @@ def run_fences(page: Page) -> None:
             ? localStorage.removeItem(key) : localStorage.setItem(key, value)""",
         [storage_key, saved_layout],
     )
+    tap = RpcTap(page, None)
     page.reload(wait_until="domcontentloaded")
     page.locator(".chart-container").first.wait_for(timeout=20_000)
 
@@ -1765,13 +1870,15 @@ def run_fences(page: Page) -> None:
     expect(defaults).to_be_focused()
 
     color_picker_dismissal(page)
+    metadata_rows_keep_their_branch(page)
+    hiding_a_run_leaves_the_next_playing(page)
     panels_beside_maximize(page, chart, metric, section, defaults)
     panel_leaves_with_its_chart(page, metric)
     arrows_move_the_chart_panel(page, metric)
     follow_then_close_focus(page, chart)
     panel_keys_and_tips(page, metric, section)
     chart_panel_details(page, chart, metric, section)
-    media_sections_open(page)
+    media_sections_open(page, storage_key, tap)
     lightbox_over_panel(page, defaults)
 
     # Configure on an already maximized chart leaves it maximized when the panel closes.

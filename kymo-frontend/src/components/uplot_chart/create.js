@@ -5,7 +5,7 @@ __KYMO_ZOOM_MATH__
 window.__kymo_zm=KYMO_ZOOM_MATH;
 }
 let {AXIS_LINEAR,AXIS_LOG,AXIS_LOG1P,buildFrozenSupports,buildSourceMap,mapSourcePlotX,expandWholeBuckets}=window.__kymo_zm;
-let {nullGaps,createHoverPointLookup,plotPosition}=window.__kymo_hp;
+let {nullGaps,createHoverPointLookup,plotPosition,clearHover}=window.__kymo_hp;
 if(!window.__kymo_charts) window.__kymo_charts={};
 let el=document.getElementById('__KYMO_ID__');
 if(!el)return'chart container is missing';
@@ -44,8 +44,8 @@ if(prev){
   // A structural source rebuild replaces the instance the active gesture reads, and with it a pull's gesture-start geometry and slot snapshot. Peer rebuilds are harmless and repaint after registration.
   let zg=window.__kymo_zg;
   if(zg&&zg.srcId==='__KYMO_ID__')zg.cancel();
-  // A rebuilt hover source clears through the normal path first, so synced readouts don't outlive the old instance.
-  if(window.__kymo_hoversrc==='__KYMO_ID__')prev.setCursor({left:-10,top:-10},true,true);
+  // Clear now, while the old instance can still publish the clear, so synced readouts don't outlive it.
+  clearHover('__KYMO_ID__');
   prev.destroy();
   delete window.__kymo_charts['__KYMO_ID__'];
 }
@@ -76,6 +76,7 @@ let isWallTime=__KYMO_IS_WALL__;
 let isLogX=__KYMO_X_DISTR__===3;
 // Tooltip
 // Readouts live under <body>, outside the charts' stacking contexts, so they paint over the docked options panel (z-index 70 against its 60) and a section's move never takes them along. The chart's teardown removes its readout.
+// What drops the hover, since a chart moved without resizing would leave its readout behind: a resize (the observer below); a scroll that carries the chart (hover_points.js); a notice above the page coming, going or changing (notice_bar.rs); a change in the sections shown or their order (metric_grid.rs) or in a section's layout (section.rs). A chart moved any other way keeps its readout where it was until the next cursor update (a pointer move or new data).
 let tip=document.getElementById('__KYMO_ID__-tip');
 if(!tip){tip=document.createElement('div');tip.id='__KYMO_ID__-tip';tip.className='kymo-tip';document.body.appendChild(tip);}
 // Hidden until this instance's hover hook shows it on the next move or synced update, so a failed rebuild leaves no stale tooltip.
@@ -514,6 +515,9 @@ window.__kymo_ro['__KYMO_ID__']=new ResizeObserver(()=>{
       // The box is the chart's size, its width floored as at creation. Its height is fixed by CSS (--kymo-chart-height), which the chart can't inflate, so this setSize never re-triggers the observer. Width compares within 1 px, the most the floor takes off, so the observer's first call, just after each create, resizes nothing; height compares exactly, so a 1 px height change still lands.
       if(Math.abs(c.width-r.width)<=1&&c.height===r.height)return;
       let owner=window.__kymo_zg;
+      // A resize (the docked panel, the window, a section's columns) moves the charts out from under the hover's readouts: clear that hover a frame later, unless another chart has become the source by then (a clear inside this delivery made WebKit report a ResizeObserver loop). A pointer move on the same chart within that frame loses its readout until the next move.
+      let src=window.__kymo_hoversrc;
+      if(src)requestAnimationFrame(()=>clearHover(src));
       c.setSize({width:Math.floor(r.width),height:r.height});
       // Only a real container resize invalidates the frozen source geometry.
       // Restore/cancel after uPlot releases its commit queue; internal axis
@@ -599,13 +603,7 @@ if(!el.__kymo_hover){
     window.__kymo_hoversrc='__KYMO_ID__';
     c.setCursor(pos||{left:-10,top:-10},true,true);
   });
-  // Only the source clears what it published, as on rebuild and unmount: clearing while it is still the source lets updateHover hide the tooltip and drop the highlight.
-  el.addEventListener('mouseleave',function(){
-    if(window.__kymo_hoversrc!=='__KYMO_ID__')return;
-    let c=window.__kymo_charts['__KYMO_ID__'];
-    if(c)c.setCursor({left:-10,top:-10},true,true);
-    window.__kymo_hoversrc=null;
-  });
+  el.addEventListener('mouseleave',()=>clearHover('__KYMO_ID__'));
 }
 let stepSupports=function(c,m){
   if(!m.zr)return null;

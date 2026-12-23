@@ -60,6 +60,7 @@ globalThis.document = {
           : outsideHit;
   },
   addEventListener(type, listener, capture) {
+    if (type === "scroll") return; // hover_points.js
     assert.equal(type, "copy");
     assert.equal(capture, true);
     copyListener = listener;

@@ -160,6 +160,7 @@ function page({ dpr = 1, singleClick = false } = {}) {
   const document = {
     body: element("body"),
     documentElement: { getAttribute: name => (singleClick && name === "data-kymo-single-click-unzoom" ? "true" : null) },
+    addEventListener() {},
     getElementById(id) { return nodes[id] || null; },
     createElement() { const node = element(); created.push(node); return node; },
   };
@@ -171,10 +172,11 @@ function page({ dpr = 1, singleClick = false } = {}) {
     removeEventListener(type, fn) { windowListeners[type] = (windowListeners[type] || []).filter(f => f !== fn); },
     innerWidth: 1000, innerHeight: 800, scrollX: 0,
   };
+  const frames = [];
   const context = vm.createContext({
     window, document, uPlot: FakeUPlot, devicePixelRatio: dpr, CustomEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     ResizeObserver: class { constructor(fire) { this.fire = fire; } observe() {} disconnect() {} }, getComputedStyle: () => ({ height: "220px", getPropertyValue: () => "" }),
-    queueMicrotask, dioxus: { close() {} },
+    queueMicrotask, requestAnimationFrame: fn => frames.push(fn), dioxus: { close() {} },
     Path2D: class { ops = []; rect(...args) { this.ops.push(["rect", ...args]); } arc(...args) { this.ops.push(["arc", ...args]); } },
   });
   vm.runInContext(hoverPoints, context);
@@ -190,6 +192,8 @@ function page({ dpr = 1, singleClick = false } = {}) {
       return window.__kymo_charts[id];
     },
     el(id) { return nodes[id]; },
+    /** Runs the callbacks queued for the next animation frame. */
+    frame() { frames.splice(0).forEach(fn => fn()); },
     /** Lays a container out `width` px wide, and runs its chart's ResizeObserver if one is mounted. */
     resize(id, width) {
       (nodes[id] ||= element(id, scroll)).width = width;
@@ -1574,4 +1578,33 @@ test("a chart takes its box's width floored, at creation and on resize", () => {
   assert.equal(c.width, 452);
   p.resize("w", 453.9);
   assert.equal(c.width, 453);
+});
+
+test("a resize drops the hover it found a frame later, unless another chart has become the source", () => {
+  const p = page();
+  p.create("w", [0, 50, 100]);
+  p.window.__kymo_hoversrc = "w";
+  p.resize("w", 452);
+  assert.equal(p.window.__kymo_hoversrc, "w", "not inside the observer's delivery");
+  p.frame();
+  assert.equal(p.window.__kymo_hoversrc, null);
+  p.window.__kymo_hoversrc = "w";
+  p.resize("w", 500);
+  p.window.__kymo_hoversrc = "other";
+  p.frame();
+  assert.equal(p.window.__kymo_hoversrc, "other", "a hover on another chart since the resize stays");
+});
+
+test("a hovered chart the pointer leaves, or that is rebuilt, publishes its clear and stops being the source", () => {
+  const drops = { mouseleave: p => p.el("w").fire("mouseleave"), rebuild: p => p.create("w", [0, 50, 100], { hash: "h2" }) };
+  for (const [name, drop] of Object.entries(drops)) {
+    const p = page();
+    const chart = p.create("w", [0, 50, 100], { hash: "h1" });
+    const cleared = [];
+    chart.setCursor = ({ left, top }, _, publish) => cleared.push([left, top, publish, p.window.__kymo_hoversrc, chart.root.isConnected]);
+    p.window.__kymo_hoversrc = "w";
+    drop(p);
+    assert.deepEqual(cleared, [[-10, -10, true, "w", true]], `${name}: once, as the source, before any destroy`);
+    assert.equal(p.window.__kymo_hoversrc, null, name);
+  }
 });

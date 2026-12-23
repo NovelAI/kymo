@@ -37,8 +37,6 @@ const TWEMOJI_LICENSE: Asset = asset!("/assets/vendor/LICENSE-twemoji.md");
 const BOOTSTRAP_ICONS_LICENSE: Asset = asset!("/assets/vendor/LICENSE-bootstrap-icons.txt");
 const MATERIAL_ICONS_LICENSE: Asset = asset!("/assets/vendor/LICENSE-material-icons.txt");
 
-// Keyboard/assistive-tech activation arrives as a click with detail 0 (a pointer click has detail >= 1, except a label's click that WebKit forwards to its input, which matches neither selector); replay it as the primary mousedown that controls activate on (util::primary, AI-1418). ARIA checkboxes also receive a matching mouseup so virtual activation cannot leave drag-paint armed.
-const KB_ACTIVATE_JS: &str = r#"document.addEventListener('click',(e)=>{if(e.detail!==0)return;const t=e.target.closest?.('[role="checkbox"],button');if(!t)return;t.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));if(t.matches('[role="checkbox"]'))t.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,button:0}));});"#;
 // Gallery players. One at a time: starting one pauses the others. In Chromium a player holds one of the CDN origin's six HTTP/1.1 connections while it plays and for 10-20 s after it pauses, and six held connections stall image loads from that origin. `play` doesn't bubble, hence capture.
 // A click on the picture of a video that has never started plays it if the player didn't: Chromium's desktop controls drop picture clicks until a video track is known (they double as the fullscreen gesture, which needs one), and preload="none" loads none before the first play. Every other click is left to the player, since the page can't tell a picture click from a control-bar click (WebKit's reach the page): once a video has started, by any route, Chromium's own toggle takes over when metadata loads, WebKit's and iOS's controls toggle it themselves, and Firefox's keep clicks from the page. A video counts as started from its first play for the life of its element. The catch drops play()'s rejection when a pause interrupts it or the source can't play.
 // Limitations, all accepted: in Chromium, a picture click can't pause or resume a started video until its metadata arrives (stock behaviour; the control bar can), or ever if it's an audio-only .mp4/.webm (no video track). Chromium touch taps never reach the page as clicks, so a tap never gets the picture-click start (Android's overlay play button plays on a tap itself). Any click the page sees on a never-started video starts it: a drag between the picture, the control bar's button row and its timeline (WebKit plays on it too), a script-dispatched click (kymo dispatches none on videos), or a fast double-click, which in Chromium can leave it playing without entering fullscreen. A started element given a new src in place stays started, so in Chromium its picture can't give the new src its first play; a new manifest renders new elements instead.
@@ -53,6 +51,7 @@ const WIDTH_DRAG_JS: &str = include_str!("util/width_drag.js");
 const HELP_JS: &str = include_str!("util/help.js");
 const CHART_HELP_JS: &str = include_str!("components/uplot_chart/help.js");
 const PRESS_TARGET_JS: &str = include_str!("util/press_target.js");
+const KB_ACTIVATE_JS: &str = include_str!("util/kb_activate.js");
 
 const VISIBILITY_BRIDGE_JS: &str = r#"(()=>{
 function send(){try{dioxus.send(document.hidden)}catch(_){td();}}

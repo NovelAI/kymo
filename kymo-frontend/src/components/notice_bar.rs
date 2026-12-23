@@ -7,6 +7,7 @@ use futures::FutureExt;
 use gloo_timers::future::sleep;
 use serde::Deserialize;
 
+use crate::components::uplot_chart::clear_hover;
 use crate::util::primary;
 
 /// Rules evaluate every 15s and the server caches 10s; polling faster buys nothing.
@@ -16,7 +17,7 @@ const DISMISSED_CAP: usize = 32;
 /// Outages shorter than this (the first handshake, routine reconnects) never show.
 const OFFLINE_GRACE: Duration = Duration::from_secs(3);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Notice {
     key: String,
     text: String,
@@ -205,6 +206,8 @@ pub fn NoticeBar() -> Element {
     }
     notices.extend(server.iter().cloned());
     notices.retain(|n| !dismissed.contains(&n.key));
+    // A notice that comes, goes or changes moves the charts under it without resizing them.
+    use_effect(use_reactive((&notices,), |_| clear_hover()));
     rsx! {
         div { class: "notice-bar", role: "status", aria_live: "polite",
             for notice in notices {

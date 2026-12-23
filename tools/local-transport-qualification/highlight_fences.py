@@ -1,5 +1,7 @@
 """Check the run menu's Keep highlighted against creation_fences.py's RPC fixture, so it needs only a served frontend.
 
+A notice above the page drops a resting pointer's hover, and a change in the grid behind a maximized chart leaves that chart's.
+
 A kept run:
 - holds the highlight against sidebar and chart hover, their leaves included, with the hover dot on its sample and the readout marking it;
 - moves on another row's Keep, and survives hiding its run (the chart without it is then drawn undimmed) and a refresh that still lists it;
@@ -60,6 +62,9 @@ def checks(page, url: str) -> None:
     fixture = CreationFixture()
     fixture.numeric = True
     fixture.serve(page)
+    # The first alerts poll, answered below; the fixture answers the later ones.
+    alerts = []
+    page.route("**/alerts", lambda route: alerts.append(route), times=1)
     # The log panels collapsed, so the numeric chart is the page's only one.
     seed_once(page, {"collapsed": True})
     project_url = f"{url.rstrip('/')}/{PROJECT}/"
@@ -157,8 +162,18 @@ def checks(page, url: str) -> None:
     expect_highlighted(None)
     expect_dot_on(B, hover_b())
     expect_highlighted(B)
-    leave()
+    # A notice moves the chart from under the resting pointer, so the hover goes rather than leave its readout where the chart was.
+    alerts.pop().fulfill(
+        json=[
+            {"name": "Disk", "summary": "Low", "active_at": "2026-12-21T00:00:00Z"},
+        ]
+    )
+    expect(page.locator(".notice")).to_be_visible()
+    expect(page.locator(".kymo-tip")).to_be_hidden()
     expect_highlighted(None)
+    page.locator(".notice-button").click()
+    expect(page.locator(".notice")).to_have_count(0)
+    leave()
 
     # Keep A: neither row hover nor chart hover, nor leaving them, moves it.
     keep(A)
@@ -176,6 +191,21 @@ def checks(page, url: str) -> None:
     render_turn(page)
     expect_highlighted(A)
     expect_alpha(B, 0.25)
+
+    # A maximized chart keeps its hover while the grid behind it changes, which moves nothing in it.
+    page.get_by_title("Maximize", exact=True).click()
+    page.locator(".maximize-overlay .u-over").wait_for()
+    page.locator("main .u-over").wait_for(state="detached")
+    panels = page.get_by_placeholder("Filter panels", exact=True)
+    panels.focus()
+    idx = hover_b()
+    page.keyboard.type("train")
+    expect(page.locator('.section[data-section-id="logs"]')).to_have_count(0)
+    render_turn(page)
+    expect_dot_on(A, idx)
+    panels.fill("")
+    page.locator(".maximize-overlay").get_by_title("Close", exact=True).click()
+    page.locator("main .u-over").wait_for()
 
     # Hiding the kept run keeps it, and the header shows its padlock; its chart, now without it, is undimmed until it shows again.
     row_a.locator(".run-marker-toggle").click()

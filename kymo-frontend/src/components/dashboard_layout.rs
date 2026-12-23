@@ -72,10 +72,7 @@ window.addEventListener('keydown',key);
 
 fn explicit_run_keys(layout: &LayoutConfig, current_project: &str) -> Vec<(String, String)> {
     let mut keys = layout
-        .sections
-        .iter()
-        .flat_map(|section| &section.rects)
-        .flat_map(|rect| &rect.bindings)
+        .bindings()
         .filter_map(|binding| match &binding.runs {
             RunRef::Specific(run_ids) => {
                 Some((binding.project.id(current_project).to_string(), run_ids))
