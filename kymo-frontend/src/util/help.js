@@ -187,6 +187,7 @@
       const hidden = !visible(el);
       // Rendered and not shown is what the pointer brings out (a chart's actions); not rendered at all (a closed menu's item, a run row far down the list, whose content the browser skips) is not.
       if (hidden && (el.checkVisibility?.({contentVisibilityAuto: true}) ?? true)) for (const key of keys) shy.add(key);
+      // Measured even if it counts as not rendered: for a frame after the pointer leaves a run block, WebKit and Firefox report the rows on screen as not rendered, and notes must still keep off their ⋯s.
       const box = rect(el);
       if (box.width === 0 && box.height === 0 || box.bottom <= 0 || box.top >= innerHeight || box.right <= 0 || box.left >= innerWidth) continue;
       // A hidden control under a maximized chart will not come out there: no pick, and nothing to keep off.
@@ -246,7 +247,7 @@
   const mark = on => document.documentElement.toggleAttribute('data-kymo-help', on);
   // A held button takes the readout's labels off with the notes, by an attribute of its own: the first one matches every run row, and changing it at each press and release would restyle them all (10 ms in WebKit on 253 rows), at the start of a chart drag among others. It sets `pressed` with it.
   const hold = on => document.documentElement.toggleAttribute('data-kymo-held', (pressed = on));
-  // A held button hides the notes until its release, so no note sits under a drag (visibility painting, a resize, a chart gesture) or takes part in it. One handler for a press, a release and the pointer crossing onto an element or out of the window, since a drag can begin or end outside the window, where no release reaches the page, and what the pointer had brought out goes when it leaves. A release is a pointerup (a button that disables itself on its press gets no mouseup), the end of a native drag (a section's reorder gets neither), or a context menu opening. The pointer on ? is exempt, since a press there toggles the pin. A keyboard activation holds no button (main.rs replays it as a mousedown with none, and no release), and a pointer moving with none reaches controls that appear only under it.
+  // A held button hides the notes until its release, so no note sits under a drag (visibility painting, a resize, a chart gesture) or takes part in it. One handler for a press, a release and the pointer crossing onto an element or out of the window, since a drag can begin or end outside the window, where no release reaches the page, and what the pointer had brought out goes when it leaves. A release is a pointerup (a button that disables itself on its press gets no mouseup), the end of a native drag (a section's reorder gets neither), or a context menu opening. The pointer on ? is exempt, since a press there toggles the pin. A keyboard activation holds no button (kb_activate.js replays it as a mousedown with none, and no release), and a pointer moving with none reaches controls that appear only under it.
   const pointer = e => {
     if (!e.buttons || e.type === 'dragend' || e.type === 'contextmenu') {
       // From one run row to another, or within one, the pointer brings out nothing that help explains, and each crossing there repaints the charts' highlight: no scan.
@@ -278,12 +279,12 @@
   const explained = nodes => [...nodes].some(node => node.nodeType === 1 && (node.matches(TARGETS) || node.querySelector(TARGETS)));
   const renders = new MutationObserver(records => {
     if (!records.some(({type, addedNodes, removedNodes}) => type !== 'childList' || explained(addedNodes) || explained(removedNodes))) return;
-    // Rows just added to the run list report themselves not rendered until the frame after (content-visibility: auto), so the scan this starts is followed by one more.
+    // Rows just added to a run block can still count as not rendered for the frame after (the block's content-visibility: auto), so the scan this starts is followed by one more.
     settle = Math.max(settle, 1);
     rescan();
   });
   const RENDERED = {subtree: true, childList: true, attributeFilter: ['data-help', 'data-help-within', 'data-live', 'data-smoothed', 'data-step-zoomed']};
-  // A scroll that can move an explained control: the page's, or that of something holding one (not a log following its tail). Run rows it brings into view report themselves not rendered for up to two frames (content-visibility: auto), so two more scans follow.
+  // A scroll that can move an explained control: the page's, or that of something holding one (not a log following its tail). Rows in the run blocks it brings into view can count as not rendered for up to two frames (the blocks' content-visibility: auto), so two more scans follow.
   const scrolled = e => {
     if (e.target !== document && !e.target.querySelector?.(TARGETS)) return;
     settle = 2;

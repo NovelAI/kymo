@@ -16,40 +16,36 @@ function updateHover(u){
   let bx=el.getBoundingClientRect();
   // Offscreen charts must not leave fixed, viewport-clamped readouts at the screen edge.
   if(!isSrc&&(bx.bottom<=0||bx.top>=window.innerHeight||bx.right<=0||bx.left>=window.innerWidth)){tip.style.display='none';return}
-  // Fresh data expires both caches. Viewport width sets the tooltip's 33vw width cap; highlight changes only retag rows.
+  // Only values and border circles in this column can win the highlight. Borrowing affects the readout alone.
+  let ph=u.bbox.height/devicePixelRatio;
+  if(isSrc){
+    let hot=-1,hotD=1e9,y=null,sx=u.scales.x,sy=u.scales.y;
+    // A kept run limits the dot to its series (or its name group, see highlight.js).
+    let keptMatch=window.__kymo_keptMatch;
+    // Mirror the draw hook's border inset in CSS pixels. Only +∞ uses the top border.
+    let topMarker=markR+markGap,bottomMarker=ph-topMarker;
+    for(let i=0;i<labels.length;i++){
+      let v=u.data[lineBase+i][idx];
+      // A missing value or one below the log scale can use its circle. Measure all other values where uPlot puts them.
+      let marker=nanCols&&(v==null||sy.distr===3&&v<sy.min)?u.data[nanBase+i][idx]:null;
+      if(v==null&&marker==null)continue;
+      if(keptMatch&&!keptMatch(runIds[i],runNames[i]))continue;
+      let py=marker?(marker===2?topMarker:bottomMarker):u.valToPos(v,'y');
+      let d=Math.abs(py-t);
+      if(d<hotD){hotD=d;hot=i;y=v;}
+    }
+    // Only an in-bounds value gets a dot. u.over doesn't clip children, and bbox rounds to half device pixels, so test in value space.
+    let x=u.data[0][idx],on=y!=null&&x>=sx.min&&x<=sx.max&&y>=sy.min&&y<=sy.max;
+    if(on){hotpt.style.left=u.valToPos(x,'x')+'px';hotpt.style.top=u.valToPos(y,'y')+'px';hotpt.style.borderColor=colors[hot];}
+    hotpt.style.display=on?'block':'none';
+    window.__kymo_setHl(hot>=0?runIds[hot]:null,hot>=0?runNames[hot]:null,el.id);
+  }else hotpt.style.display='none';
+
+  // Fresh data expires both caches. Viewport width sets the tooltip's 33vw width cap. Highlight changes only retag rows.
   let showNearest=document.documentElement.getAttribute('data-kymo-show-nearest-point')==='true';
   let key=(isSrc?'s':'y')+idx+'|'+showNearest+'|'+window.innerWidth;
   let tc=u.data.__kymo_tipc;
-  let hit=!!tc&&tc.key===key;
-  // Each series keeps its exact-column sample when present; its fallback uses the nearest sampled data x, including non-finite markers. The lookup cache expires with u.data.
-  let pointIndex=u.data.__kymo_pointIndex||(u.data.__kymo_pointIndex=createHoverPointLookup(u.data,lineBase,nanBase,nanCols));
-  let vals=[],idxs=[],hot=-1,hotD=1e9;
-  // While a run is kept (highlight.js), only its series compete for the dot, or its name group's with the same-name setting.
-  let keptMatch=window.__kymo_keptMatch;
-  // Markers sit markR+markGap CSS px inside their border (bottom, or top for +∞) — the cursor-space mirror of the draw hook's device-px placement.
-  let ph=u.bbox.height/devicePixelRatio,markerYT=markR+markGap,markerY=ph-markerYT,sy=u.scales.y;
-  if(isSrc||!hit)for(let i=0;i<labels.length;i++){
-    let pi=pointIndex(i,idx,showNearest);
-    idxs.push(pi);
-    let v=pi>=0?u.data[lineBase+i][pi]:null;
-    vals.push(v);
-    // Borrowed points add readouts; only the hovered column drives highlighting.
-    if(isSrc&&pi===idx&&(!keptMatch||keptMatch(runIds[i],runNames[i]))){
-      // A marker-only sample, or a below-scale value on log y, is measured at its slot's hollow marker when the slot has one, so the run stays selectable; every other value is measured where uPlot puts it.
-      let nk=v==null||sy.distr===3&&v<sy.min&&nanCols>0?u.data[nanBase+i][pi]:0;
-      let py=nk?(nk===2?markerYT:markerY):u.valToPos(v,'y');
-      let d=Math.abs(py-t);
-      if(d<hotD){hotD=d;hot=i;}
-    }
-  }
-  // The winner's dot, none for a marker-only winner (its hollow marker is its mark) or off the plot (u.over does not clip children; offscreen endpoints keep their readouts without dots painted into the axes). Decided in value space, where the plot bounds are exact (bbox is rounded to half device pixels).
-  let x=u.data[0][idx],y=hot>=0?vals[hot]:null,sx=u.scales.x;
-  let on=y!=null&&x>=sx.min&&x<=sx.max&&y>=sy.min&&y<=sy.max;
-  if(on){hotpt.style.left=u.valToPos(x,'x')+'px';hotpt.style.top=u.valToPos(y,'y')+'px';hotpt.style.borderColor=colors[hot];}
-  hotpt.style.display=on?'block':'none';
-  // Marker-only samples and clipped values also drive the highlight, scoped to this chart.
-  if(isSrc)window.__kymo_setHl(hot>=0?runIds[hot]:null,hot>=0?runNames[hot]:null,el.id);
-  if(hit){
+  if(tc?.key===key){
     if(tc.empty){tip.style.display='none';return}
   }else{
     // Bucket bounds are real, unshifted x values, unioned across series. Single points undo both step-log and log-time rendering shifts.
@@ -61,42 +57,41 @@ function updateHover(u){
       return fmtX(u.data[0][pi]-readoutXShift);
     };
     let html=isSrc?'<div class="kymo-tip-step">'+fmtPointX(idx)+'</div>':'';
-    // Sort by plotted value descending, with marker-only samples last; the sort is stable, so ties keep series order.
-    let order=[];
-    for(let i=0;i<labels.length;i++)if(idxs[i]>=0)order.push(i);
-    order.sort(function(a,b){
-      let va=vals[a],vb=vals[b];
-      return va==null||vb==null?(va==null)-(vb==null):vb-va;
+    let pointIndex=u.data.__kymo_pointIndex ??= createHoverPointLookup(u.data,sampleStride,lineBase,nanBase,nanCols);
+    let points=[],hasPointX=false;
+    for(let i=0;i<labels.length;i++){
+      let slot=pointIndex(i,idx,showNearest);
+      if(slot<0)continue;
+      if(slot!==idx)hasPointX=true;
+      points.push({i,slot,value:u.data[lineBase+i][slot]});
+    }
+    // Descending values, then points without a value. Ties keep series order.
+    points.sort((a,b)=>{
+      if(a.value==null||b.value==null)return (a.value==null)-(b.value==null);
+      return b.value-a.value;
     });
     // Columns are name/value/[raw]/[x] on the source, value/[x] on peers. Borrowed x metadata gets its own column so numeric values stay aligned.
-    let hasPointX=order.some(i=>idxs[i]!==idx);
     let rows='';
     // The gray column's first populated cell is classed for what it holds, a raw value or a range, so contextual help can label it (kymo.css).
     let gray=false;
-    for(let oi=0;oi<order.length;oi++){
-      let i=order[oi];
-      let pi=idxs[i];
-      let v=vals[i];
-      // A selected point without a value has only a marker, of any kind; an anchored kind 4 keeps its anchor's finite value.
-      let nk=v==null?u.data[nanBase+i][pi]:0;
-      let vs=v==null?(nk===2?'+∞':nk===3?'-∞':nk===4?'no plottable x':'NaN'):v.toPrecision(4);
-      // A counted run has marker columns; show its unplottable-x count at kind-4 anchors (one per custom-x gap).
-      if(xnanC[i]>1&&u.data[nanBase+i][pi]===4)vs+=' ×'+xnanC[i];
+    for(let {i,slot,value} of points){
+      let firstCol=1+i*sampleStride,sample=u.data[firstCol][slot];
+      let marker=nanCols?u.data[nanBase+i][slot]:null;
+      // Only kinds 1–3 are logged values. An unplottable x (4) or log-y circle (5) can mark a sample without a smoothed value.
+      let vs=value!=null?value.toPrecision(4):{1:'NaN',2:'+∞',3:'-∞'}[marker]??(sample!=null?'—':'no plottable x');
+      // Show a run's unplottable-x count at its kind-4 anchors (one per custom-x gap).
+      if(marker===4&&xnanC[i]>1)vs+=' ×'+xnanC[i];
       let rowOpen='<div class="kymo-tip-row" data-r="'+i+'">';
-      let pointX=hasPointX?'<span class="kymo-tip-x">'+(pi!==idx?'@ '+fmtPointX(pi):'')+'</span>':'';
+      let pointX=hasPointX?'<span class="kymo-tip-x">'+(slot!==idx?'@ '+fmtPointX(slot):'')+'</span>':'';
       if(isSrc){
         let row=rowOpen+'<span class="kymo-tip-name fade-overflow" style="color:'+colors[i]+'">'+labels[i]+'</span><span class="kymo-tip-val" style="color:'+colors[i]+'">'+vs+'</span>';
         if(hasRange||hasRaw){
-          // Equal envelope bounds need one raw value, which smoothing may still need beside the plotted value.
-          let mb=1+i*rawStride+(hasRaw?1:0);
-          let lo=hasRange?u.data[mb][pi]:null,hi=hasRange?u.data[mb+1][pi]:null;
-          let rs,range=false;
-          if(lo==null||hi==null||lo==hi){
-            let rv=hasRaw?u.data[1+i*rawStride][pi]:(isSmoothed?lo:null);
-            rs=rv==null?'':rv.toPrecision(4);
-          }else{
-            rs=lo.toPrecision(4)+'\u2013'+hi.toPrecision(4);range=true;
-          }
+          // A single raw value adds information beside a smoothed value, a dash or a logged NaN or infinity.
+          let minCol=firstCol+(hasRaw?1:0);
+          let lo=hasRange?u.data[minCol][slot]:null,hi=hasRange?u.data[minCol+1][slot]:null;
+          let range=lo!==hi,rs='';
+          if(range)rs=lo.toPrecision(4)+'\u2013'+hi.toPrecision(4);
+          else if(sample!=null&&(isSmoothed||value==null))rs=sample.toPrecision(4);
           let first=!gray&&rs?(range?' kymo-tip-range':' kymo-tip-rawval'):'';
           if(first)gray=true;
           row+='<span class="kymo-tip-raw'+first+'">'+rs+'</span>';

@@ -10,6 +10,7 @@ const template = read("create.js").replace(/\n$/, "");
 const hover = read("hover.js");
 const zoomMath = read("zoom_math.js").replace(/\n$/, "");
 const hoverPoints = read("hover_points.js");
+const highlight = read("highlight.js");
 
 let passed = 0;
 function test(name, run) {
@@ -20,10 +21,14 @@ function test(name, run) {
 // Two values within `tol`, 1e-12 unless given.
 const near = (a, b, tol = 1e-12) => assert.ok(Math.abs(a - b) < tol, `${a} vs ${b}`);
 
-/** A chart's x axis, as ShownAxis, and the series it plots: a values line per label. */
-function render(id, { axis = "rel", logX = false, shifted = false, logY = false, labels, hash = "cfg", extraSeries = "", nanMarkers = 0, rawStride = 0, xr = null } = {}) {
+/** Match create_js.rs's order: raw/envelope blocks, then values lines. Markers and x ranges have no series. */
+function render(id, { axis = "rel", logX = false, shifted = false, logY = false, labels, hash = "cfg", hasRaw = false, hasRange = false, smoothed = hasRaw, markers = false, xr = null } = {}) {
   const step = axis === "step";
   const time = axis === "rel" || axis === "wall";
+  const block = [];
+  if (hasRaw) block.push("{paths:linePaths,points:lonePoints()}");
+  if (hasRange) block.push("{paths:linePaths,points:lonePoints('#123456',1.5)}", "{paths:linePaths,points:{show:false}}");
+  const lines = labels.map(label => `{'label':'${label}','stroke':'#123456','width':1.5,'spanGaps':true,'paths':linePaths,'points':lonePoints()}`);
   const tokens = {
     __KYMO_HOVER__: hover,
     __KYMO_ZOOM_MATH__: zoomMath,
@@ -31,18 +36,18 @@ function render(id, { axis = "rel", logX = false, shifted = false, logY = false,
     __KYMO_AXIS_FONT_SIZE__: "12",
     __KYMO_X_AXIS_SIZE__: "23",
     __KYMO_Y_AXIS_MIN_SIZE__: "35",
-    __KYMO_RAW_STRIDE__: String(rawStride),
-    __KYMO_HAS_RAW__: "false",
-    __KYMO_HAS_RANGE__: "false",
-    __KYMO_SMOOTHED__: "false",
+    __KYMO_RAW_STRIDE__: String(block.length),
+    __KYMO_HAS_RAW__: String(hasRaw),
+    __KYMO_HAS_RANGE__: String(hasRange),
+    __KYMO_SMOOTHED__: String(smoothed),
     __KYMO_HAS_XRANGE__: String(!!xr),
-    __KYMO_NAN_MARKERS__: String(nanMarkers),
+    __KYMO_NAN_MARKERS__: String(markers ? labels.length : 0),
     __KYMO_ZOOM_REFETCH__: String(step),
     // A zero-present log x plots x+1 in the wire's units (ChartJsConfig::log_shift): the step zoom geometry shifts by 1, readouts by 1 step or 1 ms.
     __KYMO_READOUT_X_SHIFT__: !shifted ? "0" : time ? "0.001" : "1",
     __KYMO_X_DISTR__: logX ? "3" : "1",
     __KYMO_Y_DISTR__: logY ? "3" : "1",
-    __KYMO_SERIES_LIST__: "{}," + labels.map(label => `{'label':'${label}','stroke':'#123456','width':1.5,'spanGaps':true,'paths':linePaths,'points':lonePoints()}`).join(",") + extraSeries,
+    __KYMO_SERIES_LIST__: ["{}", ...labels.flatMap(() => block), ...lines].join(","),
     __KYMO_LABELS__: labels.map(label => `'${label}'`).join(","),
     __KYMO_COLORS__: labels.map(() => "'#123456'").join(","),
     __KYMO_RUN_IDS__: labels.map(label => `'${label}'`).join(","),
@@ -76,6 +81,7 @@ function element(id = "", scroll = () => 0) {
     left: 0, width: 400,
     getBoundingClientRect() { return { left: this.left - scroll(), top: 0, right: this.left + this.width - scroll(), bottom: 220, width: this.width, height: 220 }; },
     appendChild() {}, closest() { return null; },
+    querySelectorAll() { return []; },
     fire(type, event) { for (const fn of listeners[type] || []) fn(event); },
   };
 }
@@ -110,7 +116,7 @@ function page({ dpr = 1, singleClick = false } = {}) {
       // At a device pixel ratio above 1, uPlot scales its fonts, so the canvas measures in device pixels.
       this.ctx = { font: "", measureText: text => ({ width: 7 * text.length * dpr }) };
       this.cursor = { sync: { key: opts.cursor.sync.key }, idx: null, left: 0, top: 0 };
-      this.series = opts.series;
+      this.series = opts.series.map(s => ({ alpha: 1, ...s }));
       this.axes = opts.axes;
       // uPlot's default x ranger widens a single value by about its own magnitude (10 -> 0..20); this fake's widen pads it by 1, which the one-value checks pin.
       const widen = (u, min, max) => min != null && min === max ? [min - 1, max + 1] : [min, max];
@@ -120,6 +126,7 @@ function page({ dpr = 1, singleClick = false } = {}) {
       this.width = opts.width;
       this.height = opts.height;
       this.resizes = 0;
+      for (const hook of opts.hooks.setData) hook(this);
       this.fitX();
       this.axes[1]._values = [];
       this.layout();
@@ -140,6 +147,7 @@ function page({ dpr = 1, singleClick = false } = {}) {
     // An auto-ranged x follows the data, and as in uPlot's commit, only a range that changes runs the setScale hooks, before any layout change.
     setData(data) {
       this.data = data;
+      for (const hook of this.opts.hooks.setData) hook(this);
       const x = data[0], [min, max] = this.scales.x.range(this, x[0], x[x.length - 1], "x");
       if (this.opts.scales.x.auto(this) && (min !== this.scales.x.min || max !== this.scales.x.max)) this.setScale("x", { min, max });
       else this.rebuilds++;
@@ -162,12 +170,12 @@ function page({ dpr = 1, singleClick = false } = {}) {
     documentElement: { getAttribute: name => (singleClick && name === "data-kymo-single-click-unzoom" ? "true" : null) },
     addEventListener() {},
     getElementById(id) { return nodes[id] || null; },
+    querySelector() { return null; },
     createElement() { const node = element(); created.push(node); return node; },
   };
   const window = {
     __kymo_charts: {},
     __kymo_data: {},
-    __kymo_applyHl() {}, __kymo_refreshHl() {}, __kymo_setHl() {}, __kymo_retagRows() {},
     addEventListener(type, fn) { (windowListeners[type] ||= []).push(fn); },
     removeEventListener(type, fn) { windowListeners[type] = (windowListeners[type] || []).filter(f => f !== fn); },
     innerWidth: 1000, innerHeight: 800, scrollX: 0,
@@ -180,9 +188,10 @@ function page({ dpr = 1, singleClick = false } = {}) {
     Path2D: class { ops = []; rect(...args) { this.ops.push(["rect", ...args]); } arc(...args) { this.ops.push(["arc", ...args]); } },
   });
   vm.runInContext(hoverPoints, context);
+  vm.runInContext(highlight, context);
   return {
     window,
-    /** A chart over `x`, plotting `options.columns` (NaN for a gap; default x / 10), one series each, with a step chart's bucket x ranges, `options.xr`, after them; `options.stepOpen`, on its x column, says its step answer had no right bound. */
+    /** A chart over `x`. `options.columns` are in uPlot's order (NaN for a gap; default one line, x / 10), with a step chart's bucket x ranges, `options.xr`, after them; `options.stepOpen`, on its x column, says its step answer had no right bound. */
     create(id, x, options = {}) {
       nodes[id] ||= element(id, scroll);
       const columns = options.columns ?? [x.map(v => v / 10)];
@@ -384,10 +393,89 @@ test("a line builder gets the stroked range narrowed to its samples; an empty co
   assert.equal(empty.paths(c, 2, 0, 5).flags, 0, "an empty column gets a stand-in uPlot caches, without reaching the builder");
 });
 
-// Counts the element reads of chart c's column si from here on.
-function countReads(c, si = 1) {
+test("a custom x dims other runs only while the kept run has a value or marker", () => {
+  const p = page(), x = [10, 20, 30], gap = [NaN, NaN, NaN];
+  p.window.__kymo_keepHl("a", "A");
+  // B's marker keeps the same chart config even when A has none. A comes second: reading the first run's line for every run would pass with A first.
+  const columns = (line, marker) => [[1, 2, NaN], line, [NaN, NaN, 1], marker];
+  const create = () => p.create("x", x, { axis: "tokens", labels: ["b", "a"], markers: true, columns: columns(gap, gap) });
+  const c = create(), b = c.series[1];
+  // As set_data_js does; an unchanged config doesn't reach create.js.
+  const reply = (line, marker) => c.setData(p.window.__kymo_hp.nullGaps([x, ...columns(line, marker)]));
+  assert.equal(b.alpha, 1);
+  reply([NaN, 0, NaN], gap);
+  assert.equal(b.alpha, 0.25, "a value");
+  reply(gap, gap);
+  assert.equal(b.alpha, 1);
+  reply(gap, [1, NaN, NaN]);
+  assert.equal(b.alpha, 0.25, "a marker alone");
+  assert.equal(create(), c, "a same-config create updates the live chart in place");
+  assert.equal(b.alpha, 1);
+});
+
+test("a kept run's envelope counts even when its smoothed line is empty", () => {
+  const p = page(), early = [1, 2], gap = [NaN, NaN];
+  p.window.__kymo_keepHl("late", "Late");
+  const c = p.create("x", [31, 87], {
+    axis: "step", labels: ["early", "late"], hasRange: true, smoothed: true,
+    columns: [early, early, [NaN, 5], [NaN, 5], early, gap],
+  });
+  assert.equal(c.series[3]._focus, true, "the late run's min edge");
+  assert.equal(c.series[1].alpha, 0.25);
+  // Zoom past the run. Only the smoothing margin still has its samples.
+  c.setData(p.window.__kymo_hp.nullGaps([[10, 20], early, early, gap, gap, early, gap]));
+  assert.equal(c.series[1].alpha, 1, "the other run's data cannot keep this chart dimmed");
+});
+
+test("a smoothed passthrough dims peers only while the kept run has samples, even with a duplicate x", () => {
+  const early = [1, 2], late = [NaN, 5], gap = [NaN, NaN];
+  for (const hasRange of [false, true]) {
+    const p = page();
+    p.window.__kymo_keepHl("late", "Late");
+    // Raw samples share the line's columns on the wire. A duplicate custom x on the early run adds min and max columns to both runs (shared_passthrough in chart.rs).
+    const columns = sample => hasRange
+      ? [early, early, [1, 3], sample, sample, sample, early, sample]
+      : [early, sample, early, sample];
+    const c = p.create("x", [31, 87], {
+      axis: "tokens", labels: ["early", "late"], hasRaw: true, hasRange, columns: columns(late),
+    });
+    assert.equal(c.series[hasRange ? 4 : 2]._focus, true, "the late run's raw series");
+    assert.equal(c.series[1].alpha, 0.25);
+    c.setData(p.window.__kymo_hp.nullGaps([[31, 87], ...columns(gap)]));
+    assert.equal(c.series[1].alpha, 1);
+  }
+});
+
+// highlight.js's refreshHl counts on this: only a run's row, not its charts, tells it a rename.
+test("rebuilding the hovered chart, as a rename does, ends its hover", () => {
+  const p = page(), c = p.create("x", [10, 20, 30], { labels: ["a"] });
+  // uPlot runs the hover hook on every cursor move; off the plot the cursor has no column.
+  c.setCursor = ({ left }) => { c.cursor.idx = left < 0 ? null : 1; c.opts.hooks.setCursor[0](c); };
+  p.window.__kymo_hoversrc = "x";
+  c.setCursor({ left: 20 });
+  assert.equal(p.window.__kymo_hlrun, "a");
+  p.create("x", [10, 20, 30], { labels: ["a"], hash: "renamed" });
+  assert.equal(p.window.__kymo_hlrun, null);
+});
+
+test("a kept run's marker check and the draw hook share one index per reply", () => {
+  const p = page(), x = [10, 20, 30], gap = [NaN, NaN, NaN];
+  const columns = [gap, [1, NaN, 3], gap, [NaN, 1, NaN]];
+  p.window.__kymo_keepHl("a", "A");
+  const c = p.create("m", x, { axis: "tokens", labels: ["a", "b"], markers: true, columns });
+  // B's marker moves from 20 to 30. Drawing must use the new reply's index.
+  const data = p.window.__kymo_hp.nullGaps([x, gap, [1, 2, NaN], gap, [NaN, NaN, 1]]);
+  const reads = countReads(data, 3);
+  c.setData(data);
+  assert.equal(reads.n, x.length, "the point check indexed A's empty marker column");
+  assert.deepEqual(drawCircles(c), [[30, 1]]);
+  assert.equal(reads.n, x.length, "drawing did not scan it again");
+});
+
+// Counts the element reads of column si from here on.
+function countReads(data, si = 1) {
   const reads = { n: 0 };
-  c.data[si] = new Proxy(c.data[si], { get(target, key) { if (/^\d+$/.test(String(key))) reads.n++; return target[key]; } });
+  data[si] = new Proxy(data[si], { get(target, key) { if (/^\d+$/.test(String(key))) reads.n++; return target[key]; } });
   return reads;
 }
 
@@ -395,7 +483,7 @@ test("a column's gaps are scanned once per data array, and not at all when uPlot
   const p = page();
   const x = Array.from({ length: 1000 }, (_, i) => i * 10);
   const c = p.create("c", x, { columns: [x.map((_, i) => (i < 900 ? NaN : i)), x.map(() => NaN)] });
-  const reads = countReads(c), empty = countReads(c, 2);
+  const reads = countReads(c.data), empty = countReads(c.data, 2);
   // Each build reads the first end of uPlot's range; that end here is a gap, so the first build scans.
   assert.deepEqual(c.series[1].paths(c, 1, 0, 999).range, [900, 999]);
   assert.equal(reads.n, 1 + 901 + 1, "in from the start to the first sample, then the last slot, a sample");
@@ -411,7 +499,7 @@ test("a column's gaps are scanned once per data array, and not at all when uPlot
   assert.deepEqual(c.series[1].paths(c, 1, 949, 961).range, [949, 961]);
   assert.equal(reads.n, 1808 + 2, "both ends read, nothing scanned");
   // A window past a finished run's end: only the end on a gap is scanned, not the gap before the run's start.
-  const run = p.create("r", x, { columns: [x.map((_, i) => (i >= 100 && i < 900 ? i : NaN))] }), runReads = countReads(run);
+  const run = p.create("r", x, { columns: [x.map((_, i) => (i >= 100 && i < 900 ? i : NaN))] }), runReads = countReads(run.data);
   assert.deepEqual(run.series[1].paths(run, 1, 850, 999).range, [850, 899]);
   assert.equal(runReads.n, 1 + 1 + 101, "the start, a sample; the end, a gap, scanned back to the last sample");
 });
@@ -440,32 +528,44 @@ test("uPlot gets a line's mark through points.show, which is also what it draws,
   assert.notEqual(s.points.show(c, 1), mark, "a rebuilt path builds its own");
 });
 
-test("the draw hook paints data-only NaN markers with their run's values-line alpha", () => {
-  // With raw blocks of two, the hook reads run i's alpha at lineBase + i, series 5 and 6 (placeholders here: the harness lists its lines first), so reading a block's series or the other run's fails.
-  const col = [1, 2, 3];
-  const c = page().create("n", [0, 10, 20], { labels: ["a", "b"], columns: [col, col, col, col, col, col, [NaN, 1, NaN], [1, NaN, NaN]], extraSeries: ",{},{},{},{}", nanMarkers: 2, rawStride: 2 });
-  c.series[5].alpha = 0.25;
-  c.series[6].alpha = 0.5;
+// Runs the draw hook: each border circle's x and opacity, in paint order.
+function drawCircles(c) {
   const arcs = [];
   c.ctx = { save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, stroke() {}, arc: x => arcs.push([x, c.ctx.globalAlpha]) };
   c.opts.hooks.draw[0](c);
-  assert.deepEqual(arcs, [[10, 0.25], [0, 0.5]]);
+  return arcs;
+}
+
+test("the highlighted run's border circle is drawn over the others at its x", () => {
+  const p = page(), marker = [1, NaN];
+  const c = p.create("n", [0, 10], { labels: ["a", "b"], markers: true, columns: [[NaN, 2], [NaN, 3], marker, marker] });
+  p.window.__kymo_keepHl("a", "A");
+  p.frame();
+  assert.deepEqual(drawCircles(c), [[0, 0.25], [0, 1]]);
+});
+
+test("the draw hook paints data-only NaN markers with their run's values-line alpha", () => {
+  // Give just the values lines distinct alphas so reading either envelope edge fails.
+  const col = [1, 2, 3];
+  const c = page().create("n", [0, 10, 20], { labels: ["a", "b"], hasRange: true, markers: true, columns: [col, col, col, col, col, col, [NaN, 1, NaN], [1, NaN, NaN]] });
+  c.series[5].alpha = 0.25;
+  c.series[6].alpha = 0.5;
+  assert.deepEqual(drawCircles(c), [[10, 0.25], [0, 0.5]]);
 });
 
 // The fake places x and y one CSS pixel per unit, y counting down from 200 (its y scale is 0 to 200); at device pixel ratio 2 kymo's 5 px dot is 10 device px. This plot box starts 20 device px in and 16 down, off the canvas origin as a real one sits right of the y axis and below kymo's top padding.
 test("an envelope's lone bucket is a bar from its min to its max, or a dot when they're within a dot; none outside the scales", () => {
   const mark = (min, max, window, x = [0, 10, 20]) => {
     const c = page({ dpr: 2 }).create("e", x, {
-      labels: ["run"],
-      columns: [[NaN, NaN, NaN], [NaN, min, NaN], [NaN, max, NaN]],
-      extraSeries: ",{'paths':linePaths,'points':lonePoints('#123456',1.5)},{'paths':linePaths,'points':{show:false}}",
+      labels: ["run"], hasRange: true,
+      columns: [[NaN, min, NaN], [NaN, max, NaN], [NaN, (min + max) / 2, NaN]],
     });
     c.bbox = { left: 20, top: 16, width: 800, height: 400 };
     if (window) c.setScale("x", window);
-    const s = c.series[2];
+    const s = c.series[1];
     assert.deepEqual([s.points.width, s.points.fill, s.points.bar], [0, "#123456", 1.5]);
-    s._paths = s.paths(c, 2, 0, 2);
-    const built = s.points.show(c, 2);
+    s._paths = s.paths(c, 1, 0, 2);
+    const built = s.points.show(c, 1);
     return built && built.fill.ops;
   };
   // x 10 is device px 40; y 7 is 402, 12 is 392: 10 device px apart, a dot.
@@ -637,6 +737,29 @@ test("the relative-time readout names the hovered time to a tenth of a second", 
   p.create("t", [42.5, 18100.25]);
   assert.equal(readout(p, "t", 0), "42.5s");
   assert.equal(readout(p, "t", 1), "5:01:40.3");
+});
+
+test("hover finds the late run only in the second slot in every column layout", () => {
+  const p = page();
+  const labels = ["dense", "late"], dense = [2, 3], late = [NaN, 5];
+  // Passthrough raw samples share the line's slots, even with duplicate x values (chart_delta.rs).
+  p.create("line", [0, 10], { labels, columns: [dense, late] });
+  p.create("raw", [0, 10], { labels, hasRaw: true, columns: [[2, 4], late, dense, late] });
+  p.create("duplicates", [0, 10], { labels, hasRaw: true, hasRange: true, columns: [
+    [2, 4], [2, 4], [2, 4], late, [NaN, 4], [NaN, 6], dense, late,
+  ] });
+  // Only the downsampled chart can have finite samples past the center and no smoothed value.
+  p.create("band", [1.5, 5.5], { labels, axis: "step", hasRange: true, smoothed: true,
+    columns: [[1, 2], [3, 4], late, [NaN, 6], dense, [NaN, NaN]], xr: [[0, 4], [3, 7]],
+  });
+  function rows(id, idx) {
+    readout(p, id, idx);
+    return Array.from(p.tipOf(id).innerHTML.matchAll(/kymo-tip-val"[^>]*>([^<]*)</g), match => match[1]);
+  }
+  for (const id of ["line", "raw", "duplicates", "band"]) {
+    assert.deepEqual(rows(id, 0), ["2.000"], id);
+    assert.deepEqual(rows(id, 1), id === "band" ? ["3.000", "—"] : ["5.000", "3.000"], id);
+  }
 });
 
 test("a rebuild for anything but the x axis keeps a client-side zoom", () => {
@@ -941,7 +1064,7 @@ test("a rebuild during a selection carries the window it started from", () => {
 
 test("every column but x reaches uPlot with null gaps, on a new chart and on a same-config create", () => {
   // A values line and its data-only marker column, each with NaN gaps.
-  const p = page(), opts = { labels: ["a"], nanMarkers: 1 };
+  const p = page(), opts = { labels: ["a"], markers: true };
   const c = p.create("g", [0, 10, 20], { ...opts, columns: [[NaN, 3, NaN], [2, NaN, NaN]] });
   assert.deepEqual(Array.from(c.data.slice(1), col => Array.from(col)), [[null, 3, null], [2, null, null]]);
   assert.equal(p.create("g", [0, 10, 20], { ...opts, columns: [[5, NaN, NaN], [NaN, NaN, 1]] }), c, "a same-config create updates the live chart through setData");

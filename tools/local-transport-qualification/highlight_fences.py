@@ -4,16 +4,18 @@ A notice above the page drops a resting pointer's hover, and a change in the gri
 
 A kept run:
 - holds the highlight against sidebar and chart hover, their leaves included, with the hover dot on its sample and the readout marking it;
-- moves on another row's Keep, and survives hiding its run (the chart without it is then drawn undimmed) and a refresh that still lists it;
+- moves on another row's Keep, and survives hiding its run (a chart without it, or with no point of it, is drawn undimmed) and a refresh that still lists it;
 - pauses on a run page, and ends when the run leaves the run list (a restore brings it back unkept), on leaving the project (with a pointer resting on a chart) and on a reload;
 - with same-name grouping on, lifts its run's name group, and a rename moves it to the new name's group;
-- clears from its row's menu, its row's padlock or, while the filter hides its row or its marker is off, the header's padlock, in bulk mode too; hover then moves the highlight again. An inline rename, and bulk mode, show no row padlock. Keeping a run ends a drag.
+- clears from its row's menu, its row's padlock or, while the filter hides its row or its marker is off, the header's padlock, in bulk mode too; hover then moves the highlight again. An inline rename, and bulk mode, show no row padlock.
 
-A keyboard press on the row's padlock moves focus to its dots, and on the header's to the run filter, as does focus on the row's when the header's is clicked; with the pointer resting on a chart, the row's re-reads that chart at once.
+A keyboard press on the row's padlock moves focus to its dots, and on the header's to the run filter; with the pointer resting on a chart, the row's re-reads that chart at once.
 
 In a narrow sidebar, a marker click that brings out the header's padlock, flips its action's label or adds a digit to its count leaves the header's size, and so the rows, where they were; the header updates at the press.
 
 Each hold is checked against a positive control: hover moves the highlight before anything is kept, so an unchanged highlight afterwards is the kept run and not a hover that never landed.
+
+With nothing kept, a row's hover follows its run's rename, and ends when bulk mode starts or the row leaves the list under a resting pointer.
 
 Run against a local dx serve:
 
@@ -70,22 +72,25 @@ def checks(page, url: str) -> None:
     project_url = f"{url.rstrip('/')}/{PROJECT}/"
     page.goto(project_url, wait_until="domcontentloaded")
     page.wait_for_function(f"({CHART})() != null", timeout=30_000)
-    row_a, row_b = (
-        page.locator(f'.sidebar-run[data-run-id="{run}"]') for run in (A, B)
-    )
+
+    def row(run_id: str):
+        return page.locator(f'.sidebar-run[data-run-id="{run_id}"]')
+
+    row_a, row_b = row(A), row(B)
 
     def expect_highlighted(run_id) -> None:
         page.wait_for_function(
-            "run => (window.__kymo_hlrun ?? null) === run", arg=run_id, timeout=5_000
+            "run => window.__kymo_hlrun === run", arg=run_id, timeout=5_000
         )
 
     def on_chart(snippet: str, arg=None):
         return page.evaluate(f"arg => ({snippet})(({CHART})(), arg)", arg)
 
-    def expect_alpha(run_id: str, alpha) -> None:
+    def expect_alphas(alphas: dict) -> None:
+        """Each run's opacity, all read at once: one by one, a chart rebuilt in between could satisfy them in turn."""
         page.wait_for_function(
-            f"([runId, alpha]) => ({ALPHA})(({CHART})(), runId) === alpha",
-            arg=[run_id, alpha],
+            f"alphas => {{ const c = ({CHART})(); return Object.entries(alphas).every(([runId, alpha]) => ({ALPHA})(c, runId) === alpha); }}",
+            arg=alphas,
             timeout=20_000,
         )
 
@@ -117,24 +122,12 @@ def checks(page, url: str) -> None:
         )
         assert state["readout"], "the readout is hidden"
 
-    def relist(runs) -> None:
-        """Answer `runs` from now on, and make the dashboard refetch them; the caller waits for what the reply changes."""
-        fixture.runs[:] = runs
-        # A reconnect makes the dashboard refetch ListRuns.
-        for socket in list(fixture.sockets):
-            socket.close()
+    # Answers these runs from now on, and makes the dashboard refetch them; the caller waits for what the reply changes.
+    relist = fixture.push_runs
 
     def keep(run_id) -> None:
-        press_menu_item(
-            page.locator(f'.sidebar-run[data-run-id="{run_id}"]'), "Keep highlighted"
-        )
+        press_menu_item(row(run_id), "Keep highlighted")
         expect_kept(run_id)
-
-    def shown_map() -> dict:
-        """Each listed run's marker: whether it is shown on charts."""
-        return page.evaluate(
-            "() => Object.fromEntries(Array.from(document.querySelectorAll('.sidebar-run'), row => [row.dataset.runId, row.querySelector('input[type=checkbox]').checked]))"
-        )
 
     def expect_kept(run_id) -> None:
         kept = page.locator(".sidebar-run:has(> .run-kept-clear)")
@@ -142,7 +135,7 @@ def checks(page, url: str) -> None:
         if run_id is not None:
             expect(kept).to_have_attribute("data-run-id", run_id)
         # A listed kept run shown on charts clears from its own row, so the header shows no padlock, only its place.
-        expect(page.locator(".sidebar-kept-clear")).to_have_count(0)
+        expect(page.locator("#sidebar-kept-clear")).to_have_count(0)
         expect(page.locator(".sidebar-kept-slot")).to_have_count(
             0 if run_id is None else 1
         )
@@ -175,10 +168,18 @@ def checks(page, url: str) -> None:
     expect(page.locator(".notice")).to_have_count(0)
     leave()
 
+    # Keyboard entry into bulk mode changes a hovered row in place. Its hover is now local, and its leave no longer clears the charts.
+    page.locator("#sidebar-trash-trigger").focus()
+    row_b.hover()
+    expect_highlighted(B)
+    page.keyboard.press("Enter")
+    expect(page.locator(".sidebar-trash-mode")).to_have_count(1)
+    expect_highlighted(None)
+    page.locator(".sidebar-trash-cancel").click()
+
     # Keep A: neither row hover nor chart hover, nor leaving them, moves it.
     keep(A)
-    expect_alpha(A, 1)
-    expect_alpha(B, 0.25)
+    expect_alphas({A: 1, B: 0.25})
     row_b.hover()
     render_turn(page)
     expect_highlighted(A)
@@ -190,7 +191,20 @@ def checks(page, url: str) -> None:
     leave()
     render_turn(page)
     expect_highlighted(A)
-    expect_alpha(B, 0.25)
+    expect_alphas({B: 0.25})
+
+    # A reply that leaves A no point, as a custom x can, undims the chart, and one that brings a point dims it again; a reply swaps the chart's data in place.
+    on_chart(
+        """(chart, run) => {
+            const line = chart.__kymo_copy.lineBase + chart.__kymo_hl.runs.indexOf(run);
+            window.fenceData = chart.data;
+            chart.setData(chart.data.map((column, i) => i === line ? Array.from(column, () => null) : column));
+        }""",
+        A,
+    )
+    expect_alphas({B: 1})
+    on_chart("chart => chart.setData(window.fenceData)")
+    expect_alphas({B: 0.25})
 
     # A maximized chart keeps its hover while the grid behind it changes, which moves nothing in it.
     page.get_by_title("Maximize", exact=True).click()
@@ -209,43 +223,41 @@ def checks(page, url: str) -> None:
 
     # Hiding the kept run keeps it, and the header shows its padlock; its chart, now without it, is undimmed until it shows again.
     row_a.locator(".run-marker-toggle").click()
-    expect_alpha(A, None)
-    expect_alpha(B, 1)
+    expect_alphas({A: None, B: 1})
     expect(row_a.locator(".run-kept-clear")).to_have_count(1)
-    expect(page.locator(".sidebar-kept-clear")).to_have_count(1)
+    expect(page.locator("#sidebar-kept-clear")).to_have_count(1)
     expect_highlighted(A)
     row_a.locator(".run-marker-toggle").click()
     expect_kept(A)
-    expect_alpha(A, 1)
-    expect_alpha(B, 0.25)
+    expect_alphas({A: 1, B: 0.25})
     # Bulk mode keeps it highlighted. A listed kept run shown on charts has no padlock there; a hidden one's row has none either, but the header's clears it.
     page.locator("#sidebar-trash-trigger").click()
     expect(page.locator(".sidebar-trash-mode")).to_have_count(1)
     expect(
-        page.locator(".run-kept-clear, .sidebar-kept-clear, .sidebar-kept-slot")
+        page.locator(".run-kept-clear, #sidebar-kept-clear, .sidebar-kept-slot")
     ).to_have_count(0)
     page.locator(".sidebar-trash-cancel").click()
     row_a.locator(".run-marker-toggle").click()
-    expect(page.locator(".run-kept-clear, .sidebar-kept-clear")).to_have_count(2)
+    expect(page.locator(".run-kept-clear, #sidebar-kept-clear")).to_have_count(2)
     expect(page.locator(".sidebar-kept-slot")).to_have_count(0)
     page.locator("#sidebar-trash-trigger").click()
     expect(page.locator(".sidebar-trash-mode")).to_have_count(1)
     expect(page.locator(".run-kept-clear")).to_have_count(0)
-    expect(page.locator(".sidebar-kept-clear")).to_have_count(1)
+    expect(page.locator("#sidebar-kept-clear")).to_have_count(1)
     expect_highlighted(A)
-    page.locator(".sidebar-kept-clear").click()
+    page.locator("#sidebar-kept-clear").click()
     page.wait_for_function("window.__kymo_keptMatch === null", timeout=10_000)
-    expect(page.locator(".sidebar-kept-clear")).to_have_count(0)
+    expect(page.locator("#sidebar-kept-clear")).to_have_count(0)
     page.locator(".sidebar-trash-cancel").click()
     expect(page.locator(".sidebar-trash-mode")).to_have_count(0)
     expect_kept(None)
     row_a.locator(".run-marker-toggle").click()
-    expect_alpha(A, 1)
+    expect_alphas({A: 1})
     keep(A)
 
     # Another row's Keep moves the kept run there.
     keep(B)
-    expect_alpha(A, 0.25)
+    expect_alphas({A: 0.25})
 
     # A run page pauses it, with no run list to show or clear it there; the dashboard gets it back.
     row_a.locator(".run-details-link").click()
@@ -258,7 +270,7 @@ def checks(page, url: str) -> None:
     # But its run leaving the list while a run page shows clears it, and its restore brings it back unkept. The run page's chart names A as the run list does (GetRun names it by its id), so a name for A in each reply shows the dashboard took that reply: B is back before the run list mounts again, which must find nothing kept.
     row_a.locator(".run-details-link").click()
     page.wait_for_url(lambda url: url != project_url, timeout=10_000)
-    for runs, name in (([A, C], "without-b"), (list(RUNS), "with-b")):
+    for runs, name in (([A, C], "without-b"), (RUNS, "with-b")):
         fixture.names[A] = name
         relist(runs)
         page.wait_for_function(
@@ -282,7 +294,7 @@ def checks(page, url: str) -> None:
     relist([run for run in RUNS if run != B])
     expect(row_b).to_have_count(0)
     expect_kept(None)
-    relist(list(RUNS))
+    relist(RUNS)
     expect(row_b).to_have_count(1)
     expect_kept(None)
     # Off the rows, which the relists reordered under the pointer.
@@ -296,9 +308,9 @@ def checks(page, url: str) -> None:
     field = page.locator(".sidebar-filter")
     field.fill("no run matches this filter")
     expect(row_b).to_have_count(0)
-    page.locator(".sidebar-kept-clear").click()
+    page.locator("#sidebar-kept-clear").click()
     expect_highlighted(None)
-    expect(page.locator(".sidebar-kept-clear")).to_have_count(0)
+    expect(page.locator("#sidebar-kept-clear")).to_have_count(0)
     field.fill("")
     expect_kept(None)
     row_a.hover()
@@ -306,7 +318,7 @@ def checks(page, url: str) -> None:
     # A keyboard press there clears it too, and focus, which went with the padlock, moves to the filter.
     keep(A)
     field.fill("no run matches this filter")
-    page.locator(".sidebar-kept-clear").focus()
+    page.locator("#sidebar-kept-clear").focus()
     page.keyboard.press("Enter")
     expect(field).to_be_focused()
     field.fill("")
@@ -332,14 +344,6 @@ def checks(page, url: str) -> None:
     expect(row_a.locator(".run-overflow-trigger")).to_be_focused()
     expect_highlighted(B)
     expect_dot_on(B, idx)
-    # Focus on one padlock goes with the keep when the other clears it: the row's, focused, as the header's is clicked, moves to the header's heir.
-    keep(A)
-    row_a.locator(".run-marker-toggle").click()
-    row_a.locator(".run-kept-clear").focus()
-    page.locator(".sidebar-kept-clear").click()
-    expect_kept(None)
-    expect(field).to_be_focused()
-    row_a.locator(".run-marker-toggle").click()
 
     # An inline rename leaves the row no padlock, and Escape brings it back.
     keep(A)
@@ -371,58 +375,41 @@ def checks(page, url: str) -> None:
     row_b.hover()
     expect_highlighted(B)
 
-    # Keeping a run ends a drag, as the padlock's place it adds can rewrap a narrow header under the held pointer: with a press held on A's marker, a keyboard Keep on B, then a move across B to C's marker, changes neither.
-    shown_before = shown_map()
-    marker = row_a.locator(".run-marker-toggle").bounding_box()
-    page.mouse.move(
-        marker["x"] + marker["width"] / 2, marker["y"] + marker["height"] / 2
-    )
-    page.mouse.down()
-    render_turn(page)
-    row_b.locator(".run-overflow-trigger").focus()
-    page.keyboard.press("Enter")
-    row_b.locator(".run-overflow-menu:popover-open").get_by_role(
-        "button", name="Keep highlighted", exact=True
-    ).focus()
-    page.keyboard.press("Enter")
-    expect_kept(B)
-    marker = page.locator(
-        f'.sidebar-run[data-run-id="{C}"] .run-marker-toggle'
-    ).bounding_box()
-    page.mouse.move(
-        marker["x"] + marker["width"] / 2, marker["y"] + marker["height"] / 2, steps=4
-    )
-    page.mouse.up()
-    render_turn(page)
-    assert shown_map() == {**shown_before, A: not shown_before[A]}, (
-        f"the drag went on past the Keep: {shown_before} to {shown_map()}"
-    )
-    row_a.locator(".run-marker-toggle").click()
-    press_menu_item(row_b, "Clear highlight")
-    expect_kept(None)
-
-    # With same-name grouping on, keeping A lifts its name's group: A alone, then, once A is renamed to B's name (here from elsewhere), A and B, and back to A alone after another rename. The third run stays dimmed: a stale or wrong name would find no group on the chart and leave it undimmed.
+    # From here to the header's checks, same-name grouping is on.
     page.evaluate(
         "localStorage.setItem('kymo_user_config_v1', JSON.stringify({highlight_same_name: true}))"
     )
     page.reload(wait_until="domcontentloaded")
     page.wait_for_function(f"({CHART})() != null", timeout=30_000)
+    # With nothing kept, a hovered row's group follows a rename. Then a rename out of the filter removes the hovered row, the list's last, from under the pointer, which sends no mouseleave.
+    row_b.hover()
+    expect_alphas({A: 0.25})
+    fixture.names[B] = A
+    relist(RUNS)
+    expect_alphas({A: 1, C: 0.25, B: 1})
+    field.fill(A)
+    row_b.hover()
+    expect_highlighted(B)
+    fixture.names.clear()
+    relist(RUNS)
+    expect(row_b).to_have_count(0)
+    expect_highlighted(None)
+    expect_alphas({C: 1})
+    field.fill("")
+    leave()
+    # Keeping A lifts its name's group: A alone, then, once A is renamed to B's name (here from elsewhere), A and B, and back to A alone after another rename. The third run stays dimmed: a stale or wrong name would find no group on the chart and leave it undimmed.
     keep(A)
-    expect_alpha(B, 0.25)
+    expect_alphas({B: 0.25})
     fixture.names[A] = B
-    relist(list(RUNS))
-    expect_alpha(A, 1)
-    expect_alpha(B, 1)
-    expect_alpha(C, 0.25)
+    relist(RUNS)
+    expect_alphas({A: 1, B: 1, C: 0.25})
     expect_kept(A)
     # The hover dot goes to the group's sample under the pointer, B's where it is nearest, and the readout marks the group; once the group is A alone, both go to A again.
     expect_dot_on(B, hover_b(), {A, B})
     leave()
     fixture.names.clear()
-    relist(list(RUNS))
-    expect_alpha(A, 1)
-    expect_alpha(B, 0.25)
-    expect_alpha(C, 0.25)
+    relist(RUNS)
+    expect_alphas({A: 1, B: 0.25, C: 0.25})
     expect_dot_on(A, hover_b())
     leave()
     page.evaluate("localStorage.removeItem('kymo_user_config_v1')")
@@ -442,9 +429,7 @@ def checks(page, url: str) -> None:
     def narrow_click(run: str) -> None:
         """Press `run`'s marker, move a pixel and release: the count changes at the press and stays changed, and the header's geometry never changes."""
         before = header_state()
-        marker = page.locator(
-            f'.sidebar-run[data-run-id="{run}"] .run-marker-toggle'
-        ).bounding_box()
+        marker = row(run).locator(".run-marker-toggle").bounding_box()
         x, y = marker["x"] + marker["width"] / 2, marker["y"] + marker["height"] / 2
         page.mouse.move(x, y)
         page.mouse.down()
@@ -462,7 +447,9 @@ def checks(page, url: str) -> None:
         )
 
     def expect_shown(runs) -> None:
-        shown = shown_map()
+        shown = page.evaluate(
+            "() => Object.fromEntries(Array.from(document.querySelectorAll('.sidebar-run'), row => [row.dataset.runId, row.querySelector('input[type=checkbox]').checked]))"
+        )
         assert shown == {run: run in runs for run in fixture.runs}, (
             f"shown on charts: {shown}"
         )
@@ -477,11 +464,11 @@ def checks(page, url: str) -> None:
         page.wait_for_selector(".sidebar-run", timeout=30_000)
 
     # A narrow header keeps its height through a click, so the rows stay under the pointer and the click changes its run alone. Hiding the kept run brings out the header's padlock, into the place the header held for it while the run was kept.
-    narrow("10", list(RUNS))
+    narrow("10", RUNS)
     keep(B)
     narrow_click(B)
     expect_shown([A, C])
-    expect(page.locator(".sidebar-kept-clear")).to_have_count(1)
+    expect(page.locator("#sidebar-kept-clear")).to_have_count(1)
     # Showing a run where every run is hidden turns the header's Show all listed into Hide all, which keeps the width the longer label needs.
     narrow("13", [])
     press_menu_item(row_b, "Keep highlighted")

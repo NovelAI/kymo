@@ -24,12 +24,6 @@ pub fn MetricGrid() -> Element {
     use_effect(move || state.grid_mounted.set(true));
     use_drop(move || state.grid_mounted.set(false));
 
-    // Discovery is scoped to the shown runs, so with none shown on the
-    // project page an empty layout means "show a run", not "this project
-    // has no charts". A run page always has its run.
-    let no_runs_visible =
-        state.current_run.read().is_none() && state.selected_runs.read().is_empty();
-
     match layout.as_ref() {
         None => rsx! {
             div { class: "empty-state", "Loading metrics..." }
@@ -43,7 +37,8 @@ pub fn MetricGrid() -> Element {
                 ondragleave: move |event: DragEvent| drag.leave(&event, list.peek().as_ref()),
                 ondrop: move |event: DragEvent| drag.drop(state, &event),
                 if config.sections.is_empty() {
-                    if no_runs_visible {
+                    // Discovery is scoped to the shown runs, so with none shown on the project page an empty layout means "show a run", not "this project has no charts"; a run page always has its run. Read here, so a grid with sections doesn't rerender at every selection change.
+                    if state.current_run.read().is_none() && state.selected_runs.read().is_empty() {
                         div { class: "empty-state", "Show a run in the sidebar to see its charts." }
                     } else {
                         div { class: "empty-state", "No sections. Add one to get started." }

@@ -30,36 +30,26 @@ function row(dataset) {
 }
 
 function fixture(setting, initialSidebar = []) {
-  let pending, sidebar, sidebarBody;
+  let pending, sidebar, trashMode;
   const attributes = new Map();
   const work = { frames: 0, sidebarQueries: 0, tipQueries: 0 };
   if (setting !== undefined) attributes.set("data-kymo-highlight-same-name", setting);
-  function setSidebar(rows) {
-    sidebar = rows;
-    sidebarBody = rows === null ? null : {
-      querySelectorAll(selector) {
-        work.sidebarQueries++;
-        if (selector === ".sidebar-run-hl") {
-          return rows.filter((node) => node.classList.contains("sidebar-run-hl"));
-        }
-        const match = /^\.sidebar-run\[data-run-(id|name)="([^"]*)"\]$/.exec(selector);
-        assert.ok(match, `unexpected selector ${selector}`);
-        const value = match[2].replace(/\\([0-9a-f]+) /g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)));
-        return rows.filter((node) => node.dataset[match[1]] === value);
-      },
-      querySelector(selector) {
-        return this.querySelectorAll(selector)[0] ?? null;
-      },
-    };
-  }
+  const setSidebar = (rows, trash = false) => { sidebar = rows; trashMode = trash; };
   setSidebar(initialSidebar);
   const document = {
     documentElement: { getAttribute: (name) => attributes.get(name) ?? null },
-    querySelector(selector) {
+    getElementById(id) {
       work.sidebarQueries++;
-      assert.equal(selector, ".sidebar-body");
-      return sidebarBody;
+      if (id === "sidebar-body") return sidebar && { querySelectorAll };
+      const node = sidebar?.find((row) => `sidebar-run-${row.dataset.id}` === id);
+      return node ? { ...node, closest: (selector) => (assert.equal(selector, ".sidebar-trash-mode"), trashMode ? {} : null) } : null;
     },
+  };
+  const querySelectorAll = (selector) => {
+    const match = /^\.sidebar-run\[data-run-name="([^"]*)"\]$/.exec(selector);
+    assert.ok(match, `unexpected selector ${selector}`);
+    const name = match[1].replace(/\\([0-9a-f]+) /g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)));
+    return sidebar.filter((node) => node.dataset.name === name);
   };
   // Hex-escape every code point to exercise selector escaping for arbitrary names.
   const window = { __kymo_charts: {}, CSS: { escape: (value) => Array.from(value, (char) => `\\${char.codePointAt(0).toString(16)} `).join("") } };
@@ -88,7 +78,7 @@ function fixture(setting, initialSidebar = []) {
     chart(name, runs, names, { rawStride = 0, colors = [], labels = [] } = {}) {
       const rows = runs.map((_, index) => row({ r: `${index}` }));
       const chart = {
-        __kymo_hl: { runs, names, rs: rawStride },
+        __kymo_hl: { runs, names, rs: rawStride, hasPoints: () => true },
         __kymo_hleff: "",
         __kymo_tip: {
           style: { display: "block" },
@@ -110,8 +100,7 @@ function fixture(setting, initialSidebar = []) {
         chart.series[1 + runs.length * rawStride + i].label = labels[i];
       }
       window.__kymo_charts[name] = chart;
-      // create.js's calls for a new chart.
-      if (window.__kymo_hlrun) window.__kymo_refreshHl(chart);
+      // create.js's call for a new chart.
       window.__kymo_applyHl(chart);
       return chart;
     },
@@ -148,36 +137,26 @@ test("browser startup installs highlighting before charts exist and preserves th
   assertHighlight(chart, [0]);
 });
 
-test("missing, remounted and replaced sidebar roots preserve live names without touching detached rows", () => {
+test("chart hover works without a sidebar, and replaced sidebar roots supply live names without touching detached rows", () => {
   const f = fixture("true", null);
   const peer = f.chart("peer", ["b", "c"], ["old", "new"]);
-  f.window.__kymo_setHl("a", "old");
+  f.window.__kymo_setHl("b", "old", "peer");
   f.flush();
   f.window.__kymo_refreshHl();
   f.flush();
   assertHighlight(peer, [0]);
 
-  // Registering the chart resolves the name from it (create.js's refresh).
-  const source = f.chart("source", ["a"], ["new"]);
-  f.flush();
-  assertHighlight(source, [0]);
-  assertHighlight(peer, [1]);
-  delete f.window.__kymo_charts.source;
-
   const detached = [row({ id: "a", name: "new" }), row({ id: "c", name: "new" })];
   f.setSidebar(detached);
-  f.window.__kymo_refreshHl();
-  f.flush();
-  assert.ok(detached.every((node) => node.classList.contains("sidebar-run-hl")));
-  f.setSidebar(null);
-  detached[0].dataset.name = "stale";
+  f.window.__kymo_setHl("a", "new");
   f.window.__kymo_refreshHl();
   f.flush();
   assertHighlight(peer, [1]);
-  f.window.__kymo_setHl(null);
+  assert.ok(detached.every((node) => node.classList.contains("sidebar-run-hl")));
+  f.setSidebar(null);
+  f.window.__kymo_keepHl(null); // The sidebar's unmount.
   f.flush();
   assertHighlight(peer, [], false);
-  assert.ok(detached.every((node) => node.classList.contains("sidebar-run-hl")));
 
   const remounted = [row({ id: "a", name: "old" }), row({ id: "b", name: "old" }), row({ id: "c", name: "new" })];
   f.setSidebar(remounted);
@@ -191,11 +170,9 @@ test("missing, remounted and replaced sidebar roots preserve live names without 
   f.flush();
   assertHighlight(peer, [1]);
   assert.deepEqual(f.sidebar.map((node) => node.classList.contains("sidebar-run-hl")), [true, false, true]);
-  assert.deepEqual(remounted.map((node) => node.classList.contains("sidebar-run-hl")), [true, true, false]);
   f.window.__kymo_setHl(null);
   f.flush();
   assert.ok(f.sidebar.every((node) => !node.classList.contains("sidebar-run-hl")));
-  assert.ok(detached.every((node) => node.classList.contains("sidebar-run-hl")));
 });
 
 test("missing and false preferences preserve single-run highlight, including tagged series", () => {
@@ -274,18 +251,38 @@ test("quotes, backslashes, newlines and Unicode in raw names remain exact across
   assertHighlight(chart, [0, 1]);
 });
 
-test("sidebar hover carries a hidden run's name and stamps all visible matching rows", () => {
+test("sidebar hover carries an unplotted run's name and stamps all visible matching rows", () => {
   const f = fixture("true");
   f.sidebar.push(row({ id: "a", name: "resume" }), row({ id: "b", name: "resume" }), row({ id: "c", name: "other" }));
   const peer = f.chart("peer", ["b", "c"], ["resume", "other"]);
-  f.window.__kymo_setHl("hidden-source", "resume");
+  f.window.__kymo_setHl("a", "resume");
   f.flush();
   assertHighlight(peer, [0]);
   assert.deepEqual(f.sidebar.map((node) => node.classList.contains("sidebar-run-hl")), [true, true, false]);
-  f.sidebar.splice(0, 2, row({ id: "newly-visible", name: "resume" }));
+  f.sidebar.splice(1, 1, row({ id: "newly-visible", name: "resume" }));
   f.window.__kymo_refreshHl();
   f.flush();
-  assert.deepEqual(f.sidebar.map((node) => node.classList.contains("sidebar-run-hl")), [true, false]);
+  assert.deepEqual(f.sidebar.map((node) => node.classList.contains("sidebar-run-hl")), [true, true, false]);
+});
+
+test("losing a row or entering Trash mode without mouseleave ends only sidebar hover", () => {
+  for (const origin of ["sidebar", "chart", "keep"]) for (const trash of [false, true]) {
+    const f = fixture("true", [row({ id: "a", name: "x" }), row({ id: "b", name: "x" })]);
+    const chart = f.chart("one", ["a", "b", "c"], ["x", "x", "y"]);
+    if (origin === "keep") f.window.__kymo_keepHl("b", "x");
+    else f.window.__kymo_setHl("b", "x", origin === "chart" ? "one" : null);
+    f.flush();
+    assertHighlight(chart, [0, 1]);
+    if (trash) f.setSidebar(f.sidebar, true);
+    else f.sidebar.pop(); // The namesake remains.
+    f.window.__kymo_refreshHl();
+    f.flush();
+    const active = origin !== "sidebar";
+    assert.equal(f.window.__kymo_hlrun, active ? "b" : null);
+    if (active) assertHighlight(chart, [0, 1]);
+    else assertHighlight(chart, [], false);
+    assert.ok(f.sidebar.every((node) => node.classList.contains("sidebar-run-hl") === active));
+  }
 });
 
 test("same-group member switches retain the latest raw ID without chart or sidebar work", () => {
@@ -341,36 +338,24 @@ test("unchanged refresh restamps replaced sidebar rows without chart work", () =
   }
 });
 
-test("renaming the same raw selection with grouping off retains the name without chart work", () => {
-  const f = fixture("false");
+test("renaming a hovered row with grouping off needs no chart work", () => {
+  const f = fixture("false", [row({ id: "a", name: "old" })]);
   const chart = f.chart("peer", ["b", "c"], ["new", "old"]);
-  f.window.__kymo_setHl("hidden", "old");
+  f.window.__kymo_setHl("a", "old");
   f.flush();
-  const work = { ...f.work };
-  f.window.__kymo_setHl("hidden", "new");
+  const frames = f.work.frames;
+  f.sidebar[0].dataset.name = "new";
+  f.window.__kymo_refreshHl();
   f.flush();
-  assert.deepEqual(f.work, work);
+  assert.equal(f.work.frames, frames);
   f.attributes.set("data-kymo-highlight-same-name", "true");
   f.window.__kymo_refreshHl();
   f.flush();
   assertHighlight(chart, [0]);
 });
 
-test("resolving a previously unknown name refreshes the active group", () => {
-  const f = fixture("true");
-  const chart = f.chart("one", ["a", "b"], [null, "resume"]);
-  f.window.__kymo_setHl("a");
-  f.flush();
-  assertHighlight(chart, [0]);
-  chart.__kymo_hl.names[0] = "resume";
-  // No fresh chart and no row: the name comes from the mounted charts.
-  f.window.__kymo_refreshHl();
-  f.flush();
-  assertHighlight(chart, [0, 1]);
-});
-
 test("changing the global setting reapplies the hovered run immediately without rebuilding charts", () => {
-  const f = fixture();
+  const f = fixture(undefined, [row({ id: "a", name: "resume" })]);
   const chart = f.chart("one", ["a", "b"], ["resume", "resume"]);
   f.window.__kymo_setHl("a", "resume");
   f.flush();
@@ -393,11 +378,11 @@ test("a rebuilt chart adopts the current name group", () => {
   assertHighlight(chart, [0]);
 });
 
-test("a live sidebar name change refreshes group membership, including Trash rows", () => {
+test("a live sidebar name change refreshes group membership", () => {
   const f = fixture("true");
   const source = row({ id: "a", name: "resume" });
-  const trash = row({ id: "b", name: "other" });
-  f.sidebar.push(source, trash);
+  const peer = row({ id: "b", name: "other" });
+  f.sidebar.push(source, peer);
   const chart = f.chart("one", ["b", "c"], ["other", "resume"]);
   f.window.__kymo_setHl("a", "resume");
   f.flush();
@@ -407,36 +392,22 @@ test("a live sidebar name change refreshes group membership, including Trash row
   f.flush();
   assertHighlight(chart, [0]);
   assert.equal(source.classList.contains("sidebar-run-hl"), true);
-  assert.equal(trash.classList.contains("sidebar-run-hl"), true);
+  assert.equal(peer.classList.contains("sidebar-run-hl"), true);
 });
 
 test("chart highlights mirror into every matching sidebar row, including Trash with grouping off and on", () => {
   for (const setting of [undefined, "false", "true"]) {
     const f = fixture(setting);
     const chart = f.chart("one", ["a", "b", "c"], ["resume", "resume", "other"]);
-    f.sidebar.push(row({ id: "a", name: "resume" }), row({ id: "a", name: "resume" }), row({ id: "b", name: "resume" }), row({ id: "c", name: "other" }));
-    f.window.__kymo_setHl("a", "resume");
+    f.setSidebar([row({ id: "a", name: "resume" }), row({ id: "b", name: "resume" }), row({ id: "c", name: "other" })], true);
+    f.window.__kymo_setHl("a", "resume", "one");
     f.flush();
     assertHighlight(chart, setting === "true" ? [0, 1] : [0]);
-    assert.deepEqual(f.sidebar.map((node) => node.classList.contains("sidebar-run-hl")), [true, true, setting === "true", false]);
+    assert.deepEqual(f.sidebar.map((node) => node.classList.contains("sidebar-run-hl")), [true, setting === "true", false]);
     f.window.__kymo_setHl(null);
     f.flush();
     assert.ok(f.sidebar.every((node) => !node.classList.contains("sidebar-run-hl")));
   }
-});
-
-test("a freshly registered source chart refreshes the name even when the sidebar source is filtered out", () => {
-  const f = fixture("true");
-  const source = f.chart("source", ["a"], ["resume"]);
-  const peer = f.chart("peer", ["b", "c"], ["other", "resume"]);
-  f.window.__kymo_setHl("a", "resume");
-  f.flush();
-  assertHighlight(peer, [1]);
-  source.__kymo_hl.names = ["other"];
-  f.window.__kymo_refreshHl(source);
-  f.flush();
-  assertHighlight(source, [0]);
-  assertHighlight(peer, [0]);
 });
 
 test("coalesced A to B to A flips retag a tooltip rebuilt during the intermediate highlight", () => {
@@ -560,6 +531,18 @@ test("a chart without the kept run is undimmed, even when keeping the hovered ru
   assertHighlight(lacks, []);
 });
 
+test("on a custom x, a kept name group is lifted while any member has a point, and leaves the chart undimmed once none has", () => {
+  const f = fixture("true");
+  const c = f.chart("tokens", ["a", "b", "c"], ["x", "x", "y"]);
+  c.__kymo_hl.hasPoints = (i) => i === 1;
+  f.window.__kymo_keepHl("a", "x");
+  f.flush();
+  assertHighlight(c, [0, 1]);
+  c.__kymo_hl.hasPoints = () => false;
+  f.window.__kymo_applyHl(c);
+  assertHighlight(c, [], false, [0, 1]);
+});
+
 test("a release with no chart under the pointer leaves nothing highlighted, a kept run or a hover alike, until the next hover", () => {
   for (const keep of [false, true]) {
     const f = fixture("false");
@@ -606,15 +589,13 @@ test("a kept run moves on another keep, groups by its name, and takes renames fr
   assertHighlight(chart, [2]);
 });
 
-test("while a run is kept, a new chart takes it with no sidebar work, and the same-name setting widens and narrows it on a chart with only a namesake", () => {
+test("while a run is kept, a new chart takes it, and the same-name setting widens and narrows it on a chart with only a namesake", () => {
   const f = fixture("false");
   f.sidebar.push(row({ id: "a", name: "x" }), row({ id: "b", name: "x" }));
   f.chart("has", ["a", "c"], ["x", "z"]);
   f.window.__kymo_keepHl("a", "x");
   f.flush();
-  const queries = f.work.sidebarQueries;
   const peer = f.chart("peer", ["b", "c"], ["x", "z"]);
-  assert.equal(f.work.sidebarQueries, queries, "a new chart leaves the run list alone");
   assertHighlight(peer, [], false);
   f.attributes.set("data-kymo-highlight-same-name", "true");
   f.window.__kymo_refreshHl();

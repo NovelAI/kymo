@@ -85,7 +85,7 @@ test("a scroll drops the hover only when it carries the hovered chart", () => {
 test("nearest is opt-in, measured by x, and keeps exact-column samples", () => {
   const lookup = createHoverPointLookup([
     [0, 90, 91, 92, 100], [7, null, null, null, 8],
-  ], 1, 2, 0);
+  ], 1, 1, 2, 0);
   assert.equal(lookup(0, 1, false), -1);
   assert.equal(lookup(0, 1, true), 4);
   assert.equal(lookup(0, 0, true), 0);
@@ -94,7 +94,7 @@ test("nearest is opt-in, measured by x, and keeps exact-column samples", () => {
 test("ties prefer earlier samples and sparse endpoints remain available", () => {
   const lookup = createHoverPointLookup([
     [-1, 0, 5, 10, 11], [null, 7, null, 8, null],
-  ], 1, 2, 0);
+  ], 1, 1, 2, 0);
   assert.equal(lookup(0, 2, true), 1);
   assert.equal(lookup(0, 0, true), 1);
   assert.equal(lookup(0, 4, true), 3);
@@ -104,7 +104,7 @@ test("marker-only samples are real points and empty runs remain absent", () => {
   const lookup = createHoverPointLookup([
     [0, 1, 2], [null, null, null], [null, null, null],
     [null, 2, null], [null, null, null],
-  ], 1, 3, 2);
+  ], 1, 1, 3, 2);
   assert.equal(lookup(0, 1, false), 1);
   assert.equal(lookup(0, 0, true), 1);
   assert.equal(lookup(1, 0, true), -1);
@@ -118,7 +118,7 @@ test("fallback indices are cached instead of rescanning gaps per hover", () => {
       return target[key];
     },
   });
-  const lookup = createHoverPointLookup([[0, 1, 2, 3, 4], values], 1, 2, 0);
+  const lookup = createHoverPointLookup([[0, 1, 2, 3, 4], values], 1, 1, 2, 0);
   lookup(0, 2, true);
   reads = 0;
   lookup(0, 3, true);
@@ -146,7 +146,9 @@ function tooltipCell(tip, series, role) {
   return cell;
 }
 
-function fixture(overrides = {}) {
+// create.js's column layout follows from which columns the chart has, for the two runs.
+function fixture({ hasRaw = false, hasRange = false, nanCols = 0, ...overrides } = {}) {
+  const rawStride = (hasRaw ? 1 : 0) + (hasRange ? 2 : 0), lineBase = 1 + 2 * rawStride, nanBase = lineBase + 2;
   let enabled = null;
   let markup = "";
   let builds = 0;
@@ -170,10 +172,10 @@ function fixture(overrides = {}) {
     document: { documentElement: { getAttribute(name) { return name === "data-kymo-show-nearest-point" ? enabled : null; } } },
     window, el, tip, hotpt, devicePixelRatio: 1, createHoverPointLookup,
     labels: ["dense", "sparse"], colors: ["#ff0000", "#0000ff"],
-    runIds: ["dense-run", "sparse-run"], runNames: ["Dense run", "Resumed run"], lineBase: 1,
-    nanBase: 3, nanCols: 0, markR: 3, markGap: 2,
-    hasRange: false, hasRaw: false, hasXr: false, isSmoothed: false,
-    rawStride: 0, xrBase: 3, xnanC: [0, 0], readoutXShift: 0,
+    runIds: ["dense-run", "sparse-run"], runNames: ["Dense run", "Resumed run"],
+    hasRaw, hasRange, nanCols, rawStride, sampleStride: rawStride || 1, lineBase, nanBase, xrBase: nanBase + nanCols,
+    // Only smoothed charts ship a raw column.
+    isSmoothed: hasRaw, hasXr: false, markR: 3, markGap: 2, xnanC: [0, 0], readoutXShift: 0,
     fmtX: value => String(value), ...overrides,
   };
   const hook = hookScript.runInNewContext(context);
@@ -227,8 +229,10 @@ test("production source and synced readouts use the same fallback and annotation
   assert.equal(tooltipCell(f.tip, 1, "x").style, "", "metadata uses its muted CSS color");
   assert.match(f.tip.innerHTML, /grid-template-columns:minmax\(0,max-content\) max-content max-content/);
   delete f.window.hot;
+  assert.equal(f.hotpt.style.display, "block");
   f.window.__kymo_hoversrc = "peer";
   f.run();
+  assert.equal(f.hotpt.style.display, "none", "only the source has a hover dot");
   assert.deepEqual(tooltipRows(f.tip).map(row => row.cells.map(cell => cell.role)), [["val", "x"], ["val", "x"]]);
   assert.equal(tooltipCell(f.tip, 0, "x").text, "");
   assert.equal(tooltipCell(f.tip, 1, "val").text, "5.000");
@@ -241,7 +245,7 @@ test("production source and synced readouts use the same fallback and annotation
 
 test("default-off and exact-only readouts omit the metadata column", () => {
   for (const source of [true, false]) for (const withRaw of [false, true]) {
-    const f = fixture(withRaw ? { hasRaw: true, rawStride: 1, lineBase: 3 } : {});
+    const f = fixture(withRaw ? { hasRaw: true } : {});
     if (withRaw) {
       f.chart.data = [[0, 10, 20], [90, 90, 90], [4, null, 7], [100, 100, 100], [5, null, 8]];
     }
@@ -362,7 +366,7 @@ test("one data snapshot still rebuilds for source role and viewport changes", ()
 });
 
 test("borrowed raw and envelope values come from the selected sample", () => {
-  const f = fixture({ hasRaw: true, hasRange: true, rawStride: 3, lineBase: 7 });
+  const f = fixture({ hasRaw: true, hasRange: true });
   f.enable();
   f.chart.data = [
     [0, 10, 20],
@@ -386,7 +390,7 @@ test("borrowed raw and envelope values come from the selected sample", () => {
 });
 
 test("borrowed smoothing evidence uses collapsed envelopes and raw-only columns", () => {
-  const f = fixture({ hasRange: true, isSmoothed: true, rawStride: 2, lineBase: 5 });
+  const f = fixture({ hasRange: true, isSmoothed: true });
   f.enable();
   f.chart.data = [
     [0, 10, 20],
@@ -399,7 +403,7 @@ test("borrowed smoothing evidence uses collapsed envelopes and raw-only columns"
   assert.equal(tooltipCell(f.tip, 1, "x").text, "@ 0");
   assert.equal(f.tip.innerHTML.split('class="kymo-tip-raw kymo-tip-rawval"').length, 2, "the gray column's first cell holds a raw value");
 
-  const raw = fixture({ hasRaw: true, isSmoothed: true, rawStride: 1, lineBase: 3 });
+  const raw = fixture({ hasRaw: true });
   raw.enable();
   raw.chart.data = [
     [0, 10, 20], [90, 90, 90], [4, null, 7], [100, 100, 100], [5, null, 8],
@@ -408,6 +412,109 @@ test("borrowed smoothing evidence uses collapsed envelopes and raw-only columns"
   assert.equal(tooltipCell(raw.tip, 1, "val").text, "5.000");
   assert.equal(tooltipCell(raw.tip, 1, "raw").text, "4.000");
   assert.equal(tooltipCell(raw.tip, 1, "x").text, "@ 0");
+});
+
+test("samples without a smoothed value read as their raw range, and don't take the highlight", () => {
+  // The bucket x ranges sit where markers would: the 3 there is an x, not a -∞ marker.
+  const f = fixture({ hasRange: true, isSmoothed: true, hasXr: true });
+  f.chart.data = [[1.5, 5.5], [2, 3], [4, 5], [5, 7], [6, 8], [3, 4], [null, 7], [0, 4], [3, 7]];
+  for (const [nearest, top] of [["false", 0], ["true", 195]]) {
+    f.chart.cursor = { idx: 0, left: 10, top };
+    f.enable(nearest);
+    f.run();
+    assert.equal(tooltipCell(f.tip, 1, "val").text, "—");
+    assert.equal(tooltipCell(f.tip, 1, "raw").text, "5.000–6.000", "its own bucket's, not the next one's");
+    assert.equal(f.window.hot.run, "dense-run");
+  }
+});
+
+test("a filtered bucket with only raw samples keeps its readout when the highlight clears", () => {
+  // A deselected run supplied step 4. The cached axis keeps 4–7 centered at 5.5, before the remaining sample at 7.
+  const f = fixture({ hasRange: true, isSmoothed: true, hasXr: true });
+  f.chart.data = [[1.5, 5.5], [1, null], [3, null], [null, 0], [null, 0], [2, null], [null, null], [0, 4], [3, 7]];
+  f.chart.cursor.idx = 0;
+  f.run();
+  assert.equal(f.window.hot.run, "dense-run");
+  assert.equal(f.hotpt.style.display, "block");
+  f.chart.cursor.idx = 1;
+  f.run();
+  const rows = () => tooltipRows(f.tip).map(row => row.cells.map(cell => cell.text));
+  assert.equal(f.window.hot.run, null);
+  assert.equal(f.hotpt.style.display, "none");
+  assert.equal(f.tip.style.display, "block");
+  assert.deepEqual(rows(), [["sparse", "—", "0.000"]]);
+  f.window.__kymo_hoversrc = "peer";
+  f.run();
+  assert.equal(f.tip.style.display, "block");
+  assert.deepEqual(rows(), [["—"]]);
+});
+
+test("a hovered gap borrows the nearest bucket with a value or a logged NaN, or a run's samples when it has neither", () => {
+  // The sparse run's first two samples follow their bucket centers. The zero gets a log-y circle.
+  const x = [0, 10, 20, 30, 40, 50], dense = [1, 1, 1, 1, 1, 1], gap = x.map(() => null);
+  const f = fixture({ hasRange: true, isSmoothed: true, nanCols: 2 });
+  f.chart.scales.y = { min: 1, max: 100, distr: 3 };
+  const raw = [null, 0, null, 6, null, 7];
+  const borrowed = (idx, line, marker) => {
+    f.chart.data = [x, dense, dense, raw, raw, dense, line, gap, marker];
+    f.chart.cursor.idx = idx;
+    f.run();
+    return ["val", "raw", "x"].map(role => tooltipCell(f.tip, 1, role).text);
+  };
+  f.enable();
+  const valued = [null, null, null, null, null, 6.5], circle = [null, 5, null, null, null, null];
+  for (const idx of [0, 2, 4]) assert.deepEqual(borrowed(idx, valued, circle), ["6.500", "7.000", "@ 50"], `from column ${idx}`);
+  assert.deepEqual(borrowed(0, valued, [null, 5, null, 1, null, null]), ["NaN", "6.000", "@ 30"]);
+  assert.deepEqual(borrowed(4, gap, circle), ["—", "6.000", "@ 30"]);
+});
+
+test("vertical moves update the highlight without looking up readout points again", () => {
+  let lookups = 0, indexes = 0;
+  const f = fixture({ createHoverPointLookup(...layout) {
+    indexes++;
+    const pointIndex = createHoverPointLookup(...layout);
+    return (...args) => { lookups++; return pointIndex(...args); };
+  } });
+  f.enable();
+  f.run();
+  assert.equal(lookups, 2);
+  f.chart.cursor.top = 150;
+  f.run();
+  assert.equal(lookups, 2);
+  assert.equal(tooltipCell(f.tip, 1, "x").text, "@ 0", "the borrowed row stays");
+  assert.equal(f.window.hot.run, "dense-run");
+
+  f.chart.cursor.idx = 0;
+  f.run();
+  assert.equal(f.window.hot.run, "dense-run");
+  f.chart.cursor.top = 5;
+  f.run();
+  assert.equal(lookups, 4);
+  assert.equal(indexes, 1, "a new column keeps the data's point index");
+  assert.equal(f.window.hot.run, "sparse-run");
+  assert.equal(f.hotpt.style.top, "5px");
+});
+
+test("a finite sample shows beside the NaN that took its unsmoothed bucket", () => {
+  const f = fixture({ hasRange: true, nanCols: 2 });
+  const gap = [null, null, null], one = [null, 5, null];
+  f.chart.data = [[0, 10, 20], [1, 2, 3], [1, 2, 3], one, one, [1, 2, 3], gap, gap, [null, 1, null]];
+  f.run();
+  assert.deepEqual([tooltipCell(f.tip, 1, "val").text, tooltipCell(f.tip, 1, "raw").text], ["NaN", "5.000"]);
+  assert.equal(tooltipCell(f.tip, 0, "raw").text, "", "a bucket of one value needs no second copy of it");
+});
+
+test("a log-y circle on a raw zero without a smoothed value isn't a logged NaN", () => {
+  const f = fixture({ hasRange: true, isSmoothed: true, nanCols: 2 });
+  const zero = [null, 0], gap = [null, null];
+  f.chart.scales.y = { min: 1, max: 100, distr: 3 };
+  f.chart.data = [[31.5, 87], [1, 2], [3, 4], zero, zero, [2, 3], gap, gap, [null, 5]];
+  f.chart.cursor.top = 195;
+  f.run();
+  assert.equal(tooltipCell(f.tip, 1, "val").text, "—");
+  assert.equal(tooltipCell(f.tip, 1, "raw").text, "0.000");
+  assert.equal(f.window.hot.run, "sparse-run", "the circle highlights its run");
+  assert.equal(f.hotpt.style.display, "none", "the circle is its only mark");
 });
 
 test("borrowed NaN and Infinity stay readable and exact-column markers stay selectable", () => {
@@ -514,7 +621,7 @@ test("kind-4 counts and log-time rendering shifts use the selected index", () =>
   assert.equal(tooltipCell(f.tip, 1, "val").text, "NaN", "the count belongs to the run's kind-4 point alone");
 });
 
-test("a kind-4 marker without a value reads as no plottable x", () => {
+test("a kind-4 marker reads as no plottable x only without an anchor sample", () => {
   // A run with no plottable x has only its column-0 marker; nearest-point readouts borrow it.
   const f = fixture({ nanCols: 2, xnanC: [0, 3] });
   f.enable();
@@ -525,6 +632,13 @@ test("a kind-4 marker without a value reads as no plottable x", () => {
   f.run();
   assert.equal(tooltipCell(f.tip, 1, "val").text, "no plottable x ×3");
   assert.equal(tooltipCell(f.tip, 1, "x").text, "@ 0");
+  // The anchor's samples can precede the run's first smoothed value.
+  const early = fixture({ hasRange: true, isSmoothed: true, nanCols: 2, xnanC: [0, 3] });
+  early.chart.data = [[1006, 1022], [1, 1], [1, 1], [5, null], [6, null], [1, 1], [null, null], [null, null], [4, null]];
+  early.chart.cursor.idx = 0;
+  early.run();
+  assert.equal(tooltipCell(early.tip, 1, "val").text, "— ×3");
+  assert.equal(tooltipCell(early.tip, 1, "raw").text, "5.000–6.000");
 });
 
 test("log charts borrow by data-x while highlighting the hovered column", () => {

@@ -13,26 +13,31 @@
     return data.map(nullColumn);
   }
 
-  // A logged NaN/Infinity is still a point: only its marker column is populated.
-  function hasHoverPoint(values, markers, index) {
-    return values[index] != null || (markers != null && markers[index] != null);
+  // A marker alone is a point too: a logged NaN or infinity, or a run with no plottable x.
+  function hasHoverPoint(samples, markers, index) {
+    return samples[index] != null || (markers != null && markers[index] != null);
   }
 
-  // Lazily index each series once per immutable u.data array; cached fallbacks binary-search its samples.
-  function createHoverPointLookup(data, lineBase, nanBase, nanCols) {
+  // Index each series on its first nearest-point search. Binary-search that index until u.data changes.
+  function createHoverPointLookup(data, sampleStride, lineBase, nanBase, nanCols) {
     const indexed = [];
     return function pointIndex(series, hoveredIndex, showNearest) {
-      const values = data[lineBase + series];
+      // The first column (see create.js) includes samples past the bucket center even when the smoothed line has a gap.
+      const samples = data[1 + series * sampleStride];
       const markers = nanCols > 0 ? data[nanBase + series] : null;
-      if (hasHoverPoint(values, markers, hoveredIndex)) return hoveredIndex;
+      if (hasHoverPoint(samples, markers, hoveredIndex)) return hoveredIndex;
       if (!showNearest) return -1;
 
       let points = indexed[series];
       if (points == null) {
+        // Prefer values and logged NaN or infinity (kinds 1–3). The first such point rules out every fallback.
+        const values = data[lineBase + series], fallback = [];
         points = [];
         for (let index = 0; index < values.length; index++) {
-          if (hasHoverPoint(values, markers, index)) points.push(index);
+          if (values[index] != null || (markers != null && markers[index] != null && markers[index] <= 3)) points.push(index);
+          else if (points.length === 0 && hasHoverPoint(samples, markers, index)) fallback.push(index);
         }
+        if (points.length === 0) points = fallback;
         indexed[series] = points;
       }
       if (points.length === 0) return -1;
@@ -47,7 +52,7 @@
       if (lo === points.length) return points[lo - 1];
       const xs = data[0], left = points[lo - 1], right = points[lo];
       // Compare real x distances, not the count of other runs' intervening slots.
-      // A tie keeps the earlier sample; additive log rendering shifts cancel.
+      // A tie keeps the earlier sample, unless a time axis's rounding tips it; additive log rendering shifts cancel.
       return xs[hoveredIndex] - xs[left] <= xs[right] - xs[hoveredIndex]
         ? left : right;
     };

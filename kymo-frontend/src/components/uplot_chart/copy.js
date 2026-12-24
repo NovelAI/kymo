@@ -27,11 +27,9 @@ let buildText=function(chart,idx){
   for(let i=0;i<m.seriesCount;i++){
     let value=chart.data[m.lineBase+i][idx];
     let marker=m.nanCols?chart.data[m.nanBase+i][idx]:null;
-    let cell='';
-    if(value!=null)cell=String(value);
-    // A kind-4 marker without a value (a run with no plottable x) has no sample at this x to copy.
-    else if(marker!=null&&marker!==4)cell=marker===2?'Infinity':marker===3?'-Infinity':'NaN';
-    if(cell!=='')rows.push(textCell(chart.series[m.lineBase+i].label)+'\t'+cell);
+    // Only logged NaN and infinities can stand in for a missing value. Kinds 4 (unplottable x) and 5 (log y) just mark the slot.
+    let cell=value??{1:'NaN',2:'Infinity',3:'-Infinity'}[marker];
+    if(cell!=null)rows.push(textCell(chart.series[m.lineBase+i].label)+'\t'+cell);
   }
   return rows.length?textCell(m.xLabel)+': '+xCell+'\n\n'+rows.join('\n'):null;
 };

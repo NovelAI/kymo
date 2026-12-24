@@ -10,7 +10,7 @@ use crate::components::navbar::Navbar;
 use crate::components::options_panel::DashboardOptionsPanel;
 use crate::components::sidebar::Sidebar;
 use crate::components::uplot_chart::ZoomBridge;
-use crate::grpc::proto::{MetricInfo, RunLifecycleState};
+use crate::grpc::proto::{MetricInfo, RunInfo, RunLifecycleState};
 use crate::route::{focus_chart, PathId, Route};
 use crate::state::app_state::{find_run, request_refresh, ExplicitRunKey, ExplicitRunMetadata};
 use crate::state::layout_config::RunRef;
@@ -92,17 +92,21 @@ fn explicit_run_keys(layout: &LayoutConfig, current_project: &str) -> Vec<(Strin
 }
 
 fn explicit_metadata_plan(
-    layout: &LayoutConfig,
-    current_project: &str,
-    active_keys: &HashSet<ExplicitRunKey>,
+    keys: Vec<ExplicitRunKey>,
+    active_runs: &[RunInfo],
     project_versions: &HashMap<String, u64>,
 ) -> Vec<(String, String, Option<u64>)> {
-    explicit_run_keys(layout, current_project)
-        .into_iter()
+    let active_keys: HashSet<(&str, &str)> = active_runs
+        .iter()
+        .map(|run| (run.project_id.as_str(), run.run_id.as_str()))
+        .collect();
+    keys.into_iter()
         // Current-project active rows already come from ListRuns. Every other
         // Specific identity needs a point lookup, including a cached one after
         // its project's metadata version changes.
-        .filter(|key| !active_keys.contains(key))
+        .filter(|(project_id, run_id)| {
+            !active_keys.contains(&(project_id.as_str(), run_id.as_str()))
+        })
         .map(|(project_id, run_id)| {
             // Unknown is not version zero: projects legitimately start at
             // zero, and fetching before the resync poll seeds this value makes
@@ -224,31 +228,7 @@ fn ProjectDashboard(project_id: String) -> Element {
                 let grpc = state.grpc.read().clone();
                 let snapshot =
                     retry_visible("list_runs", async || grpc.list_runs(&project_id).await).await;
-                let new_runs = snapshot.runs;
-                // peek: this resource writes `state.runs`, and async-body reads subscribe — a read would rerun it per refresh.
-                let old_runs = state.runs.peek().clone();
-                // RunInfo derives PartialEq via prost, so this catches any
-                // field change — including liveness `status`.
-                if old_runs != new_runs {
-                    let old_ids: std::collections::HashSet<String> =
-                        old_runs.iter().map(|r| r.run_id.clone()).collect();
-                    let new_ids: std::collections::HashSet<String> =
-                        new_runs.iter().map(|r| r.run_id.clone()).collect();
-                    let removed_runs = old_runs
-                        .into_iter()
-                        .filter(|run| !new_ids.contains(&run.run_id))
-                        .collect::<Vec<_>>();
-                    state.remember_display_runs(&removed_runs);
-                    // Hidden/removed runs leave the project selection, while
-                    // genuinely new runs retain the existing auto-select
-                    // behavior. A direct run route still scopes itself from
-                    // the URL, independently of this project-list selection.
-                    let mut next_selected = state.selected_runs.peek().clone();
-                    next_selected.retain(|run_id| new_ids.contains(run_id));
-                    next_selected.extend(new_ids.difference(&old_ids).cloned());
-                    set_if_changed(state.selected_runs, next_selected);
-                    state.runs.set(new_runs);
-                }
+                state.replace_runs(snapshot.runs);
                 // Coverage certifies these rows; a legacy response must clear earlier certification.
                 state.runs_project_version.set(snapshot.project_version);
                 set_if_changed(state.runs_loaded, true);
@@ -310,17 +290,6 @@ fn ProjectDashboard(project_id: String) -> Element {
         }
     });
 
-    let visible_run_ids = use_memo(move || match state.current_run.read().clone() {
-        Some(rid) => vec![rid],
-        None => {
-            // Sorted so equal selections compare equal (HashSet iteration
-            // order is arbitrary and a memo dedups by value).
-            let mut ids: Vec<String> = state.selected_runs.read().iter().cloned().collect();
-            ids.sort_unstable();
-            ids
-        }
-    });
-
     // URL → overlay: `?chart=<rect id>` is the maximize overlay's source of truth — chart links open focused, and every dismissal goes through `focus_chart`, which rewrites the param and lands back here.
     use_effect(use_reactive((&route.chart_param(),), move |(param,)| {
         let mut maximized = state.maximized;
@@ -366,25 +335,19 @@ fn ProjectDashboard(project_id: String) -> Element {
         }
     }));
 
-    // Registry-change key for the VISIBLE run set: the loader restarts when
-    // a pushed metric-registry event touches a run it can see, or a resync
-    // invalidates everything. Data landing on known metrics moves
-    // run_versions, not this; unselected runs' registry events don't matter
-    // until selection changes visible_run_ids itself.
-    let metrics_key = use_memo(move || {
-        crate::state::versions_key(
-            *state.resync_gen.read(),
-            visible_run_ids.read().iter().map(String::as_str),
-            &state.metrics_gen.read(),
-        )
+    // What layout discovery reruns on: the Shown Runs, compared by value, so a hidden run leaving the list changes nothing; the sum of their registry counters, which each of their registry events (a new metric, not data on a known one) raises, since no counter ever falls; and a resync. Not `versions_key`, which would sort every shown id at each drag step.
+    let discovery = use_memo(move || {
+        let shown = state.view_context().shown.clone();
+        let generations = state.metrics_gen.read();
+        let registry_events: u64 = shown.iter().filter_map(|id| generations.get(id)).sum();
+        (shown, registry_events, *state.resync_gen.read())
     });
 
     let _layout_fetch = use_resource({
         let project_id = project_id.clone();
         move || {
             let project_id = project_id.clone();
-            let visible = visible_run_ids.read().clone();
-            let _mk = *metrics_key.read();
+            let (visible, ..) = discovery();
             // The short-circuit keeps a run page unsubscribed, so the run list landing never re-runs this fetch there.
             let scope_known = state.current_run.read().is_some() || *state.runs_loaded.read();
             let _gen = *state.layout_generation.read();
@@ -404,9 +367,7 @@ fn ProjectDashboard(project_id: String) -> Element {
                     return;
                 }
                 let grpc = state.grpc.read().clone();
-                // One aggregated registry query for the visible run set;
-                // reloads are event-driven (visible set, registry pushes,
-                // resyncs restart the resource).
+                // One aggregated registry query for the visible run set.
                 let all_metrics: Vec<MetricInfo> = if state.current_run.peek().is_some() {
                     // A deleted direct run crosses a real terminal boundary.
                     // Do not feed NOT_FOUND/FAILED_PRECONDITION into the
@@ -457,18 +418,11 @@ fn ProjectDashboard(project_id: String) -> Element {
         let Some(layout) = layout.as_ref() else {
             return Vec::new();
         };
-        let active_keys = state
-            .runs
-            .read()
-            .iter()
-            .map(|run| (run.project_id.clone(), run.run_id.clone()))
-            .collect::<HashSet<_>>();
-        explicit_metadata_plan(
-            layout,
-            &project_id,
-            &active_keys,
-            &state.project_versions.read(),
-        )
+        let keys = explicit_run_keys(layout, &project_id);
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        explicit_metadata_plan(keys, &state.runs.read(), &state.project_versions.read())
     });
     // Lookups land independently under a bounded concurrency limit so a large
     // saved layout cannot flood the point RPC.
@@ -557,7 +511,7 @@ fn ProjectDashboard(project_id: String) -> Element {
         }
     });
 
-    // A kept run that leaves the run list (moved to Trash here or in another tab) is no longer kept, so a restore brings it back unkept. The effect sits in the dashboard, not the run list, so a run page, which has none, clears it too.
+    // A kept run that leaves the run list (moved to Trash, here or in another tab) loses its keep, so a restore brings it back unkept. It runs here, not in the sidebar, as a run page has no run list.
     use_effect(move || {
         let gone = state
             .kept_run
@@ -681,7 +635,7 @@ fn MaximizeOverlay() -> Element {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap};
 
     use super::{
         explicit_metadata_plan, explicit_run_keys, pending_metadata_lookups, ExplicitRunMetadata,
@@ -744,15 +698,19 @@ mod tests {
 
     #[test]
     fn metadata_plan_versions_cross_project_bindings_only() {
-        let layout = explicit_layout();
-        let active = HashSet::from([("current".to_string(), "current-run".to_string())]);
+        let keys = explicit_run_keys(&explicit_layout(), "current");
+        let active = [RunInfo {
+            project_id: "current".to_string(),
+            run_id: "current-run".to_string(),
+            ..Default::default()
+        }];
         let mut versions = HashMap::from([
             ("current".to_string(), 3),
             ("other".to_string(), 7),
             ("unrelated".to_string(), 11),
         ]);
 
-        let first = explicit_metadata_plan(&layout, "current", &active, &versions);
+        let first = explicit_metadata_plan(keys.clone(), &active, &versions);
         assert_eq!(
             first,
             vec![("other".to_string(), "other-run".to_string(), Some(7))]
@@ -760,18 +718,18 @@ mod tests {
 
         versions.insert("unrelated".to_string(), 12);
         assert_eq!(
-            explicit_metadata_plan(&layout, "current", &active, &versions),
+            explicit_metadata_plan(keys.clone(), &active, &versions),
             first
         );
 
         versions.insert("other".to_string(), 8);
         assert_eq!(
-            explicit_metadata_plan(&layout, "current", &active, &versions),
+            explicit_metadata_plan(keys.clone(), &active, &versions),
             vec![("other".to_string(), "other-run".to_string(), Some(8))]
         );
 
         versions.remove("other");
-        let unknown = explicit_metadata_plan(&layout, "current", &active, &versions);
+        let unknown = explicit_metadata_plan(keys, &active, &versions);
         assert_eq!(
             unknown,
             vec![("other".to_string(), "other-run".to_string(), None)]

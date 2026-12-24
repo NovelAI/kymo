@@ -389,7 +389,7 @@ input::placeholder { color: var(--text-placeholder); }
     visibility: hidden;
 }
 
-/* At the right of its line, its own on a wrapped header (so the padlock's empty place sits in the free space); alone on its line and still too wide (the narrowest sidebar, large text, a long count), it wraps its own items rather than pushing Trash out of the sidebar. */
+/* At the right of its line, so the padlock's empty place falls in the free space; a wrapped header gives it a line of its own. Too wide even for that (the narrowest sidebar, large text, a long count), it wraps its own items rather than pushing Trash out of the sidebar. */
 .sidebar-actions-end {
     display: flex;
     flex-wrap: wrap;
@@ -434,11 +434,7 @@ input::placeholder { color: var(--text-placeholder); }
        the adjacent hit targets meet without a dead strip between them. */
     column-gap: 0;
     /* No row padding: the left one lives in .run-marker-toggle so it is part of the marker's clickable label, and names fade out at the right edge. */
-    /* Row height IS the text line box; the name host stretches to it,
-       so the full height of every row is clickable and consecutive rows
-       tile with no dead strips between rows. */
-    line-height: 1.75;
-    /* Keep the row pinned while the hovered name leaves the flow. */
+    /* One text line tall (.sidebar-run-block sets the line-height), even while the hovered name leaves the flow. The name host stretches to it, so the full height of every row is clickable and consecutive rows tile with no dead strips between rows. */
     min-height: 1lh;
     cursor: pointer;
     position: relative;
@@ -447,9 +443,10 @@ input::placeholder { color: var(--text-placeholder); }
        because WebKit still begins one from a user-select:none origin. */
     user-select: none;
 }
-/* Offscreen rows skip style, layout and paint, which dominate a large project's run list. */
-/* Containment would clip the hovered row's name pop-out (and trap its fixed position) and a focused control's ring, so hovered and focused rows stay uncontained. */
-.sidebar-run:not(:hover, :focus-within) { content-visibility: auto; contain-intrinsic-size: auto 1lh; }
+/* A RunBlock's rows are one line (1lh) each. Its height is set from their count, as a skipped block (below) otherwise keeps the height it was last drawn at (content-visibility: auto remembers it) after a filter or a removal changes its rows. */
+.sidebar-run-block { line-height: 1.75; height: calc(var(--rows) * 1lh); }
+/* Offscreen rows skip style, layout and paint, which dominate a large project's run list. They skip a block at a time, as the browser still checks, lays out and hit-tests each skipped box, too much for each of thousands of rows. The block holding a hovered or focused row stays uncontained: containment would clip the row's name pop-out (and trap its fixed position) and a focused control's ring. */
+.sidebar-run-block:not(:hover, :focus-within) { content-visibility: auto; }
 /* Hover, or chart hover or the kept run mirrored into the run list (toggled by highlight.js): same look either way. */
 .sidebar-run:hover, .sidebar-run-hl, .sidebar-run:focus-visible { --row-bg: var(--bg2); }
 .sidebar-run.sidebar-run-trash-selected { --row-bg: var(--bg3); }
@@ -489,7 +486,7 @@ input::placeholder { color: var(--text-placeholder); }
 }
 
 .run-overflow-trigger {
-    /* Centred by auto margins, not a transform: Firefox resolves the row popovers' anchor() against the untransformed box. */
+    /* Centred by auto margins, not a transform: Firefox resolves the run menu's and the color picker's anchor() against the untransformed box. */
     position: absolute;
     inset: 0 var(--spacing-xs) 0 auto;
     margin: auto 0;
@@ -1908,6 +1905,8 @@ input::placeholder { color: var(--text-placeholder); }
     min-height: 30px;
     padding-inline: var(--spacing-sm);
 }
+/* Let the footer receive mouseup to end a drag. Chromium and WebKit suppress it over disabled buttons. */
+.sidebar-trash-commit:disabled { pointer-events: none; }
 
 /* === Run Marker ===
    The run-colored circle retains chart visibility in Trash mode. Deletion
@@ -1944,7 +1943,7 @@ input::placeholder { color: var(--text-placeholder); }
     flex-shrink: 0;
 }
 
-/* Row popovers open right of the row's ⋯ trigger (each names it via `position-anchor`), top-aligned. The insets reach the viewport edges, and a non-`normal` `place-self` enables default overflow alignment, which clamps an overflowing popover back inside, 8px from the edge; it also beats the menu's `.sidebar-run > *` centring. */
+/* The run menu and the color picker open right of their row's ⋯ trigger (each names it via `position-anchor`), top-aligned. The insets reach the viewport edges, and a non-`normal` `place-self` enables default overflow alignment, which clamps an overflowing popover back inside, 8px from the edge. */
 .run-overflow-menu,
 .color-picker {
     inset: anchor(top) 0 0 anchor(right);

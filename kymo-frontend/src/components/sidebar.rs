@@ -31,6 +31,14 @@ const MAX_RUN_NAME_BYTES: usize = 2_048;
 struct SelectionPaint {
     value: bool,
     last_run_id: String,
+    list: ListPlace,
+}
+
+/// The listed runs, in order, and their scroller's top and bottom in the window. While these stay the same, only a scroll moves the rows. `TextBetweenDrags` keeps a drag's own picks from changing them.
+#[derive(PartialEq)]
+struct ListPlace {
+    run_ids: Rc<[String]>,
+    edges: Option<(f64, f64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -115,6 +123,26 @@ fn header_kept_run<'a>(
     find_run(runs, run_id)
 }
 
+/// A run's ordinal block (`RunBlock`): 32 ordinals, one bit each of the block's `u32` masks. Ordinals are unique in a project, so a block holds at most 32 runs.
+fn ordinal_block(ordinal: u64) -> u64 {
+    ordinal / u64::from(u32::BITS)
+}
+
+/// The listed runs in ordinal blocks: consecutive runs whose ordinals share a block.
+fn run_blocks(runs: &[Rc<RunInfo>]) -> Vec<Rc<[Rc<RunInfo>]>> {
+    runs.chunk_by(|a, b| ordinal_block(a.ordinal) == ordinal_block(b.ordinal))
+        .map(Rc::from)
+        .collect()
+}
+
+/// Which of a block's runs are in `set`, as bits.
+fn block_mask(rows: &[Rc<RunInfo>], set: &HashSet<String>) -> u32 {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, run)| set.contains(&run.run_id))
+        .fold(0, |mask, (i, _)| mask | 1 << i)
+}
+
 fn restored_run_selection(saved: &str, runs: &[RunInfo]) -> Option<HashSet<String>> {
     if saved.is_empty() {
         return Some(HashSet::new());
@@ -189,12 +217,22 @@ fn remove_owned_legacy_run_selections(project_id: &str) {
 fn live_trash_warning(runs: &[RunInfo], pending: &HashSet<String>) -> String {
     let live = runs
         .iter()
-        .filter(|run| pending.contains(&run.run_id) && crate::state::app_state::is_live(run))
+        .filter(|run| crate::state::app_state::is_live(run) && pending.contains(&run.run_id))
         .count();
     match live {
         0 => String::new(),
         1 => "1 selected run is still logging; its new points will be dropped.".to_string(),
         n => format!("{n} selected runs are still logging; their new points will be dropped."),
+    }
+}
+
+/// The label of the bulk footer's button, which starts the move.
+fn trash_commit_label(count: usize, busy: bool) -> String {
+    match count {
+        _ if busy => "Moving to Trash…".to_string(),
+        0 => "Move to Trash".to_string(),
+        1 => "Move 1 run to Trash".to_string(),
+        n => format!("Move {n} runs to Trash"),
     }
 }
 
@@ -241,23 +279,6 @@ fn summarize_trash_results(
 fn forget_run_selection(project_id: &str) {
     if local_storage::remove(&selected_runs_key(project_id)) {
         remove_owned_legacy_run_selections(project_id);
-    }
-}
-
-fn remove_active_runs(state: DashboardState, run_ids: &HashSet<String>) {
-    if !run_ids.is_empty() {
-        let mut next_runs = state.runs.peek().clone();
-        let removed_runs = next_runs
-            .extract_if(.., |run| run_ids.contains(&run.run_id))
-            .collect::<Vec<_>>();
-        state.remember_display_runs(&removed_runs);
-        let mut runs = state.runs;
-        runs.set(next_runs);
-
-        let mut next_selected = state.selected_runs.peek().clone();
-        next_selected.retain(|run_id| !run_ids.contains(run_id));
-        let mut selected = state.selected_runs;
-        selected.set(next_selected);
     }
 }
 
@@ -354,13 +375,16 @@ fn apply_trash_results(
         [run_id] if summary.succeeded.contains(run_id) => row_focus_heir(run_id),
         _ => None,
     };
-    remove_active_runs(ui.dashboard, &summary.succeeded);
+    if !summary.succeeded.is_empty() {
+        let mut left = ui.dashboard.runs.peek().clone();
+        left.retain(|run| !summary.succeeded.contains(&run.run_id));
+        ui.dashboard.replace_runs(left);
+    }
 
     if picker.peek().is_some() {
         if summary.failed.is_empty() {
             close_trash_picker(picker, ui.paint);
         } else {
-            set_if_changed(ui.paint, None);
             picker.set(Some(summary.failed.clone()));
         }
     }
@@ -446,33 +470,50 @@ fn run_list_empty_message(total: usize, visible: usize) -> Option<&'static str> 
 }
 
 impl SelectionPaint {
-    fn begin(selected: &mut HashSet<String>, run_id: &str) -> Self {
+    fn begin(selected: &mut HashSet<String>, run_id: &str, list: ListPlace) -> Self {
         Self {
             value: toggle_membership(selected, run_id),
             last_run_id: run_id.to_string(),
+            list,
         }
     }
 }
 
-/// Paint every listed run between the gesture's last row and `run_id`, in the list as it is now; a gesture whose rows left the list ends.
-fn continue_selection_paint(
-    paint: &mut Option<SelectionPaint>,
-    selected: &mut HashSet<String>,
-    visible_run_ids: &[String],
-    run_id: &str,
-) {
-    let Some(active) = paint.as_mut() else {
-        return;
-    };
-    let position = |id: &str| visible_run_ids.iter().position(|listed| listed == id);
-    let (Some(from), Some(to)) = (position(&active.last_run_id), position(run_id)) else {
-        *paint = None;
-        return;
-    };
-    for run_id in &visible_run_ids[from.min(to)..=from.max(to)] {
-        set_membership(selected, run_id, active.value);
+/// The rows crossed in one step of a drag. Check them before borrowing the selection for writing, which would notify its readers even on a backtrack.
+struct PaintRange<'a> {
+    ids: &'a [String],
+    value: bool,
+}
+
+impl PaintRange<'_> {
+    fn changes(&self, set: &HashSet<String>) -> bool {
+        self.ids.iter().any(|id| set.contains(id) != self.value)
     }
-    active.last_run_id = run_id.to_string();
+
+    fn apply(&self, set: &mut HashSet<String>) {
+        for id in self.ids {
+            set_membership(set, id, self.value);
+        }
+    }
+}
+
+/// Advance the drag to `run_id`, a backtrack included, and return the runs from its last row to `run_id`. If the list has changed or moved since the press, the drag ends instead (None): the row may have come to the pointer, not the pointer to the row.
+fn advance_selection_paint<'a>(
+    paint: &mut Option<SelectionPaint>,
+    list: &'a ListPlace,
+    run_id: &str,
+) -> Option<PaintRange<'a>> {
+    // Put back only if it goes on, so an early return ends it.
+    let mut active = paint.take().filter(|active| active.list == *list)?;
+    let position = |id: &str| list.run_ids.iter().position(|listed| listed == id);
+    let (from, to) = (position(&active.last_run_id)?, position(run_id)?);
+    run_id.clone_into(&mut active.last_run_id);
+    let value = active.value;
+    *paint = Some(active);
+    Some(PaintRange {
+        ids: &list.run_ids[from.min(to)..=from.max(to)],
+        value,
+    })
 }
 
 /// Ends drag-paint on any primary release, pointer cancellation, or window blur, and handles bulk-mode Escape below native top-layer surfaces. `js_bridge` owns predecessor eviction and late-drop fencing.
@@ -488,19 +529,17 @@ function key(e){
     e.preventDefault();send('cancel');
   }
 }
-function cleanup(){
-  window.removeEventListener('mousedown',arm,true);
-  window.removeEventListener('mouseup',end,true);
-  window.removeEventListener('pointercancel',end,true);
-  window.removeEventListener('blur',end);
-  document.removeEventListener('keydown',key);
-}
+// One table adds and removes the listeners, so the two can't drift apart.
+const ON=[
+  [window,'mousedown',arm,true],
+  [window,'mouseup',end,true],
+  [window,'pointercancel',end,true],
+  [window,'blur',end,false],
+  [document,'keydown',key,false],
+];
+function cleanup(){for(const [t,type,fn,capture] of ON)t.removeEventListener(type,fn,capture);}
 const td=window.__kymo_bridges.mount(__BRIDGE_NAME__,__BRIDGE_OWNER__,cleanup);
-window.addEventListener('mousedown',arm,true);
-window.addEventListener('mouseup',end,true);
-window.addEventListener('pointercancel',end,true);
-window.addEventListener('blur',end);
-document.addEventListener('keydown',key);
+for(const [t,type,fn,capture] of ON)t.addEventListener(type,fn,capture);
 })()"#;
 
 /// Closing the picker parks focus on the Trash trigger when the picker would take it along: focus in the sidebar (a picker control, or a selection row, which WebKit leaves focused after it stops being focusable) or already on the page (a pending reply's disabled controls drop it there). Focus the user moved elsewhere stays: a maximized panel or the grid, where Escape also cancels the picker, or anything focused while a reply was pending. Read before the picker unmounts.
@@ -518,9 +557,9 @@ fn close_trash_picker(
     }
 }
 
-/// The id of the ⋯ trigger that inherits focus from `run_id`'s row as it is trashed: the next row's, else the previous row's, else empty (the run filter takes it). The rows are the run list's only elements, so a row's element siblings are its neighbours.
+/// The id of the ⋯ trigger that inherits focus from `run_id`'s row as it is trashed: the next row's, else the previous row's, else empty (the run filter takes it). Rows are the only elements inside a block, and the nonempty list contains only blocks.
 ///
-/// `None` unless focus is on that row's ⋯ (bulk mode draws none), where the closing menu hands it back. After a Safari click it is instead on the hidden menu's first item (inside the row) for about a frame, then on the page; a later reply may find it wherever the user moved on to.
+/// `None` unless focus is on that row's ⋯ (bulk mode draws none), where the closing menu hands it back. After a Safari click it is instead on the hidden menu's first item for about a frame, then on the page; a later reply may find it wherever the user moved on to.
 fn row_focus_heir(run_id: &str) -> Option<String> {
     let trigger = web_sys::window()?.document()?.active_element()?;
     if !trigger.matches(".run-overflow-trigger").ok()? {
@@ -530,9 +569,12 @@ fn row_focus_heir(run_id: &str) -> Option<String> {
     if row.get_attribute("data-run-id").as_deref() != Some(run_id) {
         return None;
     }
+    let block = row.parent_element()?;
     Some(
         row.next_element_sibling()
+            .or_else(|| block.next_element_sibling()?.first_element_child())
             .or_else(|| row.previous_element_sibling())
+            .or_else(|| block.previous_element_sibling()?.last_element_child())
             .and_then(|heir| heir.query_selector(".run-overflow-trigger").ok().flatten())
             .map(|trigger| trigger.id())
             .unwrap_or_default(),
@@ -561,10 +603,15 @@ fn focus_when_mounted(
     ));
 }
 
+/// The DOM id of the ⋯ on row `ordinal`.
+fn run_overflow_trigger_id(ordinal: u64) -> String {
+    format!("run-overflow-trigger-{ordinal}")
+}
+
 /// Focus the row's ⋯ (the run filter once the row is gone) when focus was lost, not when the user already moved it: pressing a control while a rename reply was pending, or light-dismissing the picker onto one.
 fn focus_run_overflow_trigger(ordinal: u64) {
     focus_when_mounted(
-        &format!("run-overflow-trigger-{ordinal}"),
+        &run_overflow_trigger_id(ordinal),
         Some(".sidebar-filter:not(:disabled)"),
         true,
     );
@@ -686,8 +733,7 @@ fn InlineRunRename(
                             &target.current_name,
                             &renamed_name,
                         ) {
-                            let mut runs = state.runs;
-                            runs.set(next_runs);
+                            state.replace_runs(next_runs);
                             state.remember_display_runs(std::slice::from_ref(&remembered));
                         }
                         on_renamed.call(renamed_name);
@@ -771,17 +817,25 @@ fn InlineRunRename(
 #[cfg(test)]
 mod selection_pick_tests {
     use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
 
     use crate::grpc::proto::{RunInfo, RunStatus};
 
     use super::{
-        all_or_none_selection, apply_rename_if_current, continue_selection_paint, header_kept_run,
-        is_json_run_selection, kept_highlight, legacy_selected_runs_v1_key,
+        advance_selection_paint, all_or_none_selection, apply_rename_if_current, block_mask,
+        header_kept_run, is_json_run_selection, kept_highlight, legacy_selected_runs_v1_key,
         legacy_selected_runs_v2_key, live_trash_warning, persisted_run_selection,
-        restored_json_run_selection, restored_run_selection, run_list_empty_message,
+        restored_json_run_selection, restored_run_selection, run_blocks, run_list_empty_message,
         run_matches_filter, selected_runs_key, selection_action_labels, sidebar_needs_run_ordinals,
-        sidebar_run_label, summarize_trash_results, SelectionPaint,
+        sidebar_run_label, summarize_trash_results, ListPlace, SelectionPaint,
     };
+
+    fn list_place(run_ids: &[&str], top: f64, bottom: f64) -> ListPlace {
+        ListPlace {
+            run_ids: run_ids.iter().map(|id| id.to_string()).collect(),
+            edges: Some((top, bottom)),
+        }
+    }
 
     #[test]
     fn a_kept_highlight_carries_the_current_name_and_is_none_out_of_the_list() {
@@ -838,6 +892,36 @@ mod selection_pick_tests {
     }
 
     #[test]
+    fn runs_group_into_ordinal_blocks_and_masks_mark_their_rows() {
+        let run = |ordinal: u64| {
+            Rc::new(RunInfo {
+                run_id: format!("r{ordinal}"),
+                ordinal,
+                ..Default::default()
+            })
+        };
+        // Newest first, with a gap: 65, 64 | 63, 40, 32 | 31, 0.
+        let runs = [65, 64, 63, 40, 32, 31, 0].map(run);
+        let blocks = run_blocks(&runs);
+        let ordinals = |block: &Rc<[Rc<RunInfo>]>| block.iter().map(|run| run.ordinal).collect();
+        assert_eq!(
+            blocks.iter().map(ordinals).collect::<Vec<Vec<_>>>(),
+            [vec![65, 64], vec![63, 40, 32], vec![31, 0]]
+        );
+        let set = HashSet::from(["r63".to_string(), "r32".to_string(), "r0".to_string()]);
+        assert_eq!(block_mask(&blocks[0], &set), 0);
+        assert_eq!(block_mask(&blocks[1], &set), 0b101);
+        assert_eq!(block_mask(&blocks[2], &set), 0b10);
+
+        // A full block uses every bit of its mask.
+        let full: Vec<_> = (32..64).rev().map(run).collect();
+        let blocks = run_blocks(&full);
+        assert_eq!(blocks.len(), 1);
+        let all = full.iter().map(|run| run.run_id.clone()).collect();
+        assert_eq!(block_mask(&blocks[0], &all), u32::MAX);
+    }
+
+    #[test]
     fn live_trash_warning_counts_selected_running_and_stuck_runs() {
         let run = |run_id: &str, status: RunStatus| RunInfo {
             run_id: run_id.to_string(),
@@ -889,33 +973,70 @@ mod selection_pick_tests {
     #[test]
     fn drag_paints_one_value_across_skipped_rows_and_backtracking() {
         let mut selected = HashSet::new();
-        let visible = ["a", "b", "c"].map(String::from);
+        // A refresh can rebuild the list with the same IDs during a drag.
+        let list = || list_place(&["a", "b", "c", "d"], 80.0, 800.0);
+        for selecting in [true, false] {
+            let mut paint = Some(SelectionPaint::begin(&mut selected, "b", list()));
+            let mut enter = |selected: &mut HashSet<String>, run_id| {
+                advance_selection_paint(&mut paint, &list(), run_id)
+                    .unwrap()
+                    .apply(selected);
+            };
+            enter(&mut selected, "d");
+            assert_eq!(selected.contains("c"), selecting, "skipped row");
+            assert_eq!(selected.contains("a"), !selecting, "untouched row");
 
-        let mut paint = Some(SelectionPaint::begin(&mut selected, "a"));
-        continue_selection_paint(&mut paint, &mut selected, &visible, "c");
-        continue_selection_paint(&mut paint, &mut selected, &visible, "a");
-        assert_eq!(selected.len(), 3);
-
-        // Starting on a selected run paints the opposite value across the range.
-        let mut paint = Some(SelectionPaint::begin(&mut selected, "a"));
-        continue_selection_paint(&mut paint, &mut selected, &visible, "c");
-        continue_selection_paint(&mut paint, &mut selected, &visible, "a");
-        assert!(selected.is_empty());
+            // Backtrack past the start.
+            enter(&mut selected, "a");
+            assert_eq!(selected.len(), if selecting { 4 } else { 0 });
+        }
     }
 
     #[test]
-    fn drag_follows_the_live_list_and_ends_when_its_rows_leave_it() {
+    fn a_drag_back_over_rows_it_painted_changes_nothing() {
         let mut selected = HashSet::new();
-        // Runs list newest first, so one that arrives mid-gesture lands above the gesture's rows and the gesture carries on.
-        let refreshed = ["new", "a", "b"].map(String::from);
+        let list = list_place(&["a", "b", "c"], 80.0, 800.0);
+        let mut paint = Some(SelectionPaint::begin(
+            &mut selected,
+            "a",
+            list_place(&["a", "b", "c"], 80.0, 800.0),
+        ));
+        advance_selection_paint(&mut paint, &list, "c")
+            .unwrap()
+            .apply(&mut selected);
+        let back = advance_selection_paint(&mut paint, &list, "b").unwrap();
+        assert!(!back.changes(&selected));
+        // The backtrack advanced the cursor, so the next step starts at b.
+        let next = advance_selection_paint(&mut paint, &list, "a").unwrap();
+        assert_eq!(next.ids, &list.run_ids[..2]);
+        assert!(!next.changes(&selected));
+        selected.remove("b");
+        assert!(next.changes(&selected));
+    }
 
-        let mut paint = Some(SelectionPaint::begin(&mut selected, "a"));
-        continue_selection_paint(&mut paint, &mut selected, &refreshed, "b");
-        assert_eq!(selected, HashSet::from(["a".to_string(), "b".to_string()]));
-
-        // A run missing from the live list ends the gesture.
-        continue_selection_paint(&mut paint, &mut selected, &refreshed, "gone");
-        assert!(paint.is_none());
+    #[test]
+    fn a_drag_ends_when_the_list_changes_or_moves() {
+        for (now, entered) in [
+            // A run arrives above the pressed one, which moves down a row.
+            (list_place(&["a", "b", "c"], 80.0, 800.0), "a"),
+            // A run leaves the list.
+            (list_place(&["b"], 80.0, 800.0), "b"),
+            // One arrives as another leaves.
+            (list_place(&["a", "b"], 80.0, 800.0), "a"),
+            // The page's notice bar appears.
+            (list_place(&["b", "c"], 110.0, 800.0), "c"),
+            // The bulk footer shrinks.
+            (list_place(&["b", "c"], 80.0, 830.0), "c"),
+            // The entered row isn't listed.
+            (list_place(&["b", "c"], 80.0, 800.0), "gone"),
+        ] {
+            let mut selected = HashSet::new();
+            let pressed = list_place(&["b", "c"], 80.0, 800.0);
+            let mut paint = Some(SelectionPaint::begin(&mut selected, "b", pressed));
+            assert!(advance_selection_paint(&mut paint, &now, entered).is_none());
+            assert!(paint.is_none());
+            assert_eq!(selected, HashSet::from(["b".to_string()]));
+        }
     }
 
     #[test]

@@ -16,6 +16,26 @@ use crate::util::{set_if_changed, warn};
 
 const DISPLAY_RUN_CACHE_CAP: usize = 2_048;
 
+/// The runs that leave as the run list goes from `old` to `new`, and `selected` without them and with the runs that join. Every selected run is in `old`.
+fn run_list_change(
+    old: &[RunInfo],
+    new: &[RunInfo],
+    mut selected: HashSet<String>,
+) -> (Vec<RunInfo>, HashSet<String>) {
+    // Every new id; the old ones are crossed off below, leaving the runs that joined.
+    let mut new_ids: HashSet<&str> = new.iter().map(|run| run.run_id.as_str()).collect();
+    let mut removed = Vec::new();
+    for run in old {
+        if new_ids.remove(run.run_id.as_str()) {
+            continue;
+        }
+        selected.remove(&run.run_id);
+        removed.push(run.clone());
+    }
+    selected.extend(new_ids.into_iter().map(String::from));
+    (removed, selected)
+}
+
 fn merge_display_runs(cache: &mut Vec<RunInfo>, seen: &[RunInfo]) {
     let seen_keys = seen
         .iter()
@@ -160,43 +180,24 @@ impl ExplicitRunMetadata {
     }
 }
 
-/// Append `run` unless an earlier — higher-precedence — source already
-/// supplied that identity. Every display source funnels through this, so
-/// merge order alone decides precedence.
-///
-/// `seen` carries the identities already taken. Rescanning the output instead
-/// would make the merge quadratic in the FIFO's 2,048-row capacity, on a
-/// function several consumers call per render.
-fn push_unseen(runs: &mut Vec<RunInfo>, seen: &mut HashSet<ExplicitRunKey>, run: &RunInfo) {
-    if seen.insert((run.project_id.clone(), run.run_id.clone())) {
-        runs.push(run.clone());
-    }
-}
-
 /// Merge the display-metadata sources in precedence order. Freshness, not convenience, sets the order: the active list is re-read whole on every rise of the project version it doesn't already cover; explicit metadata is a point lookup keyed to that same generation; the direct-run record is a point lookup the same rises refresh, so it ties with the list (the run page's navbar prefers it: `resolve_page_run`); the FIFO cache is stale by construction — it only remembers rows that have already left a fresher source.
 ///
 /// The FIFO must stay last. It remembers runs as they leave the active list,
 /// so ranking it above the direct-run record let a remembered pre-rename row
 /// shadow the fresh one on that run's own page.
-fn merge_display_sources(
-    active: &[RunInfo],
-    explicit: impl IntoIterator<Item = RunInfo>,
-    direct: Option<&RunInfo>,
-    cached: &[RunInfo],
+fn merge_display_sources<'a>(
+    active: &'a [RunInfo],
+    explicit: impl IntoIterator<Item = &'a RunInfo>,
+    direct: Option<&'a RunInfo>,
+    cached: &'a [RunInfo],
 ) -> Vec<RunInfo> {
     let mut runs = Vec::with_capacity(active.len() + cached.len());
+    // The identities already taken: rescanning the output instead would be quadratic in the FIFO's 2,048 rows.
     let mut seen = HashSet::with_capacity(runs.capacity());
-    for run in active {
-        push_unseen(&mut runs, &mut seen, run);
-    }
-    for run in explicit {
-        push_unseen(&mut runs, &mut seen, &run);
-    }
-    if let Some(run) = direct {
-        push_unseen(&mut runs, &mut seen, run);
-    }
-    for run in cached {
-        push_unseen(&mut runs, &mut seen, run);
+    for run in active.iter().chain(explicit).chain(direct).chain(cached) {
+        if seen.insert((run.project_id.as_str(), run.run_id.as_str())) {
+            runs.push(run.clone());
+        }
     }
     runs
 }
@@ -311,7 +312,7 @@ pub struct DashboardState {
     pub step_zoom: Signal<Option<(i64, Option<i64>)>>,
     /// Navbar "filter panels" text; empty = no filter. Transient view state like `step_zoom`/`maximized` — never persisted to the layout diff, but survives navigation. The grid hides panels whose label/metric names don't match.
     pub panel_filter: Signal<String>,
-    /// The run the run menu's Keep highlighted holds the highlight on, by id; a run page pauses it, and the run leaving `runs` clears it (`dashboard_layout.rs`). Transient like `panel_filter`: a reload or leaving the project drops it.
+    /// Id of the run whose highlight the run menu's Keep highlighted holds; a run page pauses it, and the run leaving `runs` clears it (`dashboard_layout.rs`). Transient like `panel_filter`: a reload or leaving the project drops it.
     pub kept_run: Signal<Option<String>>,
     /// Whether a `MetricGrid` is mounted. A run page that can't show its run renders none while `layout_config` keeps the last layout, so the navbar's collapse toggle checks this.
     pub grid_mounted: Signal<bool>,
@@ -342,22 +343,28 @@ impl DashboardState {
         let selected_runs = Signal::new(HashSet::new());
         let current_run = Signal::new(None);
         let display_runs = Memo::new(move || {
-            let direct = match &*direct_run.read() {
-                DirectRunLoad::Loaded(view) => view.record.run.clone(),
+            let direct = direct_run.read();
+            let direct = match &*direct {
+                DirectRunLoad::Loaded(view) => view.record.run.as_ref(),
                 _ => None,
             };
+            let explicit = explicit_run_metadata.read();
             Rc::new(merge_display_sources(
                 &runs.read(),
-                explicit_run_metadata
-                    .read()
-                    .values()
-                    .filter_map(|entry| match entry {
-                        ExplicitRunMetadata::Present { run, .. } => Some(run.clone()),
-                        ExplicitRunMetadata::Absent { .. } => None,
-                    }),
-                direct.as_ref(),
+                explicit.values().filter_map(|entry| match entry {
+                    ExplicitRunMetadata::Present { run, .. } => Some(run),
+                    ExplicitRunMetadata::Absent { .. } => None,
+                }),
+                direct,
                 &display_run_cache.read(),
             ))
+        });
+        // The project's run ids, rebuilt only when its run list changes; every selection change's view context shares them.
+        let run_ids = Memo::new(move || {
+            runs.read()
+                .iter()
+                .map(|r| r.run_id.clone())
+                .collect::<Rc<[String]>>()
         });
         let known_runs = Memo::new(move || {
             let mut known: HashSet<ExplicitRunKey> = display_runs
@@ -380,7 +387,7 @@ impl DashboardState {
                     project_id.read().clone(),
                     current_run.read().clone(),
                     &selected_runs.read(),
-                    runs.read().iter().map(|r| r.run_id.clone()).collect(),
+                    run_ids.read().clone(),
                 ))
             }),
             runs_loaded: Signal::new(false),
@@ -423,7 +430,34 @@ impl DashboardState {
         ))
     }
 
+    /// Make `runs` the run list. A run that left it leaves the selection and is remembered for display; a new one is selected. It peeks, as the refresh that calls it must not subscribe to the list it writes.
+    pub fn replace_runs(mut self, runs: Vec<RunInfo>) {
+        let old = self.runs.peek();
+        // Catches any field's change, liveness `status` included.
+        if *old == runs {
+            return;
+        }
+        // Most refreshes change a status or a name, not which runs are listed.
+        if !old
+            .iter()
+            .map(|run| &run.run_id)
+            .eq(runs.iter().map(|run| &run.run_id))
+        {
+            let (removed, selected) =
+                run_list_change(&old, &runs, self.selected_runs.peek().clone());
+            self.remember_display_runs(&removed);
+            set_if_changed(self.selected_runs, selected);
+        }
+        // Release the peek before writing the signal.
+        drop(old);
+        self.runs.set(runs);
+    }
+
     pub fn remember_display_runs(&self, runs: &[RunInfo]) {
+        // Most list changes only add runs; the cache holds up to 2,048 to copy.
+        if runs.is_empty() {
+            return;
+        }
         let mut next = self.display_run_cache.peek().clone();
         merge_display_runs(&mut next, runs);
         set_if_changed(self.display_run_cache, next);
@@ -828,6 +862,17 @@ mod display_run_tests {
     }
 
     #[test]
+    fn a_run_list_change_deselects_runs_that_left_and_selects_new_ones() {
+        let list = |ids: &[&str]| ids.iter().map(|id| run("p", id, id)).collect::<Vec<_>>();
+        // a is hidden and stays so, b leaves, d is new.
+        let selected = HashSet::from(["b", "c"].map(String::from));
+        assert_eq!(
+            run_list_change(&list(&["c", "b", "a"]), &list(&["d", "c", "a"]), selected),
+            (list(&["b"]), HashSet::from(["d", "c"].map(String::from)))
+        );
+    }
+
+    #[test]
     fn display_cache_updates_metadata_without_duplicate_identities() {
         let mut cache = vec![run("p", "r", "old")];
         merge_display_runs(&mut cache, &[run("p", "r", "new")]);
@@ -853,8 +898,8 @@ mod display_run_tests {
 }
 
 /// Fingerprint of `map`'s values for a set of ids (order-insensitive;
-/// missing ids count as 0), mixed with `seed` — the one hash behind every
-/// "refetch when one of MY runs' counters moved" memo.
+/// missing ids count as 0), mixed with `seed` — the one hash behind the
+/// panels' "refetch when one of MY runs' counters moved" keys.
 pub fn versions_key<'a>(
     seed: u64,
     ids: impl IntoIterator<Item = &'a str>,
@@ -1066,7 +1111,7 @@ mod display_precedence_tests {
         assert_eq!(
             names(merge_display_sources(
                 std::slice::from_ref(&active),
-                [explicit.clone()],
+                [&explicit],
                 Some(&direct),
                 std::slice::from_ref(&cached),
             )),
@@ -1075,7 +1120,7 @@ mod display_precedence_tests {
         assert_eq!(
             names(merge_display_sources(
                 &[],
-                [explicit.clone()],
+                [&explicit],
                 Some(&direct),
                 std::slice::from_ref(&cached),
             )),
@@ -1110,7 +1155,7 @@ mod display_precedence_tests {
         let mut cached = named("cached");
         cached.run_id = "c".to_string();
 
-        let merged = merge_display_sources(&[active], [explicit], Some(&direct), &[cached]);
+        let merged = merge_display_sources(&[active], [&explicit], Some(&direct), &[cached]);
         assert_eq!(
             merged
                 .iter()

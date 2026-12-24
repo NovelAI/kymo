@@ -54,6 +54,8 @@ Run them after editor, focus, or panel changes; they are excluded from CI to kee
 
 `highlight_fences.py <dx-serve-origin>` checks the run menu's Keep highlighted against `creation_fences.py`'s RPC fixture, so it needs only a served frontend; its docstring lists what it covers, and it is run by hand, like the options-panel fences.
 
+`paint_shift_fences.py <dx-serve-origin>` checks that pointer movement and wheel scrolling paint rows while list and layout changes end the drag. Run it by hand against a served frontend. It uses `text_scroll_fences.py`'s RPC fixture and skips the wheel check in WebKit.
+
 `creation_fences.py <dx-serve-origin>` checks creating and naming sections and panels against an RPC fixture it answers itself, so it needs only a served frontend. CI runs it in Chromium in the local-runtime qualification's browser phase; run it in WebKit and Firefox too after changes to those flows.
 
 `trash_page_fences.py <dx-serve-origin>` checks Trash page restores and Load more focus (its docstring lists them) against an RPC fixture it answers itself; it is run by hand.
@@ -69,7 +71,7 @@ Linux x86_64 runs in the internal CI on every relevant push. macOS arm64 runs in
 
 ## Frontend checks
 
-See the CI workflows for coverage. Pointer and focus changes require Kevin's hand test on `dx serve` before deployment.
+See the CI workflows for coverage. Check pointer and focus changes with real gestures in a browser.
 
 `--no-browser` is a hidden diagnostic flag that prints the URL without opening a browser.
 
@@ -92,6 +94,6 @@ python tools/local-transport-qualification/legacy_storage_fences.py http://127.0
 python tools/local-transport-qualification/zoom_fences.py http://127.0.0.1:PORT/zoom-e2e/zoom-fixture
 ```
 
-The gesture, user settings, legacy storage, zoom, options panel, help, highlight, creation, first-mount, text scroll, and trash page fences accept `--browser chromium|firefox|webkit` (default: `chromium`).
+The gesture, user settings, legacy storage, zoom, options panel, help, highlight, creation, paint shift, first-mount, text scroll, and trash page fences accept `--browser chromium|firefox|webkit` (default: `chromium`).
 
-WebKit exercises native checkbox activation on auxiliary clicks that Chromium does not produce. The gesture fence suppresses native context menus to keep test input flowing; Kevin must check the actual macOS Ctrl-click menu by hand.
+WebKit exercises native checkbox activation on auxiliary clicks that Chromium does not produce. The gesture fence suppresses native context menus to keep test input flowing, so it doesn't check the actual macOS Ctrl-click menu.

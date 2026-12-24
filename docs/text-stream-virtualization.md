@@ -75,7 +75,7 @@ do not continuously rescan an active search. Re-submit to refresh its result set
   any position above it stops.
 - A rejected tail band stops following and resets to line 0, as above.
 
-## Regression and hand test
+## Checks
 
 Run the browser regression against a clean `dx serve` or a static server hosting a frontend bundle. A hosted build needs a server origin, but the fence intercepts both `/grpc-ws2` and `/grpc-ws`, so any `http://` origin works (`KYMO_FRONTEND_SERVER_ORIGIN=http://127.0.0.1:1 dx serve`):
 
@@ -83,18 +83,25 @@ Run the browser regression against a clean `dx serve` or a static server hosting
 python tools/local-transport-qualification/text_scroll_fences.py http://127.0.0.1:8080/ --browser chromium
 ```
 
-`--browser` also accepts `firefox` and `webkit`. This is a local check, with
-visible scrollbars; it is not wired into CI. Before deploying, Kevin must hand-test
-on `dx serve`: in Chrome and Firefox, use a mouse wheel and PageDown/arrow keys
-to scroll across several band boundaries on both a finished run and a live run
-receiving pushes, watching for hitches. Switch tabs with the pointer and with
-Tab plus Enter/Space, drag the scrollbar in two tabs to different lines and switch
-between them, move the panel far off-screen and back (including a quick
-interrupted return), submit/resubmit/clear search using pointer and keyboard,
-maximize/close/reopen, resize near the tail, and change the font through Projects.
-On a live run, check that it opens at the bottom and keeps up with new lines,
-that a small wheel or arrow scroll up stops following, and that returning to the
-bottom resumes it. With many runs in a narrow panel, scroll the tab strip.
+`--browser` also accepts `firefox` and `webkit`. This local check runs outside CI
+with visible scrollbars. It sets `scrollTop` directly, so it skips wheel scrolling,
+PageDown, arrow keys and scrollbar drags. It focuses tabs programmatically before
+pressing Enter or Space and tests the search buttons by click only.
+
+After a change, exercise these behaviors in Chrome and Firefox with real input.
+
+- Scroll across several band boundaries with the wheel, PageDown and arrow
+  keys. Watch for hitches on both a finished run and a live run receiving pushes.
+- Check that a live log opens at the bottom and follows new lines. A small
+  wheel or arrow scroll up should pause following, and returning to the bottom
+  should resume it.
+- Switch tabs by pointer and with Tab plus Enter or Space. Drag the scrollbar
+  to different lines in two tabs and check that switching preserves each position.
+  Scroll the tab strip in a narrow panel with many runs.
+- Submit, resubmit and clear a search by pointer and keyboard.
+- Move the panel far off-screen and back, including a quick interrupted return.
+  Maximize, close and reopen it. Resize near the tail and change the font through
+  Projects.
 
 ## Deferred work
 

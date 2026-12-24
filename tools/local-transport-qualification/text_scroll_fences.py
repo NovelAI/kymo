@@ -32,6 +32,16 @@ from user_settings_fences import close_settings, open_settings, set_font_size
 
 PROJECT = "text-scroll-e2e"
 RUNS = ("scroll-run-a", "scroll-run-b", "scroll-run-live")
+LIVE = RUNS[2]
+PRIMARY = "logs/00-primary"
+SIBLING = "logs/01-sibling"
+METRICS = [PRIMARY, SIBLING] + [f"logs/filler-{n:02d}" for n in range(30)]
+GRID = f'main.main-content [data-slot-id="{PRIMARY}"]'
+SIBLING_GRID = f'main.main-content [data-slot-id="{SIBLING}"]'
+OVERLAY = f'.maximize-content [data-slot-id="{PRIMARY}"]'
+VIEWPORT = {"width": 1_600, "height": 900}
+MAX_GRID_ROWS = 400
+BAND = 80  # Mirrors OVERSCAN_LINES in text_stream/viewport.rs.
 # The log section's settings the fences start from.
 LOGS_PATCH = {
     "collapsed": False,
@@ -40,6 +50,13 @@ LOGS_PATCH = {
     "rows_per_page": 0,
     "chart_height": 280,
 }
+
+spec = importlib.util.spec_from_file_location(
+    "text_scroll_pb2",
+    Path(__file__).resolve().parents[2] / "python_client/kymo/_generated/kymo_pb2.py",
+)
+pb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pb)
 
 
 def seed_storage(logs_patch: dict = LOGS_PATCH) -> dict:
@@ -55,25 +72,6 @@ def seed_storage(logs_patch: dict = LOGS_PATCH) -> dict:
     }
 
 
-LIVE = RUNS[2]
-PRIMARY = "logs/00-primary"
-SIBLING = "logs/01-sibling"
-METRICS = [PRIMARY, SIBLING] + [f"logs/filler-{n:02d}" for n in range(30)]
-GRID = f'main.main-content [data-slot-id="{PRIMARY}"]'
-SIBLING_GRID = f'main.main-content [data-slot-id="{SIBLING}"]'
-OVERLAY = f'.maximize-content [data-slot-id="{PRIMARY}"]'
-VIEWPORT = {"width": 1_600, "height": 900}
-MAX_GRID_ROWS = 400
-BAND = 80  # Mirrors OVERSCAN_LINES in text_stream/viewport.rs.
-
-spec = importlib.util.spec_from_file_location(
-    "text_scroll_pb2",
-    Path(__file__).resolve().parents[2] / "python_client/kymo/_generated/kymo_pb2.py",
-)
-pb = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pb)
-
-
 class Fixture:
     def __init__(self) -> None:
         self.queries = []
@@ -83,6 +81,7 @@ class Fixture:
         self.totals = {}
         self.sockets = []
         self.runs = list(RUNS)
+        self.project_version = 1
         # A run's name, where it isn't its id.
         self.names = {}
         self.versions = {run: 1 for run in RUNS}
@@ -103,9 +102,18 @@ class Fixture:
 
     def push(self, run: str) -> None:
         self.versions[run] += 1
-        event = pb.RunVersionsEvent(run_versions={run: self.versions[run]})
+        self._push(run_versions={run: self.versions[run]})
+
+    def push_runs(self, runs: list[str]) -> None:
+        """Push a newer project version than the last ListRuns reply's, so the dashboard refetches the list."""
+        self.runs[:] = runs
+        self.project_version += 1
+        self._push(project_versions={PROJECT: self.project_version})
+
+    def _push(self, **versions) -> None:
+        frame = encode_response(0, pb.RunVersionsEvent(**versions).SerializeToString())
         for socket in self.sockets:
-            socket.send(encode_response(0, event.SerializeToString()))
+            socket.send(frame)
 
     def request(self, socket: WebSocketRoute, message: bytes) -> None:
         identifier, path, payload = request_frame(message, urlsplit(socket.url).path)
@@ -116,6 +124,7 @@ class Fixture:
             response = pb.ListProjectsResponse(project_ids=[PROJECT])
         elif method == "ListRuns":
             response = pb.ListRunsResponse(
+                project_version=self.project_version,
                 runs=[
                     pb.RunInfo(
                         project_id=PROJECT,
@@ -130,7 +139,7 @@ class Fixture:
                         ),
                     )
                     for i, run in enumerate(self.runs)
-                ]
+                ],
             )
         elif method in ("ListMetrics", "ListRunSetMetrics"):
             response = pb.ListMetricsResponse(
@@ -144,7 +153,7 @@ class Fixture:
         elif method == "PollVersions":
             response = pb.PollVersionsResponse(
                 global_version=1,
-                project_version=1,
+                project_version=self.project_version,
                 run_versions=self.versions,
             )
         elif method == "QueryTextWindow":
@@ -1247,11 +1256,9 @@ def dense_tabs(page: Page) -> None:
 
 def new_run_keeps_unclicked_tab(page: Page, fixture: Fixture) -> None:
     shown = active_run(page, SIBLING_GRID)
-    fixture.runs.insert(0, "scroll-run-new")
+    # The new run sorts first and is auto-selected.
     fixture.versions["scroll-run-new"] = 1
-    # A reconnect makes the dashboard refetch ListRuns; the new run sorts first and is auto-selected.
-    for socket in list(fixture.sockets):
-        socket.close()
+    fixture.push_runs(["scroll-run-new", *RUNS])
     tabs = page.locator(SIBLING_GRID).get_by_role("tab")
     expect(tabs).to_have_count(len(RUNS) + 1)
     expect(tabs.first).to_have_text("scroll-run-new")

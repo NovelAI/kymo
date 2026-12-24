@@ -1,10 +1,9 @@
 """Check sidebar focus, native activation, and drag-paint isolation.
 
-Bulk mode and normal mode paint different sets: bulk paints the deletion selection, normal paints
-chart visibility. A gesture that stayed armed across the switch used to carry on into the other set,
-which queued runs for deletion the user never picked. The guarantee is that each transition ends an
-armed gesture at the transition itself, and it lives in component wiring rather than in a pure
-function, so nothing below the browser can check it.
+Bulk mode paints the deletion selection and normal mode paints chart visibility.
+A drag that survived a mode switch used to queue unpicked runs for deletion.
+These checks catch a drag painting across modes. They can't tell whether the
+switch ended it immediately or the change in list height ended it on row entry.
 
 Each direction is checked in three parts, because the assertion that matters is an absence and an
 absence is equally true when the test does nothing at all:
@@ -26,7 +25,7 @@ Run this check locally against any dashboard project with at least two runs:
     python gesture_fences.py http://127.0.0.1:8080/some-project --browser webkit
 
 WebKit matters: only its native checkbox aux-click activation makes the right/middle-click assertions catch a missing aux-click guard.
-The platform overrides check both app policies; they do not simulate another OS's native menus. The fence suppresses native menus, so those still need a hand test.
+The platform overrides check both app policies; they do not simulate another OS's native menus. The fence suppresses native menus, so it doesn't check those.
 
 The sidebar only renders when no run is selected (see dashboard_layout.rs), so the URL must be a
 project page, not a run page.
@@ -213,9 +212,7 @@ def run_fences(page) -> None:
             row.locator(".run-marker-toggle").click()
             page.wait_for_timeout(300)
         assert not visible(row), "the marker press did not hide the run"
-    # A gesture ends by itself when its last row has left the run list, so on a live project a
-    # run removed mid-test could end it for reasons that have nothing to do with the mode change and
-    # let the fences below pass without their cleanup. Pin the ordering and check it before each.
+    # A live list change could end the drag and mask a leak across modes. Check the pinned order here and after each transition.
     assert visible_order() == order, "the run list changed before the mode checks"
 
     # Context-menu gestures must not arm deletion painting either.
@@ -285,6 +282,8 @@ def run_fences(page) -> None:
     page.locator(".sidebar-trash-cancel").press("Enter")
     page.wait_for_function(f"!({IN_BULK})", timeout=10_000)
 
+    shared_run_menu(page, armed_row, painted_row)
+
     # An unchanged draft makes this safe even if a regression accidentally blurs the editor.
     press_menu_item(armed_row, "Rename")
     editor = armed_row.locator(".run-name-inline-input")
@@ -302,6 +301,113 @@ def run_fences(page) -> None:
     finally:
         page.keyboard.press("Escape")
     expect(editor).to_have_count(0)
+
+
+def shared_run_menu(page, first, second) -> None:
+    """One ⋯ menu serves every row: it opens beside the pressed ⋯ and names that row's run, a press on another row's ⋯ moves it there and its items then act on that run, and a press on its own ⋯ or Escape closes it, handing focus back to the ⋯."""
+    menu = page.locator(".run-overflow-menu:popover-open")
+    first_dots, second_dots = (
+        row.locator(".run-overflow-trigger") for row in (first, second)
+    )
+
+    def item(name: str):
+        return menu.get_by_role("button", name=name, exact=True)
+
+    def expect_menu_for(row) -> None:
+        trigger = row.locator(".run-overflow-trigger")
+        name = trigger.get_attribute("aria-label").removeprefix("More actions for ")
+        expect(menu).to_have_attribute("aria-label", f"Actions for {name}")
+        # Any other ⋯ carrying it would read as expanded too.
+        expect(page.locator('[popovertarget="run-overflow-menu"]')).to_have_attribute(
+            "id", trigger.get_attribute("id")
+        )
+        at, box = trigger.bounding_box(), menu.bounding_box()
+        assert abs(box["y"] - at["y"]) < 1 and box["x"] > at["x"] + at["width"], (
+            f"the menu at {box} is not beside the ⋯ at {at}"
+        )
+
+    def expect_highlighted(row) -> None:
+        page.wait_for_function(
+            "run => (window.__kymo_hlrun ?? null) === run",
+            arg=None if row is None else row.get_attribute("data-run-id"),
+            timeout=5_000,
+        )
+
+    def close_with_escape() -> None:
+        page.keyboard.press("Escape")
+        expect(menu).to_have_count(0)
+
+    # Opened by a script's click, which no press or focus precedes, before any run has been rendered into the menu, it still focuses its first item.
+    page.locator(".sidebar-filter").focus()
+    first_dots.evaluate("el => el.click()")
+    expect_menu_for(first)
+    expect(item("Copy run name")).to_be_focused()
+    close_with_escape()
+
+    first_dots.click()
+    expect_menu_for(first)
+    second_dots.click()
+    expect_menu_for(second)
+    second_dots.click()
+    expect(menu).to_have_count(0)
+
+    first_dots.focus()
+    page.keyboard.press("Enter")
+    expect_menu_for(first)
+    expect(item("Copy run name")).to_be_focused()
+    close_with_escape()
+    expect(first_dots).to_be_focused()
+
+    # Focus can leave the open menu for another row's ⋯ (it closes only on a press elsewhere or Escape): Enter there moves the menu to that row, and its highlight too if the pointer rests on the menu, here on an item halfway down, which stays under it.
+    page.keyboard.press("Enter")
+    expect_menu_for(first)
+    item("Change color…").hover()
+    expect_highlighted(first)
+    second_dots.focus()
+    expect_menu_for(first)
+    page.keyboard.press("Enter")
+    expect_menu_for(second)
+    expect_highlighted(second)
+    expect(item("Copy run name")).to_be_focused()
+    close_with_escape()
+    expect(second_dots).to_be_focused()
+
+    # Bulk mode draws its rows without the ⋯, so entering it closes an open menu; back out of it, the same run's new ⋯ still opens the menu.
+    page.keyboard.press("Enter")
+    expect_menu_for(second)
+    page.locator("#sidebar-trash-trigger").press("Enter")
+    expect(menu).to_have_count(0)
+    expect(second_dots).to_have_count(0)
+    expect(page.locator(".sidebar-trash-cancel")).to_be_focused()
+    page.locator(".sidebar-trash-cancel").press("Enter")
+    second_dots.click()
+    expect_menu_for(second)
+    close_with_escape()
+
+    # The pointer moving from a row onto its menu keeps the run highlighted, and leaving the menu clears it.
+    first.hover()
+    first_dots.click()
+    expect_menu_for(first)
+    expect_highlighted(first)
+    item("Rename").hover()
+    expect_highlighted(first)
+    # Moved to the second row, the menu highlights the second run.
+    second_dots.click()
+    expect_menu_for(second)
+    item("Rename").hover()
+    expect_highlighted(second)
+    page.locator(".sidebar-filter").hover()
+    expect_highlighted(None)
+    close_with_escape()
+
+    # Moved to the second row, its Rename renames the second run.
+    first_dots.click()
+    second_dots.click()
+    item("Rename").click()
+    expect(second.locator(".run-name-inline-input")).to_be_focused()
+    expect(first.locator(".run-name-inline-input")).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(second.locator(".run-name-inline-input")).to_have_count(0)
 
 
 def main() -> None:

@@ -8,7 +8,7 @@
     colored: 'Smoothed',
     raw: 'Raw value',
     range: 'Range',
-    borrowed: '@: nearest sample’s X',
+    borrowed: '@: shown point’s X',
   };
   window.__kymo_help.providers.chart = el => {
     const u = window.__kymo_charts?.[el.id];

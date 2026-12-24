@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -49,9 +50,10 @@ pub struct MetricBinding {
 #[derive(PartialEq)]
 pub struct ViewContext {
     pub current_project: String,
-    all_runs: Vec<String>,
-    /// Shown Runs: the run page's run, else the selected runs in run-list order (not the HashSet's: the run cap picks survivors by this order). A run page ignores the selection, so selection changes there leave the context equal.
-    shown: Vec<String>,
+    /// Shared with the dashboard's run-id memo, so a selection change builds no copy of it.
+    all_runs: Rc<[String]>,
+    /// Shown Runs: the run page's run, else the selected runs in run-list order (not the HashSet's: the run cap picks survivors by this order). A run page ignores the selection, so selection changes there leave the context equal. The layout fetch shares it.
+    pub shown: Rc<[String]>,
 }
 
 impl ViewContext {
@@ -59,10 +61,10 @@ impl ViewContext {
         current_project: String,
         current_run: Option<String>,
         selected_runs: &HashSet<String>,
-        all_runs: Vec<String>,
+        all_runs: Rc<[String]>,
     ) -> Self {
         let shown = match current_run {
-            Some(run) => vec![run],
+            Some(run) => Rc::from([run]),
             None => all_runs
                 .iter()
                 .filter(|id| selected_runs.contains(*id))
@@ -143,7 +145,7 @@ pub(crate) mod binding_resolution_tests {
             "project".to_string(),
             None,
             &HashSet::from(["run-a".to_string(), "run-b".to_string()]),
-            vec!["run-a".to_string(), "run-b".to_string()],
+            vec!["run-a".to_string(), "run-b".to_string()].into(),
         )
     }
 
@@ -263,7 +265,7 @@ pub(crate) mod binding_resolution_tests {
                 ["", "project"][self.below(2)].to_string(),
                 self.ids(1).pop().filter(|_| self.below(3) == 0),
                 &self.ids(4).into_iter().collect(),
-                self.ids(6),
+                self.ids(6).into(),
             )
         }
 
@@ -290,7 +292,7 @@ pub(crate) mod binding_resolution_tests {
     #[test]
     fn shown_runs_follow_the_run_list_else_the_run_page() {
         let selection = HashSet::from(["c".to_string(), "a".to_string()]);
-        let list = vec!["c".to_string(), "b".into(), "a".into()];
+        let list: Rc<[String]> = ["c", "b", "a"].map(String::from).into();
         let ctx = ViewContext::new("project".into(), None, &selection, list.clone());
         assert_eq!(run_ref_ids(&RunRef::Selected, &ctx), ["c", "a"]);
         let run_page = ViewContext::new("project".into(), Some("x".into()), &selection, list);

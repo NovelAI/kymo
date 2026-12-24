@@ -11,7 +11,7 @@ import json
 
 from playwright.sync_api import Page, expect, sync_playwright
 
-from fences_common import drag_handle
+from fences_common import drag_handle, render_turn
 from user_settings_fences import (
     VIEWPORT,
     open_settings,
@@ -58,6 +58,9 @@ def run_fences(page: Page, origin: str) -> None:
         ".sidebar-run", "els => els.map(e => e.getAttribute('data-run-id'))"
     )
     first, second = runs[0], runs[1]
+    second_marker = row(page, second).locator(".run-marker-input")
+    legacy_selection = f"mkdb2_selected_runs_v2_{PROJECT}"
+    selection_key = f"kymo_selected_runs_v2_{PROJECT}"
     sections = section_ids(page)
 
     # A v2 diff exercises the post-AI-1383 format through the legacy key.
@@ -73,7 +76,7 @@ def run_fences(page: Page, origin: str) -> None:
             {"font_size": 20, "show_nearest_point": True}
         ),
         "mkdb2_sidebar_w": "333",
-        f"mkdb2_selected_runs_v2_{PROJECT}": json.dumps([first]),
+        legacy_selection: json.dumps([first]),
         f"mkdb2_color_{first}": "#123456",
         f"mkdb2_layout_diff_{PROJECT}": json.dumps(diff),
     }
@@ -94,7 +97,7 @@ def run_fences(page: Page, origin: str) -> None:
         "() => Math.abs(document.querySelector('.sidebar').getBoundingClientRect().width - 333) < 1"
     )
     expect(row(page, first).locator(".run-marker-input")).to_be_checked()
-    expect(row(page, second).locator(".run-marker-input")).not_to_be_checked()
+    expect(second_marker).not_to_be_checked()
     swatch = row(page, first).locator('[style*="--run-color"]').first
     assert "#123456" in (swatch.get_attribute("style") or ""), (
         "legacy run color was not applied"
@@ -122,6 +125,21 @@ def run_fences(page: Page, origin: str) -> None:
     )
     assert not written, f"a read-only visit wrote canonical keys: {written}"
 
+    def expect_selection_untouched() -> None:
+        render_turn(page)
+        saved = storage(page)
+        assert saved.get(legacy_selection) == legacy[legacy_selection]
+        assert selection_key not in saved
+
+    # A Trash pick shares the marker drag state but never edits chart visibility.
+    page.locator("#sidebar-trash-trigger").press("Enter")
+    page.locator(".sidebar-trash-mode").wait_for()
+    row(page, second).click()
+    expect(row(page, second)).to_have_attribute("aria-checked", "true")
+    page.locator(".sidebar-trash-cancel").press("Enter")
+    expect(second_marker).not_to_be_checked()
+    expect_selection_untouched()
+
     # 3. The first edit of each value writes kymo_* and retires mkdb2_*.
     def migrated(canonical: str, legacy_key: str) -> dict[str, str]:
         page.wait_for_function(
@@ -135,13 +153,16 @@ def run_fences(page: Page, origin: str) -> None:
     page.get_by_title("Switch to dark mode").click()
     assert migrated("kymo_theme", "mkdb2_theme")["kymo_theme"] == "dark"
 
-    row(page, second).locator(".run-marker-input").click()
-    selection = migrated(
-        f"kymo_selected_runs_v2_{PROJECT}", f"mkdb2_selected_runs_v2_{PROJECT}"
-    )
-    assert sorted(json.loads(selection[f"kymo_selected_runs_v2_{PROJECT}"])) == sorted(
-        [first, second]
-    )
+    # Press updates the marker immediately. Release commits the selection.
+    second_marker.hover()
+    page.mouse.down()
+    try:
+        expect(second_marker).to_be_checked()
+        expect_selection_untouched()
+    finally:
+        page.mouse.up()
+    selection = migrated(selection_key, legacy_selection)
+    assert sorted(json.loads(selection[selection_key])) == sorted([first, second])
 
     page.locator(f'.section[data-section-id="{sections[0]}"] .section-header').click(
         position={"x": 60, "y": 8}

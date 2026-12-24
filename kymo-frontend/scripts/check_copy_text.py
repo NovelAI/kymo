@@ -1,6 +1,6 @@
 """Local browser probe for the compiled frontend; never run this in CI.
 
-See ../../docs/copy-text-validation.md for setup, coverage, and hand tests.
+See ../../docs/copy-text-validation.md for setup and coverage.
 """
 
 import argparse
@@ -464,9 +464,6 @@ def sidebar_copy(page, index):
     item = page.get_by_role(
         "dialog", name=f"Actions for {name}", exact=True
     ).get_by_role("button", name="Copy run name", exact=True)
-    # A row's :hover and :focus-within don't extend to its open top-layer menu, so moving onto the menu turns the row content-visibility: auto, and WebKit then gives the menu no box until the next frame.
-    # click() alone presses in that frame and its hit-target check finds the gallery behind; hovering first lets click()'s stability check wait it out, as a person's later press does.
-    item.hover()
     item.click()
 
 

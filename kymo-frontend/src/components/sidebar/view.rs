@@ -85,6 +85,7 @@ pub fn Sidebar() -> Element {
     let action_feedback_timer = use_signal(|| None::<Task>);
     let mut trash_feedback = use_signal(String::new);
     let mut rename_target = use_signal(|| None::<RenameRunTarget>);
+    let run_menu_target = use_signal(|| None::<u64>);
     let mutation_ui = TrashMutationUi {
         dashboard: state,
         picker: trash_pick,
@@ -106,13 +107,13 @@ pub fn Sidebar() -> Element {
         );
         let _ = js_sys::eval(&format!("window.__kymo_keepHl({args})"));
     });
-    // A run page or leaving the project unmounts the run list, which fires no mouseleave, but highlight.js is the window's: release the kept run and any hover its rows left. A chart under the pointer may take the hover back until its own teardown.
+    // Opening a run page or leaving the project unmounts the run list with no mouseleave, and highlight.js outlives it: release the kept run and any hover its rows left. A chart under the pointer may take the hover back until its own teardown.
     use_drop(|| {
         let _ = js_sys::eval("window.__kymo_keepHl(null)");
     });
 
     // Filtering and run updates replace rows; Trash mode changes their classes.
-    // Reapply highlight.js's classes after those Dioxus renders.
+    // After those Dioxus renders, highlight.js reapplies its classes and ends a hover whose row is gone or in Trash mode.
     use_effect(move || {
         let _ = filter.read();
         let _ = state.runs.read();
@@ -176,6 +177,11 @@ pub fn Sidebar() -> Element {
             if !*loaded.read() {
                 return;
             }
+            // A drag writes the selection at each row it crosses: save once, when it ends. Only during such a drag does this effect subscribe to `paint`, so a bulk-mode pick, which sets `paint` too but leaves the selection alone, never reruns it.
+            if paint.peek().is_some() {
+                let _ = paint.read();
+                return;
+            }
             // Restoring state is a pure read. Persist only after the next state
             // change so an ordinary visit leaves rollback state untouched.
             if *skip_initial_persist.peek() {
@@ -202,8 +208,10 @@ pub fn Sidebar() -> Element {
             .filter(|r| super::run_matches_filter(r, &filter_text))
             .map(|run| Rc::new(run.clone()))
             .collect();
-        let run_ids = runs.iter().map(|run| run.run_id.clone()).collect();
-        ListedRuns { runs, run_ids }
+        ListedRuns {
+            run_ids: runs.iter().map(|run| run.run_id.clone()).collect(),
+            blocks: run_blocks(&runs),
+        }
     });
     use_context_provider(|| RowContext {
         listed,
@@ -213,26 +221,26 @@ pub fn Sidebar() -> Element {
         action_feedback,
         action_feedback_timer,
         chart_focus,
+        run_menu_target,
         sidebar: current_scope_id(),
     });
     let show_run_ordinals =
         *use_memo(move || sidebar_needs_run_ordinals(&state.runs.read())).read();
     let listed_now = listed.read();
-    let filtered_runs = &listed_now.runs;
     let filtered_run_ids = &listed_now.run_ids;
 
     let in_trash_mode = trash_pick.read().is_some();
     let mut pending_trash = trash_pick.read().clone().unwrap_or_default();
     // A push or a locally confirmed partial mutation can remove runs while
     // bulk mode is open. Never leave those stale identities commit-able.
-    if !pending_trash.is_empty() {
-        let active_ids: HashSet<&str> = runs.iter().map(|run| run.run_id.as_str()).collect();
-        let picked = pending_trash.len();
-        pending_trash.retain(|run_id| active_ids.contains(run_id.as_str()));
-        if pending_trash.len() < picked {
-            set_if_changed(paint, None);
-            trash_pick.set(Some(pending_trash.clone()));
-        }
+    let picked = |run: &&RunInfo| pending_trash.contains(&run.run_id);
+    if !pending_trash.is_empty() && runs.iter().filter(picked).count() < pending_trash.len() {
+        pending_trash = runs
+            .iter()
+            .filter(picked)
+            .map(|run| run.run_id.clone())
+            .collect();
+        trash_pick.set(Some(pending_trash.clone()));
     }
 
     // Close the picker when its anchor, the row's ⋯ trigger, unmounts (filtering, a run-list change, Trash mode); merely skipping its render would reopen it with the row.
@@ -282,15 +290,15 @@ pub fn Sidebar() -> Element {
     } else {
         action_feedback_text.as_str()
     };
-    // The Trash footer's text; nothing else reads it.
-    let (pending_shown, live_warning) = if in_trash_mode {
-        let shown = filtered_runs
-            .iter()
-            .filter(|run| pending_trash.contains(&run.run_id))
-            .count();
-        (shown, live_trash_warning(&runs, &pending_trash))
+    // Live during a drag, which changes only listed picks and so not this count.
+    let outside_filter = if filtered_run_ids.len() == runs.len() {
+        0
     } else {
-        (0, String::new())
+        let listed_picks = filtered_run_ids
+            .iter()
+            .filter(|id| pending_trash.contains(*id))
+            .count();
+        pending_count - listed_picks
     };
     rsx! {
         // util/width_drag.js sizes this box with an inline flex-basis mid-drag, so Dioxus must never set a style on it.
@@ -326,15 +334,15 @@ pub fn Sidebar() -> Element {
                     if let Some(label) = header_padlock_label {
                         button {
                             id: "sidebar-kept-clear",
-                            // icon-button first: help shows one note for both padlocks (a family is its text and first class).
-                            class: "icon-button sidebar-kept-clear",
+                            // Both padlocks' first class, so help shows one note for the two (a family is its text and first class).
+                            class: "icon-button",
                             // The note stays generic; the title and accessible name include the run's name, as the header stands apart from its row.
                             title: "{label}",
                             aria_label: "{label}",
                             "data-help": crate::help::CLEAR_KEPT_HIGHLIGHT,
                             // Disabled with its focus heir, the run filter.
                             disabled: bulk_move_pending,
-                            onmousedown: primary(move |e| clear_kept(e, state.kept_run, paint, "sidebar-filter")),
+                            onmousedown: primary(move |e| clear_kept(e, state.kept_run, "sidebar-filter")),
                             LockIcon {}
                         }
                     } else if kept_id.is_some() && !in_trash_mode {
@@ -353,7 +361,7 @@ pub fn Sidebar() -> Element {
                     if in_trash_mode {
                         button {
                             class: "sidebar-trash-cancel icon-button",
-                            disabled: *trash_busy.read(),
+                            disabled: bulk_move_pending,
                             title: "Cancel trash selection",
                             aria_label: "Cancel trash selection",
                             onmounted: focus_on_mount,
@@ -366,7 +374,7 @@ pub fn Sidebar() -> Element {
                     } else {
                         button {
                             id: "sidebar-trash-trigger",
-                            class: "sidebar-trash-trigger icon-button",
+                            class: "icon-button",
                             title: crate::help::TRASH_SELECT,
                             // It starts the selection; nothing is deleted until the footer's button.
                             aria_label: "Select runs to move to Trash",
@@ -395,35 +403,32 @@ pub fn Sidebar() -> Element {
                     placeholder: "Filter runs",
                     disabled: bulk_move_pending,
                     value: "{filter}",
-                    oninput: move |e: Event<FormData>| {
-                        set_if_changed(paint, None);
-                        filter.set(e.value());
-                    },
+                    oninput: move |e: Event<FormData>| filter.set(e.value()),
                     // Esc clears, like the navbar filter.
                     onkeydown: move |e: Event<KeyboardData>| {
                         if is_app_escape(&e) && !filter.peek().is_empty() {
                             e.prevent_default();
-                            set_if_changed(paint, None);
                             filter.set(String::new());
                         }
                     },
                 }
             }
 
-            div { class: "sidebar-body",
-                if let Some(message) = run_list_empty_message(runs.len(), filtered_runs.len()) {
+            // highlight.js searches a name group's rows from this id.
+            div { id: "sidebar-body", class: "sidebar-body",
+                if let Some(message) = run_list_empty_message(runs.len(), filtered_run_ids.len()) {
                     p { class: "sidebar-empty", "{message}" }
                 }
-                for run in filtered_runs.iter() {
-                    RunRow {
-                        key: "{run.run_id}",
-                        run: run.clone(),
-                        is_selected: selected.contains(&run.run_id),
-                        is_pending_trash: pending_trash.contains(&run.run_id),
-                        is_kept: kept_id == Some(run.run_id.as_str()),
+                for rows in listed_now.blocks.iter() {
+                    RunBlock {
+                        key: "{ordinal_block(rows[0].ordinal)}",
+                        rows: rows.clone(),
+                        selected: block_mask(rows, &selected),
+                        pending: block_mask(rows, &pending_trash),
+                        kept: kept_id.and_then(|id| rows.iter().position(|run| run.run_id == id)),
                         in_trash_mode,
                         show_run_ordinals,
-                        renaming: active_rename.as_ref().filter(|target| target.run_id == run.run_id).cloned(),
+                        renaming: active_rename.as_ref().filter(|target| rows.iter().any(|run| run.run_id == target.run_id)).cloned(),
                     }
                 }
             }
@@ -432,12 +437,14 @@ pub fn Sidebar() -> Element {
                 div { class: "sidebar-trash-footer",
                     div { class: "sidebar-trash-footer-meta",
                         span { "Click or drag across runs" }
-                        if pending_count > pending_shown {
-                            span { "{pending_count - pending_shown} selected outside filter" }
+                        if outside_filter > 0 {
+                            span { "{outside_filter} selected outside filter" }
                         }
                     }
                     // Always mounted so the live region exists before its text changes.
-                    div { class: "sidebar-trash-warning", role: "status", "{live_warning}" }
+                    div { class: "sidebar-trash-warning", role: "status",
+                        TextBetweenDrags { paint, text: live_trash_warning(&runs, &pending_trash) }
+                    }
                     if !trash_feedback_text.is_empty() {
                         div {
                             class: "sidebar-trash-feedback",
@@ -449,33 +456,29 @@ pub fn Sidebar() -> Element {
                     }
                     button {
                         class: "btn btn-primary sidebar-trash-commit",
-                        disabled: pending_count == 0 || *trash_busy.read(),
+                        disabled: pending_count == 0 || bulk_move_pending,
+                        // The runs this render's footer counts, sorted only when pressed.
                         onmousedown: primary({
                             let project_id = project_id.clone();
-                            let mut requested = pending_trash.iter().cloned().collect::<Vec<_>>();
-                            requested.sort_unstable();
-                            move |_| submit_trash_runs(
-                                project_id.clone(),
-                                requested.clone(),
-                                mutation_ui,
-                            )
+                            move |_| {
+                                let mut requested = pending_trash.iter().cloned().collect::<Vec<_>>();
+                                requested.sort_unstable();
+                                submit_trash_runs(project_id.clone(), requested, mutation_ui)
+                            }
                         }),
                         TrashIcon {}
-                        if *trash_busy.read() {
-                            "Moving to Trash…"
-                        } else if pending_count == 0 {
-                            "Move to Trash"
-                        } else if pending_count == 1 {
-                            "Move 1 run to Trash"
-                        } else {
-                            "Move {pending_count} runs to Trash"
-                        }
+                        TextBetweenDrags { paint, text: trash_commit_label(pending_count, bulk_move_pending) }
                     }
                 }
             }
 
             // Dragged by util/width_drag.js, which sizes its parent: it must stay a direct child of `.sidebar`.
             div { class: "sidebar-resize", "data-help": crate::help::RESIZE }
+        }
+
+        // Bulk mode draws no ⋯ to open it.
+        if !in_trash_mode {
+            RunMenu { show_run_ordinals }
         }
 
         if let Some(ColorPickerTarget { run_id, run_label, ordinal, opened }) = color_picker_target {
@@ -518,14 +521,14 @@ pub fn Sidebar() -> Element {
     }
 }
 
-/// The filtered run list, shared by the rendered rows and the drag-paint handlers.
+/// The filtered run list: its ids, which the drag-paint handlers walk, and its runs grouped as the `RunBlock`s render them.
 #[derive(PartialEq)]
 struct ListedRuns {
-    runs: Vec<Rc<RunInfo>>,
-    run_ids: Vec<String>,
+    run_ids: Rc<[String]>,
+    blocks: Vec<Rc<[Rc<RunInfo>]>>,
 }
 
-/// Sidebar state the rows share, provided once instead of passed to each row.
+/// Sidebar state the rows and the run menu share, provided once instead of passed as props.
 #[derive(Clone, Copy)]
 struct RowContext {
     listed: Memo<ListedRuns>,
@@ -535,53 +538,292 @@ struct RowContext {
     action_feedback: Signal<String>,
     action_feedback_timer: Signal<Option<Task>>,
     chart_focus: Memo<Option<String>>,
+    /// The ordinal of the run whose ⋯ last opened the run menu.
+    run_menu_target: Signal<Option<u64>>,
     sidebar: ScopeId,
 }
 
 impl RowContext {
-    /// Run `f` in the sidebar's scope, so the tasks it spawns survive their row's removal (a trashed run's row unmounts at once).
+    /// Run `f` in the sidebar's scope, so the tasks it spawns survive their row's removal (a trashed run's row, and the run menu's items for it, unmount at once).
     fn in_sidebar(self, f: impl FnOnce()) {
         Runtime::current().in_scope(self.sidebar, f)
     }
+
+    fn list_place(self) -> ListPlace {
+        let body = web_sys::window()
+            .and_then(|window| window.document()?.query_selector(".sidebar-body").ok()?);
+        ListPlace {
+            run_ids: self.listed.read().run_ids.clone(),
+            edges: body
+                .map(|body| body.get_bounding_client_rect())
+                .map(|rect| (rect.top(), rect.bottom())),
+        }
+    }
 }
 
-/// A padlock's press clears the keep and ends any drag, as the header's padlock or its place leaving can rewrap the header under the held pointer. Focus on either padlock (a keyboard press, usually) would go with the removed buttons, so it moves to `heir`; focus anywhere else stays where it was.
-fn clear_kept(
-    e: Event<MouseData>,
-    mut kept_run: Signal<Option<String>>,
-    paint: Signal<Option<SelectionPaint>>,
-    heir: &str,
-) {
+/// `text` as of the last render with no drag under way. The bulk footer's still-logging line and its button's label use it: a change in either can resize the footer and so the list, which would end the drag and, in a list scrolled to its end, move the rows under the held pointer.
+#[component]
+fn TextBetweenDrags(paint: Signal<Option<SelectionPaint>>, text: String) -> Element {
+    // Not a signal, as it is set during the render that reads it.
+    let mut held = use_hook(|| CopyValue::new(String::new()));
+    if paint.read().is_none() {
+        held.set(text);
+    }
+    rsx! { "{held}" }
+}
+
+/// A padlock's press: clears the keep, which removes both padlocks, and moves focus to `heir` only if a padlock had it.
+fn clear_kept(e: Event<MouseData>, mut kept_run: Signal<Option<String>>, heir: &str) {
     e.prevent_default();
     let had_focus = ["run-kept-clear", "sidebar-kept-clear"]
         .into_iter()
         .any(focus_is_within);
-    set_if_changed(paint, None);
     kept_run.set(None);
     if had_focus {
         focus_later(&[heir]);
     }
 }
 
-/// Hide a row's overflow menu, which hands focus back to its ⋯ when focus was inside.
-fn hide_run_menu(ordinal: u64) {
-    if let Some(menu) = web_sys::window().and_then(|window| {
-        window
-            .document()?
-            .get_element_by_id(&format!("run-overflow-menu-{ordinal}"))
-    }) {
-        let _ = menu.unchecked_into::<web_sys::HtmlElement>().hide_popover();
+/// Highlight `run` on every chart and in the run list, or clear the highlight.
+fn highlight_run(run: Option<&RunInfo>) {
+    let call = match run {
+        Some(run) => format!(
+            "window.__kymo_setHl({},{})",
+            js_string(&run.run_id),
+            js_string(&run.run_name)
+        ),
+        None => "window.__kymo_setHl(null)".to_string(),
+    };
+    let _ = js_sys::eval(&call);
+}
+
+const RUN_MENU_ID: &str = "run-overflow-menu";
+
+fn element_by_id(id: &str) -> Option<web_sys::HtmlElement> {
+    let element = web_sys::window()?.document()?.get_element_by_id(id)?;
+    Some(element.unchecked_into())
+}
+
+/// The run menu, if it is open.
+fn open_run_menu() -> Option<web_sys::HtmlElement> {
+    element_by_id(RUN_MENU_ID).filter(|menu| menu.matches(":popover-open").unwrap_or(false))
+}
+
+/// Hide the run menu if it is open, and return whether it was. Hiding it hands focus inside it back to the ⋯ that opened it.
+fn hide_run_menu() -> bool {
+    let Some(menu) = open_run_menu() else {
+        return false;
+    };
+    let _ = menu.hide_popover();
+    true
+}
+
+/// Point the run menu at row `ordinal`, whose ⋯ was clicked, before the click's default action toggles it. Only that ⋯ carries `popovertarget`: a browser reports every button that carries it as expanded while the menu is open. `showPopover` with a source can't replace it: a second press on the ⋯ would dismiss the menu, and its click open it again.
+fn aim_run_menu(ordinal: u64, mut run_menu_target: Signal<Option<u64>>) {
+    let trigger = |ordinal: u64| element_by_id(&run_overflow_trigger_id(ordinal));
+    let aimed = *run_menu_target.peek();
+    if aimed != Some(ordinal) {
+        // Open for another row, it closes first, so the click opens it here rather than closing it.
+        hide_run_menu();
+        if let Some(previous) = aimed.and_then(trigger) {
+            let _ = previous.remove_attribute("popovertarget");
+        }
+        run_menu_target.set(Some(ordinal));
+    }
+    // Set even when the target stays: a row that left the list or went through bulk mode comes back with a new ⋯.
+    if let Some(trigger) = trigger(ordinal) {
+        let _ = trigger.set_attribute("popovertarget", RUN_MENU_ID);
     }
 }
 
-/// A row's link to its run page, carrying the focused chart.
+/// The ⋯ menu, one for all the rows: a menu in each row, almost never opened, would cost thousands of elements in a long list. It acts on the run whose ⋯ opened it and sits beside that ⋯.
+#[component]
+fn RunMenu(show_run_ordinals: bool) -> Element {
+    let RowContext {
+        listed,
+        run_menu_target,
+        ..
+    } = use_context();
+    // The run whose ⋯ was clicked last, if it is listed. The handlers below look it up when they run, as the menu can open before it renders that run.
+    let target_run = move || {
+        let ordinal = (*run_menu_target.read())?;
+        listed
+            .read()
+            .blocks
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .find(|run| run.ordinal == ordinal)
+            .cloned()
+    };
+    let run = target_run();
+    // The menu isn't inside its row, so it is closed here when the row leaves the list.
+    if let (Some(ordinal), None) = (*run_menu_target.read(), &run) {
+        if hide_run_menu() {
+            focus_run_overflow_trigger(ordinal);
+        }
+    }
+    let anchor = run
+        .as_ref()
+        .map(|run| format!("position-anchor: --run-overflow-{};", run.ordinal));
+    let label = run
+        .as_ref()
+        .map(|run| format!("Actions for {}", sidebar_run_label(run, show_run_ordinals)));
+    rsx! {
+        // One element, its first item included, whatever run it shows: a click can open it before it renders the click's run (Firefox, on Enter), and opening focuses that item.
+        div {
+            id: RUN_MENU_ID,
+            class: "run-overflow-menu",
+            style: anchor,
+            popover: "auto",
+            role: "dialog",
+            aria_label: label,
+            // A press's default action focuses what it lands on, or <body> when that can't take focus (the divider, a button in WebKit, or an item, which hides this menu on press). Cancelling every press here keeps focus where it was or where the item put it: the picker, the rename input, or the ⋯ the hiding menu hands it back to. Anything added here must let its press bubble to this handler, and a field here could not be focused by clicking it.
+            onmousedown: |e| e.prevent_default(),
+            // The menu keeps its run highlighted, as the row does: it isn't inside the row, so moving onto it leaves the row.
+            onmouseenter: move |_| highlight_run(target_run().as_deref()),
+            onmouseleave: |_| highlight_run(None),
+            // Enter on another row's ⋯ moves the menu there, which sends no mouseenter if the pointer rests on it before and after.
+            ontoggle: move |_| {
+                if open_run_menu().is_some_and(|menu| menu.matches(":hover").unwrap_or(false)) {
+                    highlight_run(target_run().as_deref());
+                }
+            },
+            button {
+                autofocus: true,
+                onmousedown: primary(move |_| {
+                    if let Some(run) = target_run() {
+                        crate::util::clipboard::write_text(&run.run_name);
+                    }
+                    hide_run_menu();
+                }),
+                "Copy run name"
+            }
+            if let Some(run) = run {
+                RunMenuItems { display_name: sidebar_run_label(&run, show_run_ordinals), run }
+            }
+        }
+    }
+}
+
+/// The run menu's items for `run` after its first.
+#[component]
+fn RunMenuItems(run: Rc<RunInfo>, display_name: String) -> Element {
+    let row = use_context::<RowContext>();
+    let RowContext {
+        mutation_ui,
+        mut rename_target,
+        mut picking_color_for,
+        mut action_feedback,
+        ..
+    } = row;
+    let TrashMutationUi {
+        dashboard: mut state,
+        feedback: mut trash_feedback,
+        ..
+    } = mutation_ui;
+    // Marker colors come from localStorage; a changed color bumps this version to repaint them.
+    let _ = state.color_version.read();
+    let ordinal = run.ordinal;
+    let color = run_color(&run.run_id, ordinal);
+    let is_kept = state.kept_run.read().as_deref() == Some(run.run_id.as_str());
+    rsx! {
+        button {
+            onmousedown: primary({
+                let target = RenameRunTarget {
+                    project_id: run.project_id.clone(),
+                    run_id: run.run_id.clone(),
+                    current_name: run.run_name.clone(),
+                    display_label: display_name.clone(),
+                    ordinal,
+                };
+                move |_| {
+                    trash_feedback.set(String::new());
+                    action_feedback.set(String::new());
+                    hide_run_menu();
+                    rename_target.set(Some(target.clone()));
+                }
+            }),
+            "Rename"
+        }
+        button {
+            onmousedown: primary({
+                let (run_id, run_label) = (run.run_id.clone(), display_name.clone());
+                move |_| {
+                    action_feedback.set(String::new());
+                    // The picker is anchored to the row trigger, so pointer and keyboard activation place it identically after the menu exits.
+                    hide_run_menu();
+                    let opened = picking_color_for.peek().as_ref().map_or(0, |target| target.opened + 1);
+                    picking_color_for.set(Some(ColorPickerTarget {
+                        run_id: run_id.clone(),
+                        run_label: run_label.clone(),
+                        ordinal,
+                        opened,
+                    }));
+                }
+            }),
+            span {
+                class: "run-menu-color-swatch",
+                style: "background: {color};",
+                aria_hidden: "true",
+            }
+            "Change color…"
+        }
+        button {
+            onmousedown: primary({
+                let run = run.clone();
+                move |_| {
+                    hide_run_menu();
+                    state.kept_run.set((!is_kept).then(|| run.run_id.clone()));
+                }
+            }),
+            LockIcon {}
+            if is_kept {
+                "Clear highlight"
+            } else {
+                "Keep highlighted"
+            }
+        }
+        div { class: "run-overflow-divider" }
+        button {
+            "data-help": crate::help::TRASH_RUN,
+            onmousedown: primary({
+                let project_id = run.project_id.clone();
+                let run_id = run.run_id.clone();
+                move |_| {
+                    hide_run_menu();
+                    row.in_sidebar(|| submit_trash_runs(project_id.clone(), vec![run_id.clone()], mutation_ui));
+                }
+            }),
+            TrashIcon {}
+            "Delete"
+            // The bulk footer warns of this for a selection; a single Delete has no other step to say it in.
+            if crate::state::app_state::is_live(&run) {
+                span { class: "run-menu-warning", "Still logging; new points will be dropped" }
+            }
+        }
+    }
+}
+
+/// A run's status and name, in its row's link or, in Trash mode, a span.
+fn status_and_name(run: &RunInfo, show_run_ordinals: bool) -> Element {
+    let display_name = sidebar_run_label(run, show_run_ordinals);
+    rsx! {
+        RunStatusIcon { status: run.status() }
+        // The shared host stays in flow while its pointer-transparent name pops out on hover.
+        span { class: "run-name-host fade-overflow", "data-help": show_run_ordinals.then_some(crate::help::RUN_NUMBER),
+            span { class: "run-name", "{display_name}" }
+        }
+    }
+}
+
+/// A row's link to its run page, carrying the focused chart. It takes the run, not its contents as children: those differ at every render of the row, so each marker change rebuilt the link (Show all took a quarter longer at 6,000 runs).
 /// It renders the anchor itself and reads only the chart-focus memo, since the router's `Link` reads the whole route and so re-renders on every navigation, a maximize included.
 #[component]
-fn RunLink(project_id: String, run_id: String, children: Element) -> Element {
+fn RunLink(run: Rc<RunInfo>, show_run_ordinals: bool) -> Element {
     let RowContext { chart_focus, .. } = use_context();
     let route = Route::RunPage {
-        project_id: PathId(project_id),
-        run_id: PathId(run_id),
+        project_id: PathId(run.project_id.clone()),
+        run_id: PathId(run.run_id.clone()),
         chart: chart_focus().into(),
     };
     let href = router().prefix().unwrap_or_default() + &route.to_string();
@@ -596,7 +838,36 @@ fn RunLink(project_id: String, run_id: String, children: Element) -> Element {
                     navigator().push(route.clone());
                 }
             },
-            {children}
+            {status_and_name(&run, show_run_ordinals)}
+        }
+    }
+}
+
+/// Consecutive runs that share an ordinal block (`ordinal_block`), with bitmasks marking which are selected or picked, and the kept run's place among them. Off screen, the browser skips a block as one box (kymo.css), and a render that changes none of its rows skips them too. Runs list newest first and an ordinal never changes, so a new run joins the top block, or starts a new one, and leaves the others as they are.
+#[component]
+fn RunBlock(
+    rows: Rc<[Rc<RunInfo>]>,
+    selected: u32,
+    pending: u32,
+    kept: Option<usize>,
+    in_trash_mode: bool,
+    show_run_ordinals: bool,
+    renaming: Option<RenameRunTarget>,
+) -> Element {
+    rsx! {
+        div { class: "sidebar-run-block", style: "--rows: {rows.len()}",
+            for (i, run) in rows.iter().enumerate() {
+                RunRow {
+                    key: "{run.run_id}",
+                    run: run.clone(),
+                    is_selected: selected & (1 << i) != 0,
+                    is_pending_trash: pending & (1 << i) != 0,
+                    is_kept: kept == Some(i),
+                    in_trash_mode,
+                    show_run_ordinals,
+                    renaming: renaming.as_ref().filter(|target| target.run_id == run.run_id).cloned(),
+                }
+            }
         }
     }
 }
@@ -614,12 +885,11 @@ fn RunRow(
 ) -> Element {
     let row = use_context::<RowContext>();
     let RowContext {
-        listed,
         mutation_ui,
         mut rename_target,
-        mut picking_color_for,
         mut action_feedback,
         action_feedback_timer,
+        run_menu_target,
         ..
     } = row;
     let TrashMutationUi {
@@ -627,53 +897,33 @@ fn RunRow(
         picker: mut trash_pick,
         mut paint,
         busy: trash_busy,
-        feedback: mut trash_feedback,
+        ..
     } = mutation_ui;
     // Marker colors come from localStorage; a changed color bumps this version to repaint them.
     let _ = state.color_version.read();
-    let run_id_toggle = run.run_id.clone();
-    let run_id_visibility_start = run.run_id.clone();
-    let run_id_hover = run.run_id.clone();
-    let run_id_select = run.run_id.clone();
-    let run_id_key = run.run_id.clone();
+    // Each handler holds the row's run, not copies of its strings.
+    let [run_select, run_key, run_hover, run_visibility_start, run_toggle] =
+        std::array::from_fn(|_| run.clone());
     let ordinal = run.ordinal;
-    let menu_id = format!("run-overflow-menu-{ordinal}");
     let color = run_color(&run.run_id, ordinal);
-    let hover_name = run.run_name.clone();
     let display_name = sidebar_run_label(&run, show_run_ordinals);
-    // The row names the run; the accessible names below carry it.
-    let visibility_title = if is_selected { "Hide run" } else { "Show run" };
-    let visibility_label = format!("{display_name} visible on charts");
-    let status = run.status();
-    // The status and name, in the Trash-mode span or the run link.
-    let status_and_name = rsx! {
-        RunStatusIcon { status }
-        // The shared host stays in flow while its pointer-transparent name pops out on hover.
-        span { class: "run-name-host fade-overflow", "data-help": show_run_ordinals.then_some(crate::help::RUN_NUMBER),
-            span { class: "run-name", "{display_name}" }
-        }
-    };
-    let row_class = if in_trash_mode && is_pending_trash {
-        "sidebar-run sidebar-run-trash-selected"
-    } else {
-        "sidebar-run"
-    };
     rsx! {
         div {
-            class: "{row_class}",
-            // Chart hover matches the raw run ID or name.
+            class: if is_pending_trash {
+                "sidebar-run sidebar-run-trash-selected"
+            } else {
+                "sidebar-run"
+            },
+            // highlight.js finds the highlighted run's row by its id, and a name group's rows by the name.
+            id: "sidebar-run-{run.run_id}",
             "data-run-id": "{run.run_id}",
             "data-run-name": "{run.run_name}",
             role: in_trash_mode.then_some("checkbox"),
             tabindex: (in_trash_mode && !*trash_busy.read()).then_some("0"),
-            aria_checked: if in_trash_mode { Some(is_pending_trash) } else { None },
-            aria_disabled: if in_trash_mode { Some(*trash_busy.read()) } else { None },
-            aria_label: if in_trash_mode {
-                Some(format!("Select {display_name} for Trash"))
-            } else {
-                None
-            },
-            // main.rs's detail-zero activation bridge sends ARIA checkboxes a paired down/up.
+            aria_checked: in_trash_mode.then_some(is_pending_trash),
+            aria_disabled: in_trash_mode.then(|| *trash_busy.read()),
+            aria_label: in_trash_mode.then(|| format!("Select {display_name} for Trash")),
+            // util/kb_activate.js sends ARIA checkboxes a paired down/up for a click with detail 0.
             // Physical presses come here directly and keep paint armed.
             onmousedown: primary(move |_| {
                 if !in_trash_mode || *trash_busy.peek() {
@@ -683,22 +933,25 @@ fn RunRow(
                 let Some(pick) = trash.as_mut() else {
                     return;
                 };
-                paint.set(Some(SelectionPaint::begin(pick, &run_id_select)));
+                paint.set(Some(SelectionPaint::begin(pick, &run_select.run_id, row.list_place())));
             }),
             onkeydown: move |e: Event<KeyboardData>| {
                 if in_trash_mode
                     && !*trash_busy.peek()
-                    && !e.is_auto_repeating()
                     && (e.key() == Key::Enter
                         || e.key() == Key::Character(" ".to_string()))
                 {
+                    // Cancel repeats too, or a held Space scrolls the list.
                     e.prevent_default();
+                    if e.is_auto_repeating() {
+                        return;
+                    }
                     set_if_changed(paint, None);
                     let mut trash = trash_pick.write();
                     let Some(pick) = trash.as_mut() else {
                         return;
                     };
-                    toggle_membership(pick, &run_id_key);
+                    toggle_membership(pick, &run_key.run_id);
                 }
             },
             // In normal mode hover highlights this run on every chart, unless a run is kept.
@@ -709,33 +962,28 @@ fn RunRow(
                 {
                     // The window bridge delivers release asynchronously; hover without a held primary button clears stale paint.
                     set_if_changed(paint, None);
-                } else if in_trash_mode {
-                    if let Some(pick) = trash_pick.write().as_mut() {
-                        continue_selection_paint(
-                            &mut paint.write(),
-                            pick,
-                            &listed.read().run_ids,
-                            &run_id_hover,
-                        );
-                    }
                 } else {
-                    continue_selection_paint(
-                        &mut paint.write(),
-                        &mut state.selected_runs.write(),
-                        &listed.read().run_ids,
-                        &run_id_hover,
-                    );
+                    let list = row.list_place();
+                    if let Some(range) = advance_selection_paint(&mut paint.write(), &list, &run_hover.run_id) {
+                        if in_trash_mode {
+                            if trash_pick.peek().as_ref().is_some_and(|pick| range.changes(pick)) {
+                                if let Some(pick) = trash_pick.write().as_mut() {
+                                    range.apply(pick);
+                                }
+                            }
+                        } else if range.changes(&state.selected_runs.peek()) {
+                            range.apply(&mut state.selected_runs.write());
+                        }
+                    }
                 }
                 if in_trash_mode {
                     return;
                 }
-                let rid = js_string(&run_id_hover);
-                let name = js_string(&hover_name);
-                let _ = js_sys::eval(&format!("window.__kymo_setHl({rid},{name})"));
+                highlight_run(Some(&run_hover));
             },
             onmouseleave: move |_| {
                 if !in_trash_mode {
-                    let _ = js_sys::eval("window.__kymo_setHl(null)");
+                    highlight_run(None);
                 }
             },
             if in_trash_mode {
@@ -763,7 +1011,8 @@ fn RunRow(
                         e.prevent_default();
                         paint.set(Some(SelectionPaint::begin(
                             &mut state.selected_runs.write(),
-                            &run_id_visibility_start,
+                            &run_visibility_start.run_id,
+                            row.list_place(),
                         )));
                     }),
                     // Cancel the originating pointer click on the label: WebKit forwards it to the input with detail 0, indistinguishable from keyboard activation. This prevents a second toggle after painting on press.
@@ -779,20 +1028,21 @@ fn RunRow(
                         class: "run-marker run-marker-input",
                         checked: is_selected,
                         style: "--run-color: {color};",
-                        title: visibility_title,
-                        aria_label: "{visibility_label}",
+                        // The row names the run; the accessible name carries it.
+                        title: if is_selected { "Hide run" } else { "Show run" },
+                        aria_label: "{display_name} visible on charts",
                         onchange: move |_| {
-                            toggle_membership(&mut state.selected_runs.write(), &run_id_toggle);
+                            toggle_membership(&mut state.selected_runs.write(), &run_toggle.run_id);
                         },
                     }
                 }
             }
             if in_trash_mode {
-                span { class: "run-details", {status_and_name} }
+                span { class: "run-details", {status_and_name(&run, show_run_ordinals)} }
             } else {
                 if let Some(target) = renaming {
                     span { class: "run-details",
-                        RunStatusIcon { status }
+                        RunStatusIcon { status: run.status() }
                         InlineRunRename {
                             target,
                             on_close: move |restore_focus: bool| {
@@ -816,7 +1066,7 @@ fn RunRow(
                         }
                     }
                 } else {
-                    RunLink { project_id: run.project_id.clone(), run_id: run.run_id.clone(), {status_and_name} }
+                    RunLink { run: run.clone(), show_run_ordinals }
                     // The kept run's padlock (the run menu's Keep highlighted) clears it, left of where the ⋯ shows; like the ⋯, it gives way to an inline rename.
                     if is_kept {
                         button {
@@ -825,13 +1075,13 @@ fn RunRow(
                             title: crate::help::CLEAR_KEPT_HIGHLIGHT,
                             aria_label: format!("{} on {display_name}", crate::help::CLEAR_KEPT_HIGHLIGHT),
                             "data-help": crate::help::CLEAR_KEPT_HIGHLIGHT,
-                            onmousedown: primary(move |e| clear_kept(e, state.kept_run, paint, &format!("run-overflow-trigger-{ordinal}"))),
+                            onmousedown: primary(move |e| clear_kept(e, state.kept_run, &run_overflow_trigger_id(ordinal))),
                             LockIcon {}
                         }
                     }
                 }
                 button {
-                    id: "run-overflow-trigger-{ordinal}",
+                    id: run_overflow_trigger_id(ordinal),
                     class: "run-overflow-trigger icon-button",
                     style: "anchor-name: --run-overflow-{ordinal};",
                     title: crate::help::MORE_ACTIONS,
@@ -839,109 +1089,71 @@ fn RunRow(
                     "data-help": crate::help::MORE_ACTIONS,
                     aria_label: "More actions for {display_name}",
                     aria_haspopup: "dialog",
-                    aria_controls: "{menu_id}",
-                    popovertarget: "{menu_id}",
-                    popovertargetaction: "toggle",
+                    aria_controls: RUN_MENU_ID,
+                    onclick: move |_| aim_run_menu(ordinal, run_menu_target),
                     MoreIcon {}
-                }
-                div {
-                    id: "{menu_id}",
-                    class: "run-overflow-menu",
-                    style: "position-anchor: --run-overflow-{ordinal};",
-                    popover: "auto",
-                    role: "dialog",
-                    aria_label: "Actions for {display_name}",
-                    // A press's default action focuses what it lands on, or <body> when that can't take focus (the divider, a button in WebKit, or an item, which hides this menu on press). Cancelling every press here keeps focus where it was or where the item put it: the picker, the rename input, or the ⋯ the hiding menu hands it back to. Anything added here must let its press bubble to this handler, and a field here could not be focused by clicking it.
-                    onmousedown: |e| e.prevent_default(),
-                    button {
-                        autofocus: true,
-                        onmousedown: primary({
-                            let copied_name = run.run_name.clone();
-                            move |_| {
-                                crate::util::clipboard::write_text(&copied_name);
-                                hide_run_menu(ordinal);
-                            }
-                        }),
-                        "Copy run name"
-                    }
-                    button {
-                        onmousedown: primary({
-                            let target = RenameRunTarget {
-                                project_id: run.project_id.clone(),
-                                run_id: run.run_id.clone(),
-                                current_name: run.run_name.clone(),
-                                display_label: display_name.clone(),
-                                ordinal,
-                            };
-                            move |_| {
-                                trash_feedback.set(String::new());
-                                action_feedback.set(String::new());
-                                hide_run_menu(ordinal);
-                                rename_target.set(Some(target.clone()));
-                            }
-                        }),
-                        "Rename"
-                    }
-                    button {
-                        onmousedown: primary({
-                            let (run_id, run_label) = (run.run_id.clone(), display_name.clone());
-                            move |_| {
-                                action_feedback.set(String::new());
-                                // The picker is anchored to the row trigger, so pointer and keyboard activation place it identically after the menu exits.
-                                hide_run_menu(ordinal);
-                                let opened = picking_color_for.peek().as_ref().map_or(0, |target| target.opened + 1);
-                                picking_color_for.set(Some(ColorPickerTarget {
-                                    run_id: run_id.clone(),
-                                    run_label: run_label.clone(),
-                                    ordinal,
-                                    opened,
-                                }));
-                            }
-                        }),
-                        span {
-                            class: "run-menu-color-swatch",
-                            style: "background: {color};",
-                            aria_hidden: "true",
-                        }
-                        "Change color…"
-                    }
-                    button {
-                        onmousedown: primary({
-                            let run_id = run.run_id.clone();
-                            move |_| {
-                                hide_run_menu(ordinal);
-                                // A keep change ends any drag: the header's padlock or its place can rewrap the header under the held pointer.
-                                set_if_changed(paint, None);
-                                state.kept_run.set((!is_kept).then(|| run_id.clone()));
-                            }
-                        }),
-                        LockIcon {}
-                        if is_kept {
-                            "Clear highlight"
-                        } else {
-                            "Keep highlighted"
-                        }
-                    }
-                    div { class: "run-overflow-divider" }
-                    button {
-                        "data-help": crate::help::TRASH_RUN,
-                        onmousedown: primary({
-                            let project_id = run.project_id.clone();
-                            let run_id = run.run_id.clone();
-                            move |_| {
-                                hide_run_menu(ordinal);
-                                row.in_sidebar(|| submit_trash_runs(project_id.clone(), vec![run_id.clone()], mutation_ui));
-                            }
-                        }),
-                        TrashIcon {}
-                        "Delete"
-                        // The bulk footer warns of this for a selection; a single Delete has no other step to say it in.
-                        if crate::state::app_state::is_live(&run) {
-                            span { class: "run-menu-warning", "Still logging; new points will be dropped" }
-                        }
-                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dioxus::dioxus_core::Mutation;
+
+    #[test]
+    fn trash_button_count_changes_only_between_drags() {
+        type Signals = (Signal<Option<SelectionPaint>>, Signal<HashSet<String>>);
+        fn footer() -> Element {
+            let (paint, picked) = use_context::<Signals>();
+            let text = trash_commit_label(picked.read().len(), false);
+            rsx! { TextBetweenDrags { paint, text } }
+        }
+        fn new_text(dom: &mut VirtualDom, change: impl FnOnce()) -> Option<String> {
+            dom.in_runtime(change);
+            let edits = dom.render_immediate_to_vec().edits;
+            edits.into_iter().find_map(|edit| match edit {
+                Mutation::SetText { value, .. } => Some(value),
+                _ => None,
+            })
+        }
+        let mut dom = VirtualDom::new(footer);
+        let (mut paint, mut picked): Signals = dom.in_scope(ScopeId::ROOT, || {
+            (Signal::new(None), Signal::new(HashSet::new()))
+        });
+        dom.provide_root_context((paint, picked));
+        dom.rebuild_in_place();
+
+        let list = || ListPlace {
+            run_ids: ["a", "b", "c"].map(String::from).into(),
+            edges: Some((80.0, 800.0)),
+        };
+        let header_click = move || all_or_none_selection(&mut picked.write(), &list().run_ids);
+        assert_eq!(
+            new_text(&mut dom, header_click).as_deref(),
+            Some("Move 3 runs to Trash")
+        );
+        // Unpick two rows in one drag. Only release updates the label.
+        let press = || {
+            let drag = SelectionPaint::begin(&mut picked.write(), "a", list());
+            paint.set(Some(drag));
+        };
+        assert_eq!(new_text(&mut dom, press), None);
+        let enter = || {
+            advance_selection_paint(&mut paint.write(), &list(), "b")
+                .unwrap()
+                .apply(&mut picked.write());
+        };
+        assert_eq!(new_text(&mut dom, enter), None);
+        assert_eq!(
+            new_text(&mut dom, || paint.set(None)).as_deref(),
+            Some("Move 1 run to Trash")
+        );
+        assert_eq!(
+            new_text(&mut dom, header_click).as_deref(),
+            Some("Move to Trash")
+        );
     }
 }

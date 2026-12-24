@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn a_layout_project_is_polled_even_before_a_source_names_its_run() {
-        let ctx = ViewContext::new("current".into(), None, &HashSet::new(), vec![]);
+        let ctx = ViewContext::new("current".into(), None, &HashSet::new(), [].into());
         // Just chosen in the editor: no run or metric yet.
         let other = MetricBinding {
             project: ProjectRef::Specific("other".to_string()),

@@ -211,15 +211,18 @@ const anchorless = {
 };
 assert.equal(window.__kymo_chartCopy.buildText(anchorless, 0), "'=custom x: 41\n\na\t1.25");
 
-// Without marker columns the x-range columns start at nanBase: an empty slot copies nothing.
-const ranged = {
-  ...chart,
-  data: [[42, 43], [1.25, null], [41.5, 42.5], [42.5, 43.5]],
-  series: [{}, { label: "a" }],
-  __kymo_copy: { ...chart.__kymo_copy, seriesCount: 1, nanBase: 2, nanCols: 0 },
-};
-assert.equal(window.__kymo_chartCopy.buildText(ranged, 0), "'=custom x: 41\n\na\t1.25");
-assert.equal(window.__kymo_chartCopy.buildText(ranged, 1), null);
+// Copy the first run's smoothed zero and skip the late run's raw zero. A filtered-out run set the second bucket's left edge.
+// Without markers the first bucket's upper x bound (3) occupies the late run's marker position.
+for (const markers of [[], [[null, null], [4, null]], [[5, null], [5, 5]]]) {
+  const bucket = {
+    ...chart,
+    data: [[1.5, 5.5], [-1, null], [1, null], [0, 0], [0, 0], [0, null], [null, null], ...markers, [0, 4], [3, 7]],
+    series: [{}, {}, {}, {}, {}, { label: "early" }, { label: "late" }],
+    __kymo_copy: { xLabel: "step", xShift: 0, lineBase: 5, seriesCount: 2, nanBase: 7, nanCols: markers.length },
+  };
+  assert.equal(window.__kymo_chartCopy.buildText(bucket, 0), "step: 1.5\n\nearly\t0");
+  assert.equal(window.__kymo_chartCopy.buildText(bucket, 1), null);
+}
 
 let event = copyEvent();
 copyListener(event);

@@ -317,7 +317,7 @@ def popover_and_trash_selection(page: Page) -> None:
     park(page)
     expect_texts(page, absent=[TRASH_RUN])
 
-    page.locator(".sidebar-trash-trigger").click()
+    page.locator("#sidebar-trash-trigger").click()
     expect(page.locator(".sidebar-trash-mode")).to_have_count(1)
     park(page)
     expect_texts(

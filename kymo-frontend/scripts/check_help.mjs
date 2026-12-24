@@ -324,6 +324,22 @@ test("notes keep off every explained button, the later ones of a family too", ()
   for (const rect of dots) assert.ok(!overlaps(f.boxes()[0], rect), `the note covers a row's button: ${JSON.stringify(f.boxes()[0])}`);
 });
 
+test("a note keeps off a run row's ⋯ in the frame that calls its row not rendered", () => {
+  const f = fixture();
+  f.element("name", "a name", box(300, 200, 100, 20), { button: false });
+  const place = () => {
+    f.help.enter("pointer");
+    f.flush();
+    return f.boxes()[f.texts().indexOf("a name")];
+  };
+  // The ⋯ is where the name's note goes without it.
+  const row = f.element("run-overflow-trigger", "More actions", place());
+  f.help.leave("pointer");
+  row.gone = true;
+  const note = place();
+  assert.ok(!overlaps(note, row.getBoundingClientRect()), `the note is on the button: ${JSON.stringify(note)}`);
+});
+
 test("a note keeps off ?", () => {
   const f = fixture();
   // A control under ?, with a popover under it: the note's place over it would lie on ?.
@@ -672,7 +688,7 @@ test("a press on ? and a keyboard activation hide nothing", () => {
   f.flush();
   f.fire("mousedown", { target: { closest: (selector) => (selector === "#kymo-help" ? {} : null) }, buttons: 1 });
   assert.deepEqual(f.texts(), ["text"]);
-  // main.rs replays Enter and Space on a button as a mousedown with no button held, and no mouseup follows: what it changed shows at once.
+  // kb_activate.js replays Enter and Space on a button as a mousedown with no button held, and no mouseup follows: what it changed shows at once.
   f.element("b", "more", box(10, 100, 20, 20));
   f.fire("mousedown", { target: { closest: () => null }, buttons: 0 });
   f.flush();
@@ -730,7 +746,7 @@ test("a render refreshes the notes; the notes' own comings and goings do not", (
   f.render([{ type: "childList", addedNodes: [node("run-marker-toggle", "itself")], removedNodes: [] }]);
   f.flush();
   assert.deepEqual(f.texts(), ["second"]);
-  // What a render adds can count as not rendered for one frame more (a run row, content-visibility: auto): the scan it starts is followed by another, with no event between.
+  // What a render adds can count as not rendered for one frame more (a row in a content-visibility: auto block): the scan it starts is followed by another, with no event between.
   first.shown = true;
   f.flush();
   assert.deepEqual(f.texts(), ["first", "second"], "no second scan followed the render's");
@@ -870,7 +886,7 @@ test("a chart's texts follow its state", () => {
   assert.deepEqual(lines("smoothed", { smoothed: "true", live: "true" }), [FOLLOW], "smoothing adds no chart text");
   // The readout's own labels are left on the readout, for kymo.css to draw on it while notes show.
   const labels = (id) => ({ ...f.window.__kymo_charts[id].__kymo_tip.style.labels });
-  assert.deepEqual(labels("plain"), { "--help-colored": "", "--help-raw": '"Raw value"', "--help-range": '"Range"', "--help-borrowed": '"@: nearest sample’s X"', "--help-copy": '"⌘C copies values"' }, "an unsmoothed chart's colored values are not smoothed");
+  assert.deepEqual(labels("plain"), { "--help-colored": "", "--help-raw": '"Raw value"', "--help-range": '"Range"', "--help-borrowed": '"@: shown point’s X"', "--help-copy": '"⌘C copies values"' }, "an unsmoothed chart's colored values are not smoothed");
   assert.deepEqual(labels("smoothed"), { ...labels("plain"), "--help-colored": '"Smoothed"' });
   f.platform("Win32");
   assert.deepEqual(lines("plain"), []);

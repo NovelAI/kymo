@@ -62,6 +62,8 @@ let hasRange=__KYMO_HAS_RANGE__;
 // Draw order: run i's raw/envelope block ([raw,] min, max) at 1+i*rawStride, its values line at lineBase+i — every values line strokes above every block.
 let rawStride=__KYMO_RAW_STRIDE__;
 let lineBase=1+labels.length*rawStride;
+// Run i's samples are its first column, at 1+i*sampleStride: the raw ones, else its envelope's min edge, else its line.
+let sampleStride=rawStride||1;
 // Smoothing on: the values column is a stroked smoothed curve; its raw evidence rides in the raw column (passthrough) or the envelope (downsampled).
 let isSmoothed=__KYMO_SMOOTHED__;
 let nanCols=__KYMO_NAN_MARKERS__;
@@ -390,6 +392,12 @@ let linePaths=function(u,si,i0,i1){
   p.mark=f===l?loneMark(u,si,f):null;
   return p;
 };
+// The filled slots of each run's marker column, indexed once per data array (like hover's point lookup) for the draw hook, so a repaint visits the markers, not the whole axis, and for hasPoints.
+let markerSlots=u=>u.data.__kymo_marks||=u.data.slice(nanBase,nanBase+nanCols).map(col=>{
+  let slots=[];
+  for(let j=0;j<col.length;j++)if(col[j]!=null)slots.push(j);
+  return slots;
+});
 let u=new uPlot({
   width:w,height:h,
   // Replaces uPlot's autoPadSide (17 top / 25 right). Top 8 is the whole title-to-plot gap (.rect-header has no margin-bottom) and absorbs y-max stroke caps; the rename hover strip (.rect-title::before) deadens its top half and must stay <= it. Right 12 keeps the last x label's centered half on-canvas and leaves a gutter for edge-hover and gutter-select drags.
@@ -410,6 +418,8 @@ let u=new uPlot({
   // and suppresses every click over the plot.
   cursor:{points:{show:false},y:false,bind:{mousedown:()=>null,mouseenter:()=>null,mousemove:()=>null,mouseleave:()=>null,dblclick:()=>null},drag:{click:()=>{}},sync:{key:'kymo-__KYMO_SYNC_KEY__',scales:['__KYMO_SYNC_SCALE_KEY__',null]}},
   hooks:{
+    // A live reply (set_data_js in uplot_chart.rs, or a create that finds its chart live) can give the kept run its first point here, or take its last. The construction's own call comes before __kymo_hl, so applyHl passes on it.
+    setData:[u=>{if(window.__kymo_keptMatch)window.__kymo_applyHl(u);}],
     draw:[function(u){
       if(!nanCols)return;
       // Hollow NaN-marker circles (uplot_chart.rs lists the kinds), a fixed pixel offset inside the plot's border.
@@ -426,11 +436,13 @@ let u=new uPlot({
       ctx.rect(u.bbox.left,u.bbox.top,u.bbox.width,u.bbox.height);
       ctx.clip();
       ctx.lineWidth=1.5*dpr;
-      // Each marker column's filled slots, indexed once per immutable u.data array (like hover's point lookup), so a repaint visits the markers, not the whole axis.
-      let marks=u.data.__kymo_marks||(u.data.__kymo_marks=u.data.slice(nanBase,nanBase+nanCols).map(col=>{let js=[];for(let j=0;j<col.length;j++)if(col[j]!=null)js.push(j);return js;}));
-      for(let i=0;i<marks.length;i++){
-        let col=u.data[nanBase+i];
-        ctx.globalAlpha=u.series[lineBase+i].alpha;
+      let marks=markerSlots(u);
+      // Circles at one x on the same border overlap, so the highlighted runs' go last, on top, as uPlot draws their lines.
+      for(let lifted of [false,true])for(let i=0;i<marks.length;i++){
+        if(!marks[i].length)continue;
+        let col=u.data[nanBase+i],line=u.series[lineBase+i];
+        if(!!line._focus!==lifted)continue;
+        ctx.globalAlpha=line.alpha;
         ctx.strokeStyle=colors[i];
         for(let j of marks[i]){
           let cx=u.valToPos(u.data[0][j],'x',true);
@@ -495,13 +507,13 @@ if(keepZoom)zoomX(u,keepZoom.lo,keepZoom.hi,keepZoom.userzoom);
 // the current uPlot instance so a config rebuild cannot leave those listeners
 // using the first build's x-range column offsets or log transform.
 u.__kymo_zoom={zr:zoomRefetch,readoutXShift:readoutXShift,xrBase:hasXr?xrBase:null,axis:isLogX?(zoomRefetch&&readoutXShift?AXIS_LOG1P:AXIS_LOG):AXIS_LINEAR};
-u.__kymo_hl={runs:runIds,names:runNames,rs:rawStride};
+// Whether run i has a point anywhere in the data: in its first column (its raw samples, else its envelope's min edge, else its line, since smoothing can leave the line empty under a drawn envelope) or its markers. It has none where a custom x joins it to nothing, and in a smoothed step zoom where only the smoother's margin holds its samples.
+let hasPoints=i=>sampleEnd(u,1+i*sampleStride,1)<u.data[0].length||nanCols>0&&markerSlots(u)[i].length>0;
+u.__kymo_hl={runs:runIds,names:runNames,rs:rawStride,hasPoints};
 // applyHl's retag reaches the tip through the instance; the tip node outlives rebuilds, so a recreated u re-adopts it.
 u.__kymo_tip=tip;
 // Fresh charts are unhighlighted; seed the cache to avoid a redraw when no selection is active.
 u.__kymo_hleff='';
-// Refresh may schedule peers; apply to this fresh chart now even if the group is unchanged.
-if(window.__kymo_hlrun)window.__kymo_refreshHl(u);
 window.__kymo_applyHl(u);
 if(window.__kymo_zg&&window.__kymo_zg.paint)window.__kymo_zg.paint();
 // Deferred debt: this remains one ResizeObserver per mounted chart. Zone virtualization keeps that count viewport-bounded; consolidate it only if that bound changes or profiling shows observer bookkeeping matters.
