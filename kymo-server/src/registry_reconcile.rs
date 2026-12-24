@@ -1,3 +1,4 @@
+use crate::registry_cache::MetricKind;
 use crate::{clickhouse, ingest, pg};
 use anyhow::Context;
 
@@ -24,31 +25,21 @@ fn ident_preview(value: &str) -> String {
     format!("{escaped} ({} bytes)", value.len())
 }
 
-fn skipped_identity(row: &clickhouse::RegistryRow, metric_type: &str) -> String {
+fn skipped_identity(row: &clickhouse::RegistryRow, kind: MetricKind) -> String {
     format!(
-        "project_id={}, run_id={}, metric_name={}, metric_type={metric_type}",
+        "project_id={}, run_id={}, metric_name={}, metric_type={}",
         ident_preview(&row.project_id),
         ident_preview(&row.run_id),
         ident_preview(&row.metric_name),
+        kind.as_str(),
     )
-}
-
-fn metric_type_name(metric_type: u8) -> anyhow::Result<&'static str> {
-    match metric_type {
-        1 => Ok("CDN"),
-        2 => Ok("NUMERIC"),
-        3 => Ok("TEXT_STREAM"),
-        other => anyhow::bail!(
-            "unsupported metric-registry type code {other}; refusing to checkpoint the outbox"
-        ),
-    }
 }
 
 pub(crate) async fn drain<F: std::future::Future<Output = anyhow::Result<()>>>(
     mut cursor: ::clickhouse::query::RowCursor<clickhouse::RegistryRow>,
-    mut write_batch: impl FnMut(Vec<(String, String, String, String)>) -> F,
+    mut write_batch: impl FnMut(Vec<(String, String, String, MetricKind)>) -> F,
 ) -> anyhow::Result<Stats> {
-    let mut batch = Vec::with_capacity(pg::RUN_METRICS_BATCH_ROWS);
+    let mut batch = Vec::new();
     let mut stats = Stats::default();
 
     loop {
@@ -64,29 +55,26 @@ pub(crate) async fn drain<F: std::future::Future<Output = anyhow::Result<()>>>(
             // Validate corruption before considering an identity skippable: a
             // bad code must never disappear merely because another field is
             // also outside the historical Postgres boundary.
-            let metric_type = metric_type_name(row.metric_type)?;
+            let kind = MetricKind::from_code(row.metric_type).with_context(|| {
+                format!(
+                    "unsupported metric-registry type code {}; refusing to checkpoint the outbox",
+                    row.metric_type
+                )
+            })?;
             if !ingest::storable_series(&row.project_id, &row.run_id, &row.metric_name) {
                 stats.skipped_rows += 1;
                 if stats.skipped_samples.len() < SKIPPED_SAMPLE_LIMIT {
-                    stats
-                        .skipped_samples
-                        .push(skipped_identity(&row, metric_type));
+                    stats.skipped_samples.push(skipped_identity(&row, kind));
                 }
                 continue;
             }
-            batch.push((
-                row.project_id,
-                row.run_id,
-                row.metric_name,
-                metric_type.to_string(),
-            ));
+            batch.push((row.project_id, row.run_id, row.metric_name, kind));
         }
 
         if batch.is_empty() {
             return Ok(stats);
         }
-        let ready = std::mem::replace(&mut batch, Vec::with_capacity(pg::RUN_METRICS_BATCH_ROWS));
-        write_batch(ready)
+        write_batch(std::mem::take(&mut batch))
             .await
             .with_context(|| format!("registering metric-registry batch {}", stats.batches + 1))?;
         stats.batches += 1;

@@ -21,6 +21,7 @@ use crate::pg::{
     TouchedRun,
 };
 use crate::proto;
+use crate::registry_cache::MetricKind;
 
 const BATCH_FLUSH_SIZE: usize = 10_000;
 /// Pin tonic's existing receive limit instead of relying on its default. The maximum ClickHouse payload below is derived from this bound and the fact that this service does not accept compressed gRPC requests.
@@ -312,9 +313,6 @@ pub struct IngestService {
     flush_concurrency: usize,
     flush_slots: Arc<Semaphore>,
     byte_budget: Arc<ByteBudget>,
-    /// Unary and bidi inserts share the service-wide cap by default. Setting
-    /// KYMO_CAP_UNARY_FLUSHES=false is an explicit rollout escape hatch.
-    cap_unary_flushes: bool,
 }
 
 /// Clear the known-metrics map past this size rather than grow unbounded
@@ -386,24 +384,13 @@ fn storable_rich_head_key(req: &proto::PublishRichMutationRequest) -> bool {
             <= MAX_RICH_HEAD_KEY_BYTES
 }
 
-/// CDN < NUMERIC < TEXT_STREAM — the precedence the old ClickHouse multiIf
-/// encoded: a metric that ever logged text is a text stream, else numeric
-/// if it ever logged a value, else CDN.
-fn type_precedence(t: &str) -> u8 {
-    match t {
-        "TEXT_STREAM" => 3,
-        "NUMERIC" => 2,
-        _ => 1,
-    }
-}
-
-fn point_metric_type(row: &MetricRow) -> &'static str {
+fn point_kind(row: &MetricRow) -> MetricKind {
     if row.text_data.is_some() {
-        "TEXT_STREAM"
+        MetricKind::TextStream
     } else if row.value.is_some() {
-        "NUMERIC"
+        MetricKind::Numeric
     } else {
-        "CDN"
+        MetricKind::Cdn
     }
 }
 
@@ -412,31 +399,28 @@ fn point_metric_type(row: &MetricRow) -> &'static str {
 /// pair per point; `mark_dirty` clones each distinct key once when absorbing it.
 struct BatchMetadata<'a> {
     heartbeats: HashMap<(&'a str, &'a str), RunHeartbeat>,
-    candidates: HashMap<(&'a str, &'a str, &'a str), &'static str>,
+    /// Each metric's highest kind in the flush.
+    candidates: HashMap<(&'a str, &'a str, &'a str), MetricKind>,
 }
 
 fn batch_metadata(rows: &[MetricRow]) -> BatchMetadata<'_> {
     let mut heartbeats = HashMap::new();
-    let mut candidates: HashMap<(&str, &str, &str), &'static str> = HashMap::new();
+    let mut candidates: HashMap<(&str, &str, &str), MetricKind> = HashMap::new();
     for row in rows {
         heartbeats
             .entry((row.project_id.as_str(), row.run_id.as_str()))
             .or_insert_with(RunHeartbeat::default)
             .record(row);
 
-        let metric_type = point_metric_type(row);
+        let kind = point_kind(row);
         candidates
             .entry((
                 row.project_id.as_str(),
                 row.run_id.as_str(),
                 row.metric_name.as_str(),
             ))
-            .and_modify(|cur| {
-                if type_precedence(metric_type) > type_precedence(cur) {
-                    *cur = metric_type;
-                }
-            })
-            .or_insert(metric_type);
+            .and_modify(|cur| *cur = (*cur).max(kind))
+            .or_insert(kind);
     }
     BatchMetadata {
         heartbeats,
@@ -503,8 +487,8 @@ pub struct BumpCoalescer {
 struct CoalescerState {
     /// Runs touched since the last write → max timestamps and dirty generation.
     heartbeats: HashMap<(String, String), DirtyHeartbeat>,
-    /// Registrations awaiting commit: (project, run, metric) → highest-precedence type observed. Subsumes the old flush-inline registry write and its failed-write retry buffer. Entries stay here while their write is in flight — a failed write needs no merge-back, absorb_committed removes committed ones, and the admission cap counts in-flight work.
-    registrations: HashMap<(String, String, String), &'static str>,
+    /// Registrations awaiting commit: (project, run, metric) → highest kind observed. Subsumes the old flush-inline registry write and its failed-write retry buffer. Entries stay here while their write is in flight — a failed write needs no merge-back, absorb_committed removes committed ones, and the admission cap counts in-flight work.
+    registrations: HashMap<(String, String, String), MetricKind>,
     /// Registry changes committed but not yet announced — they ride the next successful bump's event frame (one frame = "data landed" + "re-list metrics", as the inline path sent it), held across ticks when a bump fails. Populated only from register_run_metrics' RETURNING post-commit, so the announcement never precedes the registry rows and a redundant retry can't recompute (and lose) it.
     metrics_changed: std::collections::BTreeSet<String>,
     /// Run bumps committed but not yet announced: run_id → committed version. Staged under the same lock that absorbs heartbeats: the registry statement between bump commit and event send is a cancellation point (tick timeout, SIGTERM budget), and once heartbeats are absorbed nothing else can regenerate the event — a cancelled tick would delay the dashboard until the visible-tab minute poll or the run's next activity. Plain insert, no max-merge: one sequential writer and versions only move forward.
@@ -517,8 +501,8 @@ struct CoalescerState {
     last_logged_changed: HashMap<String, i64>,
     /// Run ids of the registry statement currently in flight — staged BEFORE the await, cleared when the attempt confirms. An unknown-outcome attempt (cancelled mid-await, or an error that may still have committed — a connection lost after the statement reached Postgres) gets its runs folded into [`Self::metrics_changed`] wholesale, safe on both outcomes: committed means the rows are there and the announcement is right; not committed means the entries are still pending, so the real commit announces itself via RETURNING and the early announcement cost one harmless no-op re-list. Cancellation needs no handler — the NEXT attempt finding this non-empty IS the detection.
     reg_in_flight: std::collections::BTreeSet<String>,
-    /// Metrics already committed to the registry, (project, run, metric) → type precedence — registration costs a write only on a metric's first appearance or type upgrade, not per flush. Starts empty each boot: re-registering is an idempotent ON CONFLICT, and the re-send doubles as self-healing for anything a previous process missed (e.g. a metric first logged during a deploy overlap). Purely an optimization, so CLEARED when it outgrows [`KNOWN_CAP`] — repopulation costs one redundant upsert per still-active metric. Written only post-commit, so an entry never claims a registration that didn't land.
-    known: HashMap<(String, String, String), u8>,
+    /// Metrics already committed to the registry, (project, run, metric) → kind — registration costs a write only on a metric's first appearance or type upgrade, not per flush. Starts empty each boot: re-registering is an idempotent ON CONFLICT, and the re-send doubles as self-healing for anything a previous process missed (e.g. a metric first logged during a deploy overlap). Purely an optimization, so CLEARED when it outgrows [`KNOWN_CAP`] — repopulation costs one redundant upsert per still-active metric. Written only post-commit, so an entry never claims a registration that didn't land.
+    known: HashMap<(String, String, String), MetricKind>,
 }
 
 impl CoalescerState {
@@ -531,24 +515,20 @@ impl CoalescerState {
             || !self.last_logged_changed.is_empty()
     }
 
-    /// Precedence-max merge one pending registration. Cap admission is mark_dirty's concern, not this rule's: a key that was ever accepted must never be silently dropped.
-    fn merge_registration(&mut self, key: (String, String, String), t: &'static str) {
+    /// Max-merge one pending registration. Cap admission is mark_dirty's concern, not this rule's: a key that was ever accepted must never be silently dropped.
+    fn merge_registration(&mut self, key: (String, String, String), kind: MetricKind) {
         self.registrations
             .entry(key)
-            .and_modify(|cur| {
-                if type_precedence(t) > type_precedence(cur) {
-                    *cur = t;
-                }
-            })
-            .or_insert(t);
+            .and_modify(|cur| *cur = (*cur).max(kind))
+            .or_insert(kind);
     }
 
     /// Up to `max` pending registrations for one write statement — chunked so a post-outage backlog can't produce a single statement slow enough to eat the tick timeout and stall heartbeats; the registry has no deadline and drains over a few ticks.
-    fn registration_batch(&self, max: usize) -> Vec<((String, String, String), &'static str)> {
+    fn registration_batch(&self, max: usize) -> Vec<(String, String, String, MetricKind)> {
         self.registrations
             .iter()
             .take(max)
-            .map(|(k, &t)| (k.clone(), t))
+            .map(|((p, r, m), &kind)| (p.clone(), r.clone(), m.clone(), kind))
             .collect()
     }
 
@@ -566,24 +546,20 @@ impl CoalescerState {
         }
     }
 
-    /// Fold a committed write batch into `known` and clear it from pending — an entry a flush upgraded mid-write stays for the next tick to write the higher type. `known` max-merges the committed precedence: a stale lower-typed commit must never downgrade what it already records (the registry itself only upgrades).
-    fn absorb_committed(&mut self, batch: Vec<((String, String, String), &'static str)>) {
+    /// Fold a committed write batch into `known` and clear it from pending — an entry a flush upgraded mid-write stays for the next tick to write the higher type. `known` max-merges the committed kinds: a stale lower-typed commit must never downgrade what it already records (the registry itself only upgrades).
+    fn absorb_committed(&mut self, batch: Vec<(String, String, String, MetricKind)>) {
         if self.known.len() > KNOWN_CAP {
             self.known.clear();
         }
-        for (key, t) in batch {
-            let p = type_precedence(t);
-            if self
-                .registrations
-                .get(&key)
-                .is_some_and(|&cur| type_precedence(cur) <= p)
-            {
+        for (project_id, run_id, metric_name, kind) in batch {
+            let key = (project_id, run_id, metric_name);
+            if self.registrations.get(&key).is_some_and(|&cur| cur <= kind) {
                 self.registrations.remove(&key);
             }
             self.known
                 .entry(key)
-                .and_modify(|k| *k = (*k).max(p))
-                .or_insert(p);
+                .and_modify(|cur| *cur = (*cur).max(kind))
+                .or_insert(kind);
         }
     }
 }
@@ -704,11 +680,11 @@ impl BumpCoalescer {
         this
     }
 
-    /// Merge one flush window into the dirty state. On the ingest hot path — the mutex is held only for the merge, never across an await. `candidates` (the flush's distinct metric → best type map) is filtered against `known` here, under the same lock that guards the pending registrations.
+    /// Merge one flush window into the dirty state. On the ingest hot path — the mutex is held only for the merge, never across an await. `candidates` (the flush's distinct metric → highest kind) is filtered against `known` here, under the same lock that guards the pending registrations.
     fn mark_dirty<'a>(
         &self,
         heartbeats: impl Iterator<Item = ((&'a str, &'a str), RunHeartbeat)>,
-        candidates: HashMap<(&str, &str, &str), &'static str>,
+        candidates: HashMap<(&str, &str, &str), MetricKind>,
         ingested_at_ms: i64,
     ) {
         self.activity.record_committed_ingest();
@@ -727,13 +703,9 @@ impl BumpCoalescer {
             dirty.generation += 1;
         }
         let mut dropped = 0usize;
-        for ((p, r, m), t) in candidates {
+        for ((p, r, m), kind) in candidates {
             let key = (p.to_string(), r.to_string(), m.to_string());
-            if state
-                .known
-                .get(&key)
-                .is_some_and(|&k| type_precedence(t) <= k)
-            {
+            if state.known.get(&key).is_some_and(|&known| kind <= known) {
                 continue;
             }
             // Cap admission happens here, once. In-flight batches are still in the map (see absorb_committed), so the bound holds across failed writes; a key refused here re-candidates on the metric's next flush.
@@ -743,7 +715,7 @@ impl BumpCoalescer {
                 dropped += 1;
                 continue;
             }
-            state.merge_registration(key, t);
+            state.merge_registration(key, kind);
         }
         if dropped > 0 {
             tracing::warn!(
@@ -811,18 +783,14 @@ impl BumpCoalescer {
             state.registration_batch(crate::pg::RUN_METRICS_BATCH_ROWS)
         };
         if !reg_batch.is_empty() {
-            let regs: Vec<(String, String, String, String)> = reg_batch
-                .iter()
-                .map(|((p, r, m), t)| (p.clone(), r.clone(), m.clone(), (*t).to_string()))
-                .collect();
             {
                 // Stage this attempt's run ids BEFORE the await: a cancelled tick leaves them in reg_in_flight, and the next attempt finding them here means this one never resolved — outcome unknown, announce its runs (see reg_in_flight).
                 let mut state = self.state.lock().unwrap();
                 let leftover = std::mem::take(&mut state.reg_in_flight);
                 state.metrics_changed.extend(leftover);
-                state.reg_in_flight = reg_batch.iter().map(|((_, r, _), _)| r.clone()).collect();
+                state.reg_in_flight = reg_batch.iter().map(|(_, r, _, _)| r.clone()).collect();
             }
-            match tokio::time::timeout(REG_TIMEOUT, pg.register_run_metrics(&regs)).await {
+            match tokio::time::timeout(REG_TIMEOUT, pg.register_run_metrics(&reg_batch)).await {
                 Ok(Ok(changed)) => {
                     let mut state = self.state.lock().unwrap();
                     state.absorb_committed(reg_batch);
@@ -897,12 +865,9 @@ impl IngestService {
             MAX_INGEST_BYTE_CAP,
         )
         .expect("invalid kymo ingest-byte-cap environment");
-        let cap_unary_flushes = crate::env::required_bool("KYMO_CAP_UNARY_FLUSHES", true)
-            .expect("invalid kymo unary-flush environment");
         tracing::info!(
             flush_concurrency,
             ingest_byte_cap,
-            cap_unary_flushes,
             "ingest flush admission configured"
         );
         let flush_slots = Arc::new(Semaphore::new(flush_concurrency));
@@ -929,7 +894,6 @@ impl IngestService {
             flush_concurrency,
             flush_slots,
             byte_budget,
-            cap_unary_flushes,
         }
     }
 
@@ -1064,11 +1028,7 @@ impl IngestService {
         // Share the same global ClickHouse admission budget as streamed and
         // legacy unary inserts. The client keeps this ordered head until the
         // response, so waiting here adds backpressure without losing work.
-        let flush_permit = if self.cap_unary_flushes {
-            Some(self.acquire_flush_slot().await?)
-        } else {
-            None
-        };
+        let flush_permit = self.acquire_flush_slot().await?;
         if self.bumps.is_draining() {
             return Err(Status::unavailable("server shutting down"));
         }
@@ -1153,11 +1113,7 @@ impl IngestService {
     async fn flush(&self, cut: &mut AttachedCut) -> Result<(), Status> {
         // Admission precedes detachment, so an overloaded service retains one
         // attached retryable buffer instead of accumulating task-owned buffers.
-        let permit = if self.cap_unary_flushes {
-            Some(self.acquire_flush_slot().await?)
-        } else {
-            None
-        };
+        let permit = self.acquire_flush_slot().await?;
         let (rows, charge, work) = cut.take();
         let deadline = tokio::time::Instant::now() + FLUSH_RESPONSE_TIMEOUT;
         let task = self.spawn_owned_flush(rows, permit, None, work, charge);
@@ -1236,6 +1192,7 @@ struct StreamTaskOwnership {
 /// same-key barrier, and active-task gauge — including task panic/runtime
 /// cancellation.
 struct FlushTaskGuard {
+    /// An `Option` only so that `drop` can release the slot before it advertises the stream's local capacity.
     permit: Option<OwnedSemaphorePermit>,
     _charge: ByteCharge,
     stream: Option<StreamTaskOwnership>,
@@ -1244,7 +1201,7 @@ struct FlushTaskGuard {
 
 impl FlushTaskGuard {
     fn new(
-        permit: Option<OwnedSemaphorePermit>,
+        permit: OwnedSemaphorePermit,
         stream: Option<(Arc<StreamTaskState>, Vec<u64>)>,
         charge: ByteCharge,
     ) -> Self {
@@ -1259,7 +1216,7 @@ impl FlushTaskGuard {
         });
         metrics::gauge!("mkdb2_ch_insert_tasks_active").increment(1.0);
         Self {
-            permit,
+            permit: Some(permit),
             _charge: charge,
             stream,
             finished: false,
@@ -1321,7 +1278,7 @@ impl IngestService {
     fn spawn_owned_flush(
         &self,
         rows: Vec<MetricRow>,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: OwnedSemaphorePermit,
         stream: Option<(Arc<StreamTaskState>, Vec<u64>)>,
         work: crate::activity::WorkGuard,
         charge: ByteCharge,
@@ -1507,13 +1464,8 @@ impl BidiState {
 
         let (rows, charge, work) = self.cut.take();
         let deadline = tokio::time::Instant::now() + FLUSH_RESPONSE_TIMEOUT;
-        let task = service.spawn_owned_flush(
-            rows,
-            Some(permit),
-            Some((tasks.clone(), row_keys)),
-            work,
-            charge,
-        );
+        let task =
+            service.spawn_owned_flush(rows, permit, Some((tasks.clone(), row_keys)), work, charge);
         self.inflight.push_back(Box::pin(async move {
             await_owned_flush(task, deadline, Some(&tasks))
                 .await
@@ -1923,7 +1875,6 @@ impl IngestService {
             flush_concurrency: 1,
             flush_slots: Arc::new(Semaphore::new(free_slots)),
             byte_budget: ByteBudget::new(MEBIBYTE),
-            cap_unary_flushes: true,
         }
     }
 }
@@ -1957,17 +1908,17 @@ mod registry_tests {
 
     #[test]
     fn point_types_follow_payload() {
-        assert_eq!(point_metric_type(&row(Some(1.0), None, None)), "NUMERIC");
-        assert_eq!(point_metric_type(&row(None, Some("k"), None)), "CDN");
+        assert_eq!(point_kind(&row(Some(1.0), None, None)), MetricKind::Numeric);
+        assert_eq!(point_kind(&row(None, Some("k"), None)), MetricKind::Cdn);
         assert_eq!(
-            point_metric_type(&row(None, None, Some("log"))),
-            "TEXT_STREAM"
+            point_kind(&row(None, None, Some("log"))),
+            MetricKind::TextStream
         );
         // text wins over a value in the same point, matching the old
         // ClickHouse multiIf precedence
         assert_eq!(
-            point_metric_type(&row(Some(1.0), None, Some("log"))),
-            "TEXT_STREAM"
+            point_kind(&row(Some(1.0), None, Some("log"))),
+            MetricKind::TextStream
         );
     }
 
@@ -1993,14 +1944,6 @@ mod registry_tests {
         );
         assert_eq!(outcome, "error");
         assert_eq!(status.code(), tonic::Code::Internal);
-    }
-
-    #[test]
-    fn precedence_orders_cdn_numeric_text() {
-        assert!(type_precedence("CDN") < type_precedence("NUMERIC"));
-        assert!(type_precedence("NUMERIC") < type_precedence("TEXT_STREAM"));
-        // unknown strings rank lowest, never displacing a known type
-        assert_eq!(type_precedence("???"), type_precedence("CDN"));
     }
 
     #[test]
@@ -2071,7 +2014,7 @@ mod registry_tests {
                     max_system_ms: Some(9),
                 },
             )),
-            HashMap::from([(("p", "r", "m"), "NUMERIC")]),
+            HashMap::from([(("p", "r", "m"), MetricKind::Numeric)]),
             10,
         );
         c.mark_dirty(
@@ -2082,7 +2025,10 @@ mod registry_tests {
                     max_system_ms: None,
                 },
             )),
-            HashMap::from([(("p", "r", "m"), "CDN"), (("p", "r", "m2"), "TEXT_STREAM")]),
+            HashMap::from([
+                (("p", "r", "m"), MetricKind::Cdn),
+                (("p", "r", "m2"), MetricKind::TextStream),
+            ]),
             20,
         );
         assert_eq!(
@@ -2106,7 +2052,7 @@ mod registry_tests {
         assert_eq!(hb.generation, 2);
         // one pending row per metric; a lower-precedence re-sighting never downgrades
         assert_eq!(state.registrations.len(), 2);
-        assert_eq!(state.registrations[&metric_key("m")], "NUMERIC");
+        assert_eq!(state.registrations[&metric_key("m")], MetricKind::Numeric);
     }
 
     #[test]
@@ -2116,21 +2062,21 @@ mod registry_tests {
             .lock()
             .unwrap()
             .known
-            .insert(metric_key("m"), type_precedence("NUMERIC"));
+            .insert(metric_key("m"), MetricKind::Numeric);
         c.mark_dirty(
             std::iter::empty(),
-            HashMap::from([(("p", "r", "m"), "NUMERIC")]),
+            HashMap::from([(("p", "r", "m"), MetricKind::Numeric)]),
             0,
         );
         assert!(c.state.lock().unwrap().registrations.is_empty());
         c.mark_dirty(
             std::iter::empty(),
-            HashMap::from([(("p", "r", "m"), "TEXT_STREAM")]),
+            HashMap::from([(("p", "r", "m"), MetricKind::TextStream)]),
             0,
         );
         assert_eq!(
             c.state.lock().unwrap().registrations[&metric_key("m")],
-            "TEXT_STREAM"
+            MetricKind::TextStream
         );
     }
 
@@ -2141,9 +2087,9 @@ mod registry_tests {
         let names: Vec<String> = (0..WRITE_BEHIND_REGISTRATION_CAP)
             .map(|i| format!("m{i}"))
             .collect();
-        let full: HashMap<(&str, &str, &str), &'static str> = names
+        let full: HashMap<(&str, &str, &str), MetricKind> = names
             .iter()
-            .map(|m| (("p", "r", m.as_str()), "CDN"))
+            .map(|m| (("p", "r", m.as_str()), MetricKind::Cdn))
             .collect();
         c.mark_dirty(std::iter::empty(), full, 0);
         assert_eq!(
@@ -2154,14 +2100,17 @@ mod registry_tests {
         c.mark_dirty(
             std::iter::empty(),
             HashMap::from([
-                (("p", "r", "overflow"), "CDN"),
-                (("p", "r", "m0"), "TEXT_STREAM"),
+                (("p", "r", "overflow"), MetricKind::Cdn),
+                (("p", "r", "m0"), MetricKind::TextStream),
             ]),
             0,
         );
         let state = c.state.lock().unwrap();
         assert_eq!(state.registrations.len(), WRITE_BEHIND_REGISTRATION_CAP);
-        assert_eq!(state.registrations[&metric_key("m0")], "TEXT_STREAM");
+        assert_eq!(
+            state.registrations[&metric_key("m0")],
+            MetricKind::TextStream
+        );
     }
 
     #[test]
@@ -2169,28 +2118,29 @@ mod registry_tests {
         let c = BumpCoalescer::empty_for_test();
         c.mark_dirty(
             std::iter::empty(),
-            HashMap::from([(("p", "r", "m"), "NUMERIC")]),
+            HashMap::from([(("p", "r", "m"), MetricKind::Numeric)]),
             0,
         );
         // the batch was snapshotted; a flush upgrades the entry mid-write
         c.mark_dirty(
             std::iter::empty(),
-            HashMap::from([(("p", "r", "m"), "TEXT_STREAM")]),
+            HashMap::from([(("p", "r", "m"), MetricKind::TextStream)]),
             0,
         );
+        let committed = |kind| vec![("p".into(), "r".into(), "m".into(), kind)];
         let mut state = c.state.lock().unwrap();
-        state.absorb_committed(vec![(metric_key("m"), "NUMERIC")]);
+        state.absorb_committed(committed(MetricKind::Numeric));
         // the upgrade stays pending for the next tick; known records the commit
-        assert_eq!(state.registrations[&metric_key("m")], "TEXT_STREAM");
-        assert_eq!(state.known[&metric_key("m")], type_precedence("NUMERIC"));
-        // the upgrade's own commit clears it and raises known; a stale lower-typed absorb can never downgrade it
-        state.absorb_committed(vec![(metric_key("m"), "TEXT_STREAM")]);
-        assert!(state.registrations.is_empty());
-        state.absorb_committed(vec![(metric_key("m"), "NUMERIC")]);
         assert_eq!(
-            state.known[&metric_key("m")],
-            type_precedence("TEXT_STREAM")
+            state.registrations[&metric_key("m")],
+            MetricKind::TextStream
         );
+        assert_eq!(state.known[&metric_key("m")], MetricKind::Numeric);
+        // the upgrade's own commit clears it and raises known; a stale lower-typed absorb can never downgrade it
+        state.absorb_committed(committed(MetricKind::TextStream));
+        assert!(state.registrations.is_empty());
+        state.absorb_committed(committed(MetricKind::Numeric));
+        assert_eq!(state.known[&metric_key("m")], MetricKind::TextStream);
     }
 
     #[test]
@@ -2256,6 +2206,11 @@ mod registry_tests {
 
     fn empty_charge() -> ByteCharge {
         ByteCharge::new(ByteBudget::new(MEBIBYTE))
+    }
+
+    /// A slot nothing else waits for.
+    fn spare_permit() -> OwnedSemaphorePermit {
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()
     }
 
     #[test]
@@ -2375,7 +2330,7 @@ mod registry_tests {
         assert!(!budget.has_room());
         assert_eq!(activity.snapshot().in_flight_work, 1);
 
-        let guard = FlushTaskGuard::new(None, None, charge);
+        let guard = FlushTaskGuard::new(spare_permit(), None, charge);
         assert!(!budget.has_room());
         drop(guard);
         assert!(budget.has_room());
@@ -2462,10 +2417,13 @@ mod registry_tests {
             (heartbeat.max_main_ms, heartbeat.max_system_ms),
             (None, Some(5))
         );
-        assert_eq!(metadata.candidates[&("project", "run", "m")], "NUMERIC");
+        assert_eq!(
+            metadata.candidates[&("project", "run", "m")],
+            MetricKind::Numeric
+        );
         assert_eq!(
             metadata.candidates[&("project", "other-run", "m")],
-            "TEXT_STREAM"
+            MetricKind::TextStream
         );
     }
 
@@ -2530,8 +2488,11 @@ mod registry_tests {
         // vector need not deduplicate them for admission or release to be exact.
         let keys = vec![11, 11, 22];
         {
-            let mut guard =
-                FlushTaskGuard::new(None, Some((state.clone(), keys.clone())), empty_charge());
+            let mut guard = FlushTaskGuard::new(
+                spare_permit(),
+                Some((state.clone(), keys.clone())),
+                empty_charge(),
+            );
             assert_eq!(active_snapshot(&state), (1, HashSet::from([11, 22])));
             assert_eq!(state.admission(&[11], 2), (false, true));
             assert_eq!(state.admission(&[33], 2), (true, false));
@@ -2548,8 +2509,11 @@ mod registry_tests {
     fn flush_task_failure_is_visible_before_key_release() {
         let state = Arc::new(StreamTaskState::default());
         let keys = vec![11];
-        let mut guard =
-            FlushTaskGuard::new(None, Some((state.clone(), keys.clone())), empty_charge());
+        let mut guard = FlushTaskGuard::new(
+            spare_permit(),
+            Some((state.clone(), keys.clone())),
+            empty_charge(),
+        );
 
         let result = Err(Status::unavailable("insert outcome unknown"));
         guard.finish(&result);
@@ -2563,7 +2527,11 @@ mod registry_tests {
     #[test]
     fn unfinished_flush_task_latches_failure_on_drop() {
         let state = Arc::new(StreamTaskState::default());
-        let guard = FlushTaskGuard::new(None, Some((state.clone(), vec![11])), empty_charge());
+        let guard = FlushTaskGuard::new(
+            spare_permit(),
+            Some((state.clone(), vec![11])),
+            empty_charge(),
+        );
         drop(guard);
         assert_eq!(state.failure().unwrap().code(), tonic::Code::Internal);
     }
@@ -2700,7 +2668,7 @@ mod registry_tests {
         let permit = slots.clone().acquire_owned().await.unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let guard = FlushTaskGuard::new(Some(permit), None, empty_charge());
+        let guard = FlushTaskGuard::new(permit, None, empty_charge());
         let task = tokio::spawn(async move {
             let _guard = guard;
             let _ = started_tx.send(());
@@ -2737,11 +2705,8 @@ mod registry_tests {
         let keys = vec![11];
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let guard = FlushTaskGuard::new(
-            Some(permit),
-            Some((state.clone(), keys.clone())),
-            empty_charge(),
-        );
+        let guard =
+            FlushTaskGuard::new(permit, Some((state.clone(), keys.clone())), empty_charge());
         let task = tokio::spawn(async move {
             let mut guard = guard;
             let _ = started_tx.send(());
@@ -2801,9 +2766,9 @@ mod registry_tests {
         c.mark_dirty(
             std::iter::empty(),
             HashMap::from([
-                (("p", "r", "a"), "CDN"),
-                (("p", "r", "b"), "CDN"),
-                (("p", "r", "c"), "CDN"),
+                (("p", "r", "a"), MetricKind::Cdn),
+                (("p", "r", "b"), MetricKind::Cdn),
+                (("p", "r", "c"), MetricKind::Cdn),
             ]),
             0,
         );

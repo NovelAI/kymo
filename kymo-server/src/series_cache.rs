@@ -188,6 +188,7 @@ impl From<Vec<VersionedRawPoint>> for FullRead {
 }
 
 /// One tag's rows, in step order across its chunks.
+#[derive(Clone, Copy)]
 pub(crate) struct TagRows<'a> {
     chunks: &'a [Chunk],
 }
@@ -372,7 +373,7 @@ impl SeriesSnapshot {
             .map(|chunks| TagRows { chunks })
     }
 
-    fn tag(&self, tag: &str) -> Option<TagRows<'_>> {
+    pub(crate) fn tag(&self, tag: &str) -> Option<TagRows<'_>> {
         let start = self.chunks.partition_point(|chunk| &*chunk.tag < tag);
         let len = self.chunks[start..].partition_point(|chunk| &*chunk.tag == tag);
         (len > 0).then(|| TagRows {

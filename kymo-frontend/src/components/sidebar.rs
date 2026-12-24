@@ -113,11 +113,11 @@ fn kept_highlight(run_id: &str, runs: &[RunInfo]) -> Option<(String, String)> {
 fn header_kept_run<'a>(
     kept: Option<&str>,
     listed: &[String],
-    shown: &HashSet<String>,
+    hidden: &HashSet<String>,
     runs: &'a [RunInfo],
 ) -> Option<&'a RunInfo> {
     let run_id = kept?;
-    if shown.contains(run_id) && listed.iter().any(|id| id == run_id) {
+    if !hidden.contains(run_id) && listed.iter().any(|id| id == run_id) {
         return None;
     }
     find_run(runs, run_id)
@@ -143,41 +143,91 @@ fn block_mask(rows: &[Rc<RunInfo>], set: &HashSet<String>) -> u32 {
         .fold(0, |mask, (i, _)| mask | 1 << i)
 }
 
-fn restored_run_selection(saved: &str, runs: &[RunInfo]) -> Option<HashSet<String>> {
-    if saved.is_empty() {
-        return Some(HashSet::new());
+fn hidden_runs_key(project_id: &str) -> String {
+    format!("kymo_hidden_runs_{project_id}")
+}
+
+/// The run ids saved as JSON under `key`, if any are.
+fn read_run_ids(key: &str) -> Option<HashSet<String>> {
+    serde_json::from_str(&local_storage::get(key)?).ok()
+}
+
+fn store_hidden_runs(project_id: &str, hidden: &HashSet<String>) -> bool {
+    let saved = serde_json::to_string(hidden).expect("run IDs always serialize as JSON strings");
+    local_storage::set(&hidden_runs_key(project_id), &saved)
+}
+
+/// Loads the runs the user hid, at the project's first list. Only then is an older selection converted: against a later list, a run that started since would count as hidden.
+pub(crate) fn load_hidden_runs(state: DashboardState, runs: &[RunInfo]) {
+    let project_id = state.project_id.peek();
+    let hidden = read_run_ids(&hidden_runs_key(&project_id)).or_else(|| {
+        let hidden = converted_hidden_runs(runs, &saved_shown_runs(&project_id)?);
+        // The old value stays until a change, for a rolled-back bundle.
+        store_hidden_runs(&project_id, &hidden);
+        Some(hidden)
+    });
+    set_hidden_runs(state, hidden.unwrap_or_default());
+}
+
+/// Picks up what other tabs hid or showed, unless this one holds changes the browser refused to save. Limit: a choice made in either tab meanwhile can then be lost.
+fn reload_hidden_runs(state: DashboardState) {
+    if *state.hidden_runs.peek() == *state.saved_hidden_runs.peek() {
+        if let Some(hidden) = read_run_ids(&hidden_runs_key(&state.project_id.peek())) {
+            set_hidden_runs(state, hidden);
+        }
     }
-    filtered_run_selection(
-        saved
-            .split(',')
-            .filter(|run_id| !run_id.is_empty())
-            .map(str::to_string)
-            .collect(),
-        runs,
-    )
 }
 
-fn restored_json_run_selection(saved: &str, runs: &[RunInfo]) -> Option<HashSet<String>> {
-    let run_ids = serde_json::from_str::<Vec<String>>(saved).ok()?;
-    if run_ids.is_empty() {
-        return Some(HashSet::new());
+fn set_hidden_runs(mut state: DashboardState, hidden: HashSet<String>) {
+    state.saved_hidden_runs.set(hidden.clone());
+    set_if_changed(state.hidden_runs, hidden);
+}
+
+/// Saves the runs the user hid or showed in this tab since the last save. The rest stay as saved, maybe by another tab.
+fn save_hidden_runs(mut state: DashboardState) {
+    let hidden = state.hidden_runs.read();
+    let before = state.saved_hidden_runs.peek();
+    if *hidden == *before {
+        return;
     }
-    filtered_run_selection(run_ids, runs)
+    let project_id = state.project_id.peek();
+    let saved = read_run_ids(&hidden_runs_key(&project_id));
+    let mut saved = saved.unwrap_or_else(|| before.clone());
+    apply_change(&mut saved, &before, &hidden);
+    drop(before);
+    if store_hidden_runs(&project_id, &saved) {
+        state.saved_hidden_runs.set(hidden.clone());
+        local_storage::remove(&selected_runs_key(&project_id));
+        remove_owned_legacy_run_selections(&project_id);
+    }
 }
 
-fn filtered_run_selection(saved_run_ids: Vec<String>, runs: &[RunInfo]) -> Option<HashSet<String>> {
-    let known: HashSet<&str> = runs.iter().map(|run| run.run_id.as_str()).collect();
-    let valid = saved_run_ids
-        .into_iter()
-        .filter(|run_id| known.contains(run_id.as_str()))
-        .collect::<HashSet<_>>();
-    (!valid.is_empty()).then_some(valid)
+/// Applies the change from `before` to `now` to `saved`.
+fn apply_change(saved: &mut HashSet<String>, before: &HashSet<String>, now: &HashSet<String>) {
+    saved.retain(|run_id| now.contains(run_id) || !before.contains(run_id));
+    saved.extend(now.difference(before).cloned());
 }
 
-fn persisted_run_selection(selected: &HashSet<String>) -> String {
-    let mut run_ids = selected.iter().map(String::as_str).collect::<Vec<_>>();
-    run_ids.sort_unstable();
-    serde_json::to_string(&run_ids).expect("run IDs always serialize as JSON strings")
+/// The hidden runs of a selection saved as the `shown` ones: every other run, as one that started since looks the same. Two cases hide none, taking the others as started since, though the user may have hidden them: all of them are newer than the shown runs, or the shown runs have all left the list. With none shown, the user had hidden all.
+fn converted_hidden_runs(runs: &[RunInfo], shown: &HashSet<String>) -> HashSet<String> {
+    let (listed, others): (Vec<_>, Vec<_>) =
+        runs.iter().partition(|run| shown.contains(&run.run_id));
+    let newest = listed.iter().map(|run| run.ordinal).max();
+    if !shown.is_empty() && others.iter().all(|run| Some(run.ordinal) > newest) {
+        return HashSet::new();
+    }
+    others.iter().map(|run| run.run_id.clone()).collect()
+}
+
+/// The shown runs in the formats saved before the hidden ones were.
+fn saved_shown_runs(project_id: &str) -> Option<HashSet<String>> {
+    read_run_ids(&selected_runs_key(project_id))
+        .or_else(|| read_run_ids(&legacy_selected_runs_v2_key(project_id)))
+        .or_else(|| {
+            let v1 = local_storage::get(&legacy_selected_runs_v1_key(project_id))?;
+            let run_ids = v1.split(',').filter(|run_id| !run_id.is_empty());
+            Some(run_ids.map(str::to_string).collect())
+        })
 }
 
 fn selected_runs_key(project_id: &str) -> String {
@@ -192,23 +242,14 @@ fn legacy_selected_runs_v1_key(project_id: &str) -> String {
     format!("mkdb2_selected_runs_{project_id}")
 }
 
-fn is_json_run_selection(saved: &str) -> bool {
-    serde_json::from_str::<Vec<String>>(saved).is_ok()
-}
-
+/// Removes this project's legacy selections. Its v2 key is project `v2_<id>`'s v1 key: the value there is this project's if it is JSON, the other's if it is a comma-separated list.
 fn remove_owned_legacy_run_selections(project_id: &str) {
     let v2 = legacy_selected_runs_v2_key(project_id);
-    if local_storage::get(&v2)
-        .as_deref()
-        .is_some_and(is_json_run_selection)
-    {
+    if read_run_ids(&v2).is_some() {
         local_storage::remove(&v2);
     }
     let v1 = legacy_selected_runs_v1_key(project_id);
-    if local_storage::get(&v1)
-        .as_deref()
-        .is_some_and(|value| !is_json_run_selection(value))
-    {
+    if read_run_ids(&v1).is_none() {
         local_storage::remove(&v1);
     }
 }
@@ -272,13 +313,6 @@ fn summarize_trash_results(
         succeeded,
         failed,
         first_failure,
-    }
-}
-
-/// A project whose runs have all gone to Trash keeps no saved selection, so runs restored or logged to it later show like a first visit instead of restoring an empty "show nothing".
-fn forget_run_selection(project_id: &str) {
-    if local_storage::remove(&selected_runs_key(project_id)) {
-        remove_owned_legacy_run_selections(project_id);
     }
 }
 
@@ -446,7 +480,7 @@ fn all_or_none_selection(selected: &mut HashSet<String>, listed: &[String]) {
     }
 }
 
-/// The header action's two labels: for nothing selected (it selects all) and for something selected (it clears).
+/// The header action's two labels: for nothing picked or shown (it picks or shows all) and for something (it clears or hides all).
 fn selection_action_labels(
     in_trash_mode: bool,
     filter_active: bool,
@@ -636,19 +670,16 @@ fn apply_rename_if_current(
     run_id: &str,
     expected_name: &str,
     renamed_name: &str,
-) -> Option<RunInfo> {
-    let run = runs
-        .iter_mut()
-        .find(|run| run.project_id == project_id && run.run_id == run_id)?;
+) {
     // A second rename or a fresher ListRuns response may have landed while
     // this request was in flight. Only apply the optimistic label when the
     // row is still the snapshot this editor changed, and preserve all newer
     // status/timestamp fields from the list response.
-    if run.run_name != expected_name {
-        return None;
+    if let Some(run) = runs.iter_mut().find(|run| {
+        run.project_id == project_id && run.run_id == run_id && run.run_name == expected_name
+    }) {
+        run.run_name = renamed_name.to_string();
     }
-    run.run_name = renamed_name.to_string();
-    Some(run.clone())
 }
 
 #[component]
@@ -726,16 +757,14 @@ fn InlineRunRename(
                         };
                         let renamed_name = updated.run_name.clone();
                         let mut next_runs = state.runs.peek().clone();
-                        if let Some(remembered) = apply_rename_if_current(
+                        apply_rename_if_current(
                             &mut next_runs,
                             &target.project_id,
                             &target.run_id,
                             &target.current_name,
                             &renamed_name,
-                        ) {
-                            state.replace_runs(next_runs);
-                            state.remember_display_runs(std::slice::from_ref(&remembered));
-                        }
+                        );
+                        state.replace_runs(next_runs);
                         on_renamed.call(renamed_name);
                         on_close.call(restore_focus);
                     }
@@ -822,12 +851,12 @@ mod selection_pick_tests {
     use crate::grpc::proto::{RunInfo, RunStatus};
 
     use super::{
-        advance_selection_paint, all_or_none_selection, apply_rename_if_current, block_mask,
-        header_kept_run, is_json_run_selection, kept_highlight, legacy_selected_runs_v1_key,
-        legacy_selected_runs_v2_key, live_trash_warning, persisted_run_selection,
-        restored_json_run_selection, restored_run_selection, run_blocks, run_list_empty_message,
-        run_matches_filter, selected_runs_key, selection_action_labels, sidebar_needs_run_ordinals,
-        sidebar_run_label, summarize_trash_results, ListPlace, SelectionPaint,
+        advance_selection_paint, all_or_none_selection, apply_change, apply_rename_if_current,
+        block_mask, converted_hidden_runs, header_kept_run, kept_highlight,
+        legacy_selected_runs_v1_key, legacy_selected_runs_v2_key, live_trash_warning, run_blocks,
+        run_list_empty_message, run_matches_filter, selected_runs_key, selection_action_labels,
+        sidebar_needs_run_ordinals, sidebar_run_label, summarize_trash_results, ListPlace,
+        SelectionPaint,
     };
 
     fn list_place(run_ids: &[&str], top: f64, bottom: f64) -> ListPlace {
@@ -863,29 +892,28 @@ mod selection_pick_tests {
             ..Default::default()
         });
         let listed = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-        let shown = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<HashSet<_>>();
-        let header = |kept, listed: &[String], shown: &HashSet<String>| {
-            header_kept_run(kept, listed, shown, &runs).map(|run| run.run_id.as_str())
+        let header = |kept, listed: &[String], hidden: &HashSet<String>| {
+            header_kept_run(kept, listed, hidden, &runs).map(|run| run.run_id.as_str())
         };
-        let (all, both) = (listed(&["a", "b"]), shown(&["a", "b"]));
-        assert_eq!(header(None, &listed(&["b"]), &both), None);
+        let (all, none) = (listed(&["a", "b"]), HashSet::new());
+        assert_eq!(header(None, &listed(&["b"]), &none), None);
         assert_eq!(
-            header(Some("a"), &all, &both),
+            header(Some("a"), &all, &none),
             None,
             "listed and shown: its row clears it"
         );
         assert_eq!(
-            header(Some("a"), &listed(&["b"]), &both),
+            header(Some("a"), &listed(&["b"]), &none),
             Some("a"),
             "filtered out"
         );
         assert_eq!(
-            header(Some("a"), &all, &shown(&["b"])),
+            header(Some("a"), &all, &HashSet::from(["a".into()])),
             Some("a"),
             "its marker off"
         );
         assert_eq!(
-            header(Some("gone"), &all, &both),
+            header(Some("gone"), &all, &none),
             None,
             "out of the run list"
         );
@@ -951,18 +979,12 @@ mod selection_pick_tests {
     }
 
     #[test]
-    fn branded_selection_keys_do_not_own_colliding_projects() {
+    fn a_legacy_v2_selection_key_is_another_projects_v1_key() {
         assert_eq!(
             legacy_selected_runs_v2_key("x"),
             legacy_selected_runs_v1_key("v2_x")
         );
         assert_eq!(selected_runs_key("x"), "kymo_selected_runs_v2_x");
-        assert_eq!(
-            selected_runs_key("x"),
-            "kymo_selected_runs_".to_owned() + "v2_x"
-        );
-        assert!(is_json_run_selection(r#"["run"]"#));
-        assert!(!is_json_run_selection("run,other"));
     }
 
     #[test]
@@ -1146,55 +1168,43 @@ mod selection_pick_tests {
         );
     }
 
-    #[test]
-    fn saved_run_selection_preserves_explicit_none_and_filters_stale_runs() {
-        let runs = ["a", "b", "a,b"].map(|run_id| RunInfo {
-            run_id: run_id.to_string(),
-            ..Default::default()
-        });
+    /// Run ids of one character each.
+    fn ids(ids: &str) -> HashSet<String> {
+        ids.chars().map(String::from).collect()
+    }
 
-        assert_eq!(restored_run_selection("", &runs), Some(HashSet::new()));
-        assert_eq!(
-            restored_json_run_selection("[]", &runs),
-            Some(HashSet::new())
-        );
-        assert_eq!(restored_run_selection("stale", &runs), None);
-        assert_eq!(
-            restored_run_selection("stale,b,a", &runs),
-            Some(HashSet::from(["a".to_string(), "b".to_string()]))
-        );
-        assert_eq!(
-            restored_json_run_selection(r#"["a,b"]"#, &runs),
-            Some(HashSet::from(["a,b".to_string()]))
-        );
-        assert_eq!(restored_json_run_selection(r#"["stale"]"#, &runs), None);
-        assert_eq!(restored_json_run_selection("invalid", &runs), None);
-
-        let json_like_runs = [r#"["a"]"#, "a"].map(|run_id| RunInfo {
+    /// Runs numbered from 1, oldest first.
+    fn numbered(ids: &str) -> Vec<RunInfo> {
+        let run = |(run_id, ordinal): (char, u64)| RunInfo {
             run_id: run_id.to_string(),
+            ordinal,
             ..Default::default()
-        });
-        assert_eq!(
-            restored_run_selection(r#"["a"]"#, &json_like_runs),
-            Some(HashSet::from([r#"["a"]"#.to_string()]))
-        );
-        assert_eq!(
-            restored_json_run_selection(r#"["a"]"#, &json_like_runs),
-            Some(HashSet::from(["a".to_string()]))
-        );
+        };
+        ids.chars().zip(1..).map(run).collect()
     }
 
     #[test]
-    fn saved_run_selection_is_stable_json() {
-        assert_eq!(
-            persisted_run_selection(&HashSet::from([
-                "z".to_string(),
-                "a,b".to_string(),
-                "a".to_string(),
-            ])),
-            r#"["a","a,b","z"]"#,
-        );
-        assert_eq!(persisted_run_selection(&HashSet::new()), "[]");
+    fn a_converted_selection_hides_the_others_unless_all_started_since() {
+        let converted = |shown: &str| converted_hidden_runs(&numbered("abcd"), &ids(shown));
+        assert_eq!(converted("ab"), ids(""), "c and d started since");
+        assert_eq!(converted("ac"), ids("bd"), "b was hidden");
+        assert_eq!(converted("abcd"), ids(""));
+        assert_eq!(converted("z"), ids(""), "z has left the list");
+        assert_eq!(converted(""), ids("abcd"), "Hide all");
+    }
+
+    #[test]
+    fn a_save_changes_only_what_this_tab_changed() {
+        // What `saved` becomes as this tab's hidden runs go from `before` to `now`.
+        let saves = |saved: &str, before: &str, now: &str| {
+            let mut saved = ids(saved);
+            apply_change(&mut saved, &ids(before), &ids(now));
+            saved
+        };
+        assert_eq!(saves("a", "a", "ab"), ids("ab"));
+        assert_eq!(saves("ab", "ab", "b"), ids("b"));
+        assert_eq!(saves("abc", "a", "ad"), ids("abcd"), "others hid b and c");
+        assert_eq!(saves("b", "ab", "abc"), ids("bc"), "another showed a");
     }
 
     #[test]
@@ -1232,14 +1242,14 @@ mod selection_pick_tests {
             },
         ];
 
-        assert!(apply_rename_if_current(&mut runs, "p", "a", "old", "new").is_some());
+        apply_rename_if_current(&mut runs, "p", "a", "old", "new");
         assert_eq!(runs[0].run_name, "new");
         assert_eq!(runs[0].created_at_ms, 42);
         assert_eq!(runs[1].run_name, "keep");
 
         // A delayed response from the first rename must not overwrite a newer
         // rename that was already observed through ListRuns.
-        assert!(apply_rename_if_current(&mut runs, "p", "a", "old", "stale").is_none());
+        apply_rename_if_current(&mut runs, "p", "a", "old", "stale");
         assert_eq!(runs[0].run_name, "new");
     }
 }

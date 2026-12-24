@@ -60,7 +60,6 @@ class Fixture:
         }
         page.add_init_script(
             f"localStorage.setItem('kymo_layout_diff_{PROJECT}', {json.dumps(json.dumps(layout))});"
-            f"localStorage.setItem('kymo_selected_runs_v2_{PROJECT}', {json.dumps(json.dumps(self.run_ids))});"
             "window.copyProbe = {copies: [], commands: [], calls: [], pending: []};"
             "window.addEventListener('copy', event => {"
             "  copyProbe.copies.push(event.clipboardData.getData('text/plain'));"

@@ -60,9 +60,9 @@ spec.loader.exec_module(pb)
 
 
 def seed_storage(logs_patch: dict = LOGS_PATCH) -> dict:
-    """The localStorage the fences start from: every run shown, and the log section's settings."""
+    """The localStorage the fences start from: no run hidden, and the log section's settings."""
     return {
-        f"kymo_selected_runs_v2_{PROJECT}": json.dumps(RUNS),
+        f"kymo_hidden_runs_{PROJECT}": json.dumps([]),
         f"kymo_layout_diff_{PROJECT}": json.dumps(
             {
                 "format_version": 1,
@@ -1256,7 +1256,7 @@ def dense_tabs(page: Page) -> None:
 
 def new_run_keeps_unclicked_tab(page: Page, fixture: Fixture) -> None:
     shown = active_run(page, SIBLING_GRID)
-    # The new run sorts first and is auto-selected.
+    # The new run sorts first and is shown.
     fixture.versions["scroll-run-new"] = 1
     fixture.push_runs(["scroll-run-new", *RUNS])
     tabs = page.locator(SIBLING_GRID).get_by_role("tab")

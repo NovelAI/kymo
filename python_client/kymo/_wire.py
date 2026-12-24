@@ -285,11 +285,13 @@ def _point_sort_key(point_tuple: tuple) -> tuple:
 
 def _estimate_tuple_bytes(point_tuple: tuple) -> int:
     """Conservative encoded size of one point tuple, including wire slack."""
-    return 64 + sum(
-        len(value.encode("utf-8")) if isinstance(value, str) else len(value)
-        for value in point_tuple
-        if isinstance(value, (str, bytes, bytearray))
-    )
+    size = 64
+    for value in point_tuple:
+        if isinstance(value, str):
+            size += len(value) if value.isascii() else len(value.encode("utf-8"))
+        elif isinstance(value, (bytes, bytearray)):
+            size += len(value)
+    return size
 
 
 def _truncate_text_tuple(point_tuple: tuple) -> tuple[tuple, int]:

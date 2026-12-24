@@ -447,9 +447,10 @@ message RunVersionsEvent {
 // Sent by the dashboard on the socket pseudo-path "/kymo.push/control"
 // (not a service method — quiet is per connection, handled in ws_proxy's
 // socket loop; no response is sent). quiet=true mirrors a hidden tab: the
-// server suspends id-0 frames and collapses all detail to one resync marker;
-// after quiet=false the client performs an authoritative catch-up. The
-// client re-asserts its state on every (re)connect.
+// server suspends id-0 frames and merges what changes, which goes out as one
+// frame after quiet=false, or after a long absence as a resync marker alone,
+// on which the client performs an authoritative catch-up. The client
+// re-asserts its state on every (re)connect.
 message PushControlRequest {
   bool quiet = 1;
 }
@@ -647,7 +648,7 @@ message PollVersionsResponse {
 // durable or exactly-once lifecycle event log.
 //
 // Server -> watchdog notifications are at-most-once, fire-and-forget hints for
-// explicit lifecycle events only (created, terminated, or restored). Trash
+// explicit lifecycle events only (started, terminated, or restored). Trash
 // removal is reconciled from the authoritative ListRuns snapshot instead of
 // emitting one event per run in an uncapped bulk operation.
 // Derived state transitions (RUNNING -> STUCK -> UNRESPONSIVE -> PRESUMED_DEAD)
@@ -661,7 +662,7 @@ service WatchdogService {
 message RunLifecycleEvent {
   enum Kind {
     KIND_UNKNOWN    = 0;
-    KIND_STARTED    = 1;  // InitRun inserted a NEW run row
+    KIND_STARTED    = 1;  // InitRun created the run or resumed it
     KIND_TERMINATED = 2;  // TerminateRun set exit_code
     KIND_RESTORED   = 3;  // run re-entered active discovery
   }

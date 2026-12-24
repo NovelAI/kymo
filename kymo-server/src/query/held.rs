@@ -9,6 +9,7 @@
 //! Metrics: `mkdb2_chart_held_total{outcome}` (`served`, `fallback`, `ineligible` for custom-x charts and first paints with nothing held, `shadow_match`, `shadow_divergence`, `audit_ok`, `audit_failed`, and `audit_skipped` when the full build failed its own checks or could not be held), `mkdb2_chart_held_fallback_total{reason}` ([`Fallback::label`]), `mkdb2_chart_held_uncaptured_total{reason}` (states that cannot be held: a full build's, by [`Fallback::label`], and `budget` for any the store could hold only past its budget, its own containers beside it), `mkdb2_chart_held_evicted_total{cause}` (entries with a viewer on record, evicted by the per-key `cap` or the byte `budget`: that viewer's next poll answers in full; a viewer that closed its tab or changed its request stays on record, so this bounds those polls from above), and the gauges `mkdb2_chart_held_entries`, `mkdb2_chart_held_bytes` and `mkdb2_chart_held_mode{mode}`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -105,19 +106,6 @@ fn exact_range(first: i64, last: i64) -> bool {
     first.unsigned_abs() <= EXACT_X && last.unsigned_abs() <= EXACT_X
 }
 
-/// One tag of a ref at the held maxima.
-#[derive(Clone, PartialEq, Eq)]
-struct HeldTag {
-    name: Box<str>,
-    /// Rows in the tag.
-    len: usize,
-    /// The tag's rows in the fetch range: [r0, r1).
-    r0: usize,
-    r1: usize,
-    /// Time axes: the latest timestamp among the fetched rows (`i64::MIN` without one).
-    max_ts: i64,
-}
-
 /// A causal smoother's recorded states: the k-th before sample k·stride, for every multiple of the stride below the series' count, in shared blocks of [`CHECKPOINT_BLOCK`] that later states reuse; and the tail, after its last sample.
 #[derive(Clone, Default)]
 struct Checkpoints {
@@ -190,9 +178,11 @@ impl Checkpoints {
 
 #[derive(Clone)]
 struct HeldSeries {
-    request_index: usize,
-    /// Index into the ref's tags.
-    tag: usize,
+    identity: super::SeriesIdentity,
+    /// Rows in the series' tag.
+    tag_len: usize,
+    /// The tag's rows in the fetch range ([`ChartParams::fetch_range`]).
+    fetched: Range<usize>,
     /// Emitted samples: fetched indices [emit_from, emit_to).
     emit_from: usize,
     emit_to: usize,
@@ -211,10 +201,9 @@ impl HeldSeries {
     fn difference(&self, other: &Self) -> Option<&'static str> {
         let open = |s: &Self| s.open.map(|agg| agg.bits());
         [
-            (
-                "identity",
-                (self.request_index, self.tag) == (other.request_index, other.tag),
-            ),
+            ("identity", self.identity == other.identity),
+            ("tag length", self.tag_len == other.tag_len),
+            ("fetched", self.fetched == other.fetched),
             (
                 "emitted",
                 (self.emit_from, self.emit_to) == (other.emit_from, other.emit_to),
@@ -239,8 +228,6 @@ pub(super) struct HeldChart {
     maxima: Vec<Option<i64>>,
     model: DenseChart,
     axis: HeldAxis,
-    /// Per ref, the tags its series read, ascending by name; on a relative axis every tag (relative_offsets_stable checks each one).
-    refs: Vec<Vec<HeldTag>>,
     series: Vec<HeldSeries>,
     /// Every allocation the state holds at its capacity, its own included ([`Self::measure`]).
     bytes: usize,
@@ -249,7 +236,7 @@ pub(super) struct HeldChart {
 }
 
 impl HeldChart {
-    /// Charge every allocation at its capacity and the allocator's rounding: the model's columns, markers and strings, the axis plan, the tags, each series' checkpoint blocks, and the state's own `Arc` allocation in the store.
+    /// Charge every allocation at its capacity and the allocator's rounding: the model's columns, markers and strings, the axis plan, each series' tag name and checkpoint blocks, and the state's own `Arc` allocation in the store.
     fn measure(&mut self) {
         let model = &self.model;
         let series_model: usize = model
@@ -271,29 +258,16 @@ impl HeldChart {
             + vec_bytes(&model.x_values)
             + vec_bytes(&model.xr_min)
             + vec_bytes(&model.xr_max);
-        let refs = vec_bytes(&self.refs)
-            + self
-                .refs
-                .iter()
-                .map(|tags| {
-                    vec_bytes(tags)
-                        + tags
-                            .iter()
-                            .map(|t| buffer_bytes(t.name.len()))
-                            .sum::<usize>()
-                })
-                .sum::<usize>();
         let series = vec_bytes(&self.series)
             + self
                 .series
                 .iter()
-                .map(|s| s.checkpoints.heap_bytes())
+                .map(|s| buffer_bytes(s.identity.tag.capacity()) + s.checkpoints.heap_bytes())
                 .sum::<usize>();
         self.model_bytes = model_bytes;
         self.bytes = buffer_bytes(ARC_HEADER + std::mem::size_of::<Self>())
             + model_bytes
             + self.axis.heap_bytes()
-            + refs
             + series
             + vec_bytes(&self.maxima)
             + vec_bytes(&self.lineages);
@@ -342,8 +316,7 @@ impl HeldChart {
             _ => "mixed",
         };
         let even = |s: &HeldSeries| {
-            let tag = &self.refs[s.request_index][s.tag];
-            matches!(s.plan, SmoothingPlan::Median(_)) && s.gaps.even(tag.r1 - tag.r0)
+            matches!(s.plan, SmoothingPlan::Median(_)) && s.gaps.even(s.fetched.len())
         };
         (axis, self.series.iter().map(even).collect())
     }
@@ -354,7 +327,6 @@ impl HeldChart {
             ("maxima", self.maxima == other.maxima),
             ("model", same_model(&self.model, &other.model)),
             ("axis", self.axis == other.axis),
-            ("tags", self.refs == other.refs),
             ("series count", self.series.len() == other.series.len()),
         ];
         if let Some((part, _)) = parts.into_iter().find(|(_, same)| !same) {
@@ -398,9 +370,8 @@ impl<'a> TagView<'a> {
         &self.chunks[c][i - start]
     }
 
-    /// Rows [lo, hi), walking the chunks in order; an inverted range (`lo > hi`, as a zoomed fetch can ask for) is empty.
+    /// Rows [lo, hi), walking the chunks in order.
     fn rows(&self, lo: usize, hi: usize) -> impl Iterator<Item = &'a CachedRow> + '_ {
-        let hi = hi.max(lo);
         let first = self.ends.partition_point(|&end| end <= lo);
         let mut start = if first == 0 { 0 } else { self.ends[first - 1] };
         self.chunks[first..].iter().flat_map(move |chunk| {
@@ -411,17 +382,17 @@ impl<'a> TagView<'a> {
         })
     }
 
-    /// The tag's rows in the request's fetch range (rows are step-sorted).
-    fn fetched(&self, p: &ChartParams) -> (usize, usize) {
-        let r0 = inc::partition(0, self.len(), |i| self.row(i).step < p.fetch_min);
-        let r1 = inc::partition(r0, self.len(), |i| self.row(i).step <= p.fetch_max);
-        (r0, r1)
+    /// The tag's rows with a step in `lo..=hi` (rows are step-sorted).
+    fn between(&self, (lo, hi): (i64, i64)) -> Range<usize> {
+        let r0 = inc::partition(0, self.len(), |i| self.row(i).step < lo);
+        let r1 = inc::partition(r0, self.len(), |i| self.row(i).step <= hi);
+        r0..r1
     }
 }
 
 /// One series' samples at the current state, read from the snapshot's rows.
 struct Source<'a> {
-    tag: &'a TagView<'a>,
+    tag: TagView<'a>,
     /// First fetched row in the tag.
     r0: usize,
     /// Fetched samples.
@@ -448,20 +419,22 @@ struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    /// `n` fetched rows from row `r0` of the tag; the emitted range (`a`, `len`) is set once known.
-    fn new(tag: &'a TagView<'a>, r0: usize, n: usize, p: &ChartParams) -> Self {
+    /// The samples of the tag's `fetched` rows, at least one; the emitted range (`a`, `len`) is set once known. On a relative axis the first is the earliest: their time order is checked before.
+    fn new(tag: TagView<'a>, fetched: &Range<usize>, p: &ChartParams) -> Self {
+        let r0 = fetched.start;
+        let offset = if p.relative {
+            tag.row(r0).timestamp_ms
+        } else {
+            0
+        };
         Self {
             tag,
             r0,
-            n,
+            n: fetched.len(),
             a: 0,
             len: 0,
             use_time: p.use_time,
-            offset: if p.relative {
-                tag.row(r0).timestamp_ms
-            } else {
-                0
-            },
+            offset,
             slot: None,
             recorded: None,
             slot_cursor: (0, CausalState::START),
@@ -575,35 +548,6 @@ fn emitted_range(source: &Source<'_>, p: &ChartParams) -> (usize, usize) {
     (range.start, range.end)
 }
 
-/// Each ref's tags at these snapshots that `keep` names (by ref and tag), with views of their rows: row counts and fetched ranges, `max_ts` unset.
-fn read_tags<'a>(
-    snapshots: &'a [Arc<SeriesSnapshot>],
-    p: &ChartParams,
-    keep: impl Fn(usize, &str) -> bool,
-) -> (Vec<Vec<HeldTag>>, Vec<Vec<TagView<'a>>>) {
-    let mut refs = Vec::with_capacity(snapshots.len());
-    let mut views = Vec::with_capacity(snapshots.len());
-    for (index, rows) in snapshots.iter().enumerate() {
-        let mut tags = Vec::new();
-        let mut ref_views = Vec::new();
-        for tag in rows.tags().filter(|tag| keep(index, tag.tag())) {
-            let view = TagView::new(&tag);
-            let (r0, r1) = view.fetched(p);
-            tags.push(HeldTag {
-                name: tag.tag().into(),
-                len: view.len(),
-                r0,
-                r1,
-                max_ts: i64::MIN,
-            });
-            ref_views.push(view);
-        }
-        refs.push(tags);
-        views.push(ref_views);
-    }
-    (refs, views)
-}
-
 /// Capture a full build's held state ([`super::build_chart`]), taking its finished model and each series' causal checkpoints (`respond`'s).
 pub(super) fn capture(
     req: &proto::ChartRequest,
@@ -630,43 +574,23 @@ pub(super) fn capture(
     {
         return Err(Fallback::Duplicates);
     }
-    // The tags held ([`HeldChart::refs`]): those a series reads, and on a relative axis every tag. `prepare` lists each ref's series in tag order, which the binary search below needs.
-    let mut reads: Vec<Vec<&str>> = vec![Vec::new(); snapshots.len()];
-    for ps in prepared.iter() {
-        reads[ps.identity.request_index].push(&ps.identity.tag);
-    }
-    debug_assert!(reads.iter().all(|tags| tags.is_sorted()));
-    let (mut tags_of, views) = read_tags(snapshots, p, |index, tag| {
-        p.relative || reads[index].binary_search(&tag).is_ok()
-    });
-    // On time axes, one sequential pass over the fetched rows of each held tag: its latest timestamp, and for a tag a series reads, that its rows ascend in time.
-    if p.use_time {
-        for (ri, tags) in tags_of.iter_mut().enumerate() {
-            for (t, tag) in tags.iter_mut().enumerate() {
-                let (mut last, mut ascending) = (i64::MIN, true);
-                for row in views[ri][t].rows(tag.r0, tag.r1) {
-                    ascending &= row.timestamp_ms >= last;
-                    last = last.max(row.timestamp_ms);
-                }
-                tag.max_ts = last;
-                if !ascending && reads[ri].binary_search(&&*tag.name).is_ok() {
-                    return Err(Fallback::TimeOrder);
-                }
-            }
-        }
-    }
+    let range = p.fetch_range(axis.floor());
     let mut series = Vec::with_capacity(prepared.len());
     for (ps, states) in prepared.iter().zip(checkpoints) {
-        let request_index = ps.identity.request_index;
-        let tag = tags_of[request_index]
-            .iter()
-            .position(|t| *t.name == *ps.identity.tag)
+        let rows = snapshots[ps.identity.request_index]
+            .tag(&ps.identity.tag)
             .ok_or(Fallback::Lineage)?;
-        let HeldTag { r0, r1, .. } = tags_of[request_index][tag];
-        let view = &views[request_index][tag];
-        // At least one: a tag forms a series only with a row in the fetch range (prepare).
-        let n = r1 - r0;
-        let source = Source::new(view, r0, n, p);
+        let view = TagView::new(&rows);
+        let fetched = view.between(range);
+        if p.use_time
+            && !view
+                .rows(fetched.start, fetched.end)
+                .is_sorted_by_key(|row| row.timestamp_ms)
+        {
+            return Err(Fallback::TimeOrder);
+        }
+        let n = fetched.len();
+        let source = Source::new(view, &fetched, p);
         if !exact_range(source.key(0), source.key(n - 1)) {
             return Err(Fallback::InexactX);
         }
@@ -676,8 +600,9 @@ pub(super) fn capture(
         }
         let env_src = if p.is_smoothed { &ps.raw } else { &ps.plot };
         series.push(HeldSeries {
-            request_index,
-            tag,
+            identity: ps.identity.clone(),
+            tag_len: source.tag.len(),
+            fetched,
             emit_from,
             emit_to,
             plan: ps.smoothing_plan,
@@ -692,7 +617,6 @@ pub(super) fn capture(
         maxima: snapshots.iter().map(|rows| rows.maximum()).collect(),
         model,
         axis,
-        refs: tags_of,
         series,
         bytes: 0,
         model_bytes: 0,
@@ -784,102 +708,53 @@ pub(super) fn advance(
     // The store hands a verified continuation only the entry at its cutoffs ([`HeldStore::take`]).
     debug_assert!(verified.is_none_or(|verified| verified.cutoffs() == held.maxima));
 
-    // Tags: each held tag's rows past its held count are the appended ones, and on time axes it tracks its latest timestamp. A tag new since the capture backs no series (one that would falls back as `tags` below), so only a relative axis holds it next.
-    let (mut refs, views) = read_tags(snapshots, p, |index, tag| {
-        p.relative
-            || held.refs[index]
-                .binary_search_by(|t| (*t.name).cmp(tag))
-                .is_ok()
-    });
-    let mut relative_ok = req.step_min.is_none() && req.step_max.is_none();
-    // Time axes: whether each tag's appended rows continue its held fetched ones (captured ascending) in time order, which a series reading it needs.
-    let mut sorted: Vec<Vec<bool>> = refs.iter().map(|tags| vec![true; tags.len()]).collect();
-    for (index, (tags, ref_views)) in refs.iter_mut().zip(&views).enumerate() {
-        let maximum = held.maxima[index];
-        // Held tags and the snapshot's both ascend by name, so one walk pairs them.
-        let mut held_tags = held.refs[index].iter().peekable();
-        for ((tag, view), sorted) in tags.iter_mut().zip(ref_views).zip(&mut sorted[index]) {
-            while held_tags.next_if(|t| *t.name < *tag.name).is_some() {}
-            let held_tag = held_tags.next_if(|t| *t.name == *tag.name);
-            let held_len = held_tag.map_or(0, |t| t.len);
-            // Rows at or below the held maximum are exactly the held count, a prefix.
-            if tag.len < held_len
-                || (held_len > 0 && maximum.is_none_or(|m| view.row(held_len - 1).inserted_ms > m))
-                || (tag.len > held_len
-                    && maximum.is_some_and(|m| view.row(held_len).inserted_ms <= m))
-            {
-                return Err(Fallback::Lineage);
-            }
-            let fresh_from = tag.r0.max(held_len);
-            let held_max_ts = held_tag.map_or(i64::MIN, |t| t.max_ts);
-            tag.max_ts = held_max_ts;
-            if p.use_time {
-                for row in view.rows(fresh_from, tag.r1) {
-                    // relative_offsets_stable: a new row before the latest held one of its tag moves the offsets (a ref held without rows holds no tags).
-                    relative_ok &= row.timestamp_ms >= held_max_ts;
-                    *sorted &= row.timestamp_ms >= tag.max_ts;
-                    tag.max_ts = tag.max_ts.max(row.timestamp_ms);
-                }
-                work.rows += tag.r1.saturating_sub(fresh_from);
-            }
-        }
-    }
+    // The chart's floor, from its grid's tier, which the advance keeps (a re-tier falls back as `regrid`), and so its fetch range.
+    let floor = held.axis.floor();
+    let range = p.fetch_range(floor);
 
-    // The series prepare would form, in its order, must be the held ones: each ref's filter picks them among its tag groups, the tags with rows in the fetch range. A tag the entry holds has its range from the walk above; of any other only whether it has rows there is looked up.
-    let mut identities: Vec<(usize, usize)> = Vec::new();
-    for (request_index, rows) in snapshots.iter().enumerate() {
-        let mut kept = refs[request_index].iter().enumerate().peekable();
-        let groups: Vec<(&str, Option<usize>)> = rows
-            .tags()
-            .filter_map(|tag| {
-                let kept = kept.next_if(|(_, t)| *t.name == *tag.tag());
-                let in_range = match kept {
-                    Some((_, t)) => t.r1 > t.r0,
-                    None => tag
-                        .between(p.fetch_min, p.fetch_max)
-                        .any(|rows| !rows.is_empty()),
-                };
-                in_range.then(|| (tag.tag(), kept.map(|(t, _)| t)))
-            })
-            .collect();
-        // A ref past 64 tags (which the full build refuses) pairs with no held series below.
-        let (picked, _) =
-            super::selected_groups(groups.iter().map(|&(tag, _)| tag), p.admits(request_index));
-        for i in picked {
-            // A group the entry does not hold backs no held series.
-            let t = groups[i].1.ok_or(Fallback::Tags)?;
-            identities.push((request_index, t));
+    // The series prepare would form, in its order, must be the held ones. A ref past 64 tags (which the full build refuses) pairs with no held series.
+    let mut tags = Vec::with_capacity(held.series.len());
+    for (index, rows) in snapshots.iter().enumerate() {
+        for tag in p.selected_tags(index, rows, |_| true) {
+            let hs = held.series.get(tags.len()).ok_or(Fallback::Tags)?;
+            if hs.identity.request_index != index || hs.identity.tag != tag.tag() {
+                return Err(Fallback::Tags);
+            }
+            tags.push(tag);
         }
     }
-    if identities.len() != held.series.len()
-        || identities.iter().zip(&held.series).any(|(&(ri, t), hs)| {
-            ri != hs.request_index || *refs[ri][t].name != *held.refs[ri][hs.tag].name
-        })
-    {
+    if tags.len() != held.series.len() {
         return Err(Fallback::Tags);
     }
 
-    // The chart's floor, from its grid's tier, which the advance keeps (a re-tier falls back as `regrid`).
-    let floor = held.axis.floor();
-
-    // Per series: the appended rows, their emitted samples, the plan, and the slot smoother.
-    let mut sources: Vec<Source<'_>> = Vec::with_capacity(held.series.len());
-    let mut steps: Vec<Step> = Vec::with_capacity(held.series.len());
-    for (&(ri, t), hs) in identities.iter().zip(&held.series) {
-        let tag = &refs[ri][t];
-        let held_tag = &held.refs[ri][hs.tag];
-        let view = &views[ri][t];
-        if tag.r0 != held_tag.r0 {
+    let mut sources = Vec::with_capacity(held.series.len());
+    let mut steps = Vec::with_capacity(held.series.len());
+    for (tag, hs) in tags.into_iter().zip(&held.series) {
+        let view = TagView::new(&tag);
+        let fetched = view.between(range);
+        // The held rows are exactly those at or below the ref's held maximum, a prefix of the tag; the rest are the appended ones.
+        let maximum = held.maxima[hs.identity.request_index].ok_or(Fallback::Lineage)?;
+        if view.len() < hs.tag_len
+            || view.row(hs.tag_len - 1).inserted_ms > maximum
+            || (view.len() > hs.tag_len && view.row(hs.tag_len).inserted_ms <= maximum)
+            || fetched.start != hs.fetched.start
+        {
             return Err(Fallback::Lineage);
         }
-        let (held_n, n) = (held_tag.r1 - held_tag.r0, tag.r1 - tag.r0);
-        let mut source = Source::new(view, tag.r0, n, p);
-        // Keys ascend (step order, and time order checked below), so the last bounds them all.
+        let (held_n, n) = (hs.fetched.len(), fetched.len());
+        if p.use_time && n > held_n {
+            // Appended rows continue the held ones (captured ascending) in time order, which also keeps a relative axis's offset, the series' first timestamp.
+            if !view
+                .rows(hs.fetched.end - 1, fetched.end)
+                .is_sorted_by_key(|row| row.timestamp_ms)
+            {
+                return Err(Fallback::TimeOrder);
+            }
+            work.rows += n - held_n + 1;
+        }
+        let mut source = Source::new(view, &fetched, p);
         if n > held_n && !exact_range(source.key(held_n), source.key(n - 1)) {
             return Err(Fallback::InexactX);
-        }
-        if !sorted[ri][t] {
-            return Err(Fallback::TimeOrder);
         }
         // Emitted samples: appended rows extend the held range only when it reached the held fetched end.
         let (emit_from, emit_to) = if n == held_n {
@@ -1023,7 +898,7 @@ pub(super) fn advance(
     let plans = || held.series.iter().map(|hs| hs.plan);
     let mut kind = lineages.rejection().map(super::lineage::Rejection::label);
     let deltable = verified.is_some()
-        && (!p.relative || relative_ok)
+        && (!p.relative || !p.zoomed())
         && super::continuing_series_match(req, p, plans());
     // The banded bit flips only in a full answer, as the full build answers it (`super::build_chart`).
     let flips = super::is_banded(&model) && !super::is_banded(&held.model);
@@ -1039,17 +914,11 @@ pub(super) fn advance(
 
     // The next state: a first finite logged value fell back (`plan_shift`), so the held finite-output flag still holds.
     let mut series = Vec::with_capacity(held.series.len());
-    for ((((hs, step), source), open), &(_, t)) in held
-        .series
-        .iter()
-        .zip(&steps)
-        .zip(&sources)
-        .zip(open)
-        .zip(&identities)
-    {
+    for (((hs, step), source), open) in held.series.iter().zip(&steps).zip(&sources).zip(open) {
         series.push(HeldSeries {
-            request_index: hs.request_index,
-            tag: t,
+            identity: hs.identity.clone(),
+            tag_len: source.tag.len(),
+            fetched: source.r0..source.r0 + source.n,
             emit_from: source.a,
             emit_to: source.a + source.len,
             plan: hs.plan,
@@ -1077,7 +946,6 @@ pub(super) fn advance(
         maxima: snapshots.iter().map(|rows| rows.maximum()).collect(),
         model,
         axis: axis_step.axis,
-        refs,
         series,
         bytes: 0,
         model_bytes: 0,

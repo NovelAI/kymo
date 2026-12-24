@@ -1595,9 +1595,9 @@ fn rare_fallbacks_answer_with_the_full_build() {
     assert_eq!(reason(&outcome), Some(Fallback::PlanShift));
 }
 
-/// A relative time axis checks every tag of a ref for a row before its tag's latest (relative_offsets_stable), tags no series reads included: the advance refuses the delta exactly when the full build does. Capture checks time order only on the tags a series reads: a chart is still captured when a held tag no series reads is out of time order, and advances by the delta.
+/// A relative time axis offsets each series by its own first timestamp, whatever the timestamps of a tag no series reads: the delta goes on, and the advance answers as the full build.
 #[test]
-fn a_relative_axis_checks_tags_no_series_reads() {
+fn a_relative_axis_ignores_tags_no_series_reads() {
     let mut request = req(&["a"], 300);
     request.use_timestamp_axis = true;
     request.relative_time = true;
@@ -1617,13 +1617,13 @@ fn a_relative_axis_checks_tags_no_series_reads() {
         }
         Arc::new(rows)
     };
-    // g0's new row precedes its latest: the full build answers in full. With g0's step 20 held out of order, rows after its latest keep the delta.
-    for (held, grown, delta) in [
-        (history(50, 0), history(51, 50), false),
-        (history(50, 20), history(51, 20), true),
+    // g0's new row, or a held one, precedes its latest.
+    for (held, grown) in [
+        (history(50, 0), history(51, 50)),
+        (history(50, 20), history(51, 20)),
     ] {
         let (outcome, truth) = advance_between(&request, &[held], &[grown]);
-        assert_eq!(truth.delta, delta);
+        assert!(truth.delta);
         assert_eq!(outcome.expect("captured and advanced").response, truth);
     }
 }
@@ -1642,7 +1642,7 @@ fn tag_rows(tags: &[String], n: i64) -> Arc<Vec<VersionedRawPoint>> {
     )
 }
 
-/// Held state keeps only the tags a ref's series read (every tag on a relative axis, whose offset check reads them all): a ref keeping one of 100 tags holds what the chart over that tag alone holds, and advances as every tag grows.
+/// Held state keeps only the tags a ref's series read: a ref keeping one of 100 tags holds what the chart over that tag alone holds, and advances as every tag grows.
 #[test]
 fn held_state_keeps_only_the_tags_series_read() {
     let names: Vec<String> = (0..100).map(|t| format!("t{t:03}")).collect();
@@ -1658,11 +1658,7 @@ fn held_state_keeps_only_the_tags_series_read() {
                 .bytes()
         };
         let (all, one) = (held_bytes(&names), held_bytes(&names[50..51]));
-        if relative {
-            assert!(all > one + 99 * 32, "relative: {all} against {one}");
-        } else {
-            assert_eq!(all, one, "time axis {use_time}");
-        }
+        assert_eq!(all, one, "time axis {use_time}, relative {relative}");
         let store = HeldStore::new(HeldMode::On, usize::MAX);
         let mut tab = Tab::default();
         held::take_outcomes();
@@ -1674,7 +1670,7 @@ fn held_state_keeps_only_the_tags_series_read() {
     }
 }
 
-/// A tag no series reads, which held state does not keep, still decides a ref's series: entering the fetch range, it makes the scalar group yield to tags, and the advance falls back as the full build answers in full.
+/// A tag no series reads, which held state does not keep, still decides a ref's series: entering the requested range, it makes the scalar group yield to tags, and the advance falls back as the full build answers in full.
 #[test]
 fn an_unread_tag_entering_the_range_changes_the_series() {
     let row = |tag: &str, step: i64| {
@@ -2529,6 +2525,30 @@ fn causal_append_work_is_linear_in_the_appended_rows() {
         "work grew {}x for 4x the appended rows: {work:?}",
         work[2] as f64 / work[1] as f64
     );
+}
+
+/// A smoothed zoom that follows the newest data answers deltas while the grid keeps its bucket width, and so its margins, and in full once the width doubles (here past 1,280 steps, at 40 columns).
+#[test]
+fn a_following_smoothed_zoom_splices_within_a_tier() {
+    for algorithm in [Algorithm::Ema, Algorithm::SavitzkyGolay] {
+        let mut r = req(&["a"], 40);
+        r.step_min = Some(1_000);
+        r.smoothing = smoothing(algorithm, 5, 1.0, 2);
+        let held = [rows(2_040, 7)];
+        let same_width = [rows(2_100, 7)];
+        let (outcome, truth) = advance_between(&r, &held, &same_width);
+        assert!(truth.delta, "{algorithm:?}");
+        assert_eq!(outcome.unwrap().response, truth);
+        let base = inflate_full(&build(&r, &held));
+        assert!(eq(
+            &splice(&base, &truth),
+            &inflate_full(&build(&r, &same_width))
+        ));
+
+        let (outcome, truth) = advance_between(&r, &same_width, &[rows(2_300, 7)]);
+        assert_eq!(outcome.err(), Some(Fallback::Regrid));
+        assert!(!truth.delta, "{algorithm:?}");
+    }
 }
 
 /// Held state advances bit for bit on a log ladder whose smoothing floor grows with x ([`chart::Floor`]): the causal fold's time constant and the Savitzky-Golay half-width grow along the ladder, on step and timestamp axes alike.

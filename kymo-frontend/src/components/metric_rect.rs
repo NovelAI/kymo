@@ -213,7 +213,7 @@ fn decorate_cdn_series(
         .collect()
 }
 
-/// Whether every binding's runs are known without the project run list: `Specific` lists its own, `Selected` is the run page's URL run once one is set (else the selection, which the list defines), and `All` is the list.
+/// Whether every binding's runs are known without the project run list: `Specific` lists its own, `Selected` is the run page's URL run once one is set (else the Shown Runs, which the list defines), and `All` is the list.
 fn refs_known(bindings: &[MetricBinding], current_run: Option<&str>, runs_loaded: bool) -> bool {
     bindings.iter().all(|binding| match &binding.runs {
         RunRef::Specific(_) => true,
@@ -747,7 +747,7 @@ fn AutoContent(
         }
     });
 
-    // The refs the leaf shows: while only the runs moved under unchanged bindings (a run arrived, the selection or Max runs changed) and the metric names are the same, those the held detection answered for, so the chart or gallery stays mounted and refetches once the detection for the new refs lands. After a binding edit, or for other metric names, the current refs, so the held detection shows "Loading..." below.
+    // The refs the leaf shows: while only the runs moved under unchanged bindings (a run arrived, the shown runs or Max runs changed) and the metric names are the same, those the held detection answered for, so the chart or gallery stays mounted and refetches once the detection for the new refs lands. After a binding edit, or for other metric names, the current refs, so the held detection shows "Loading..." below.
     let shown_refs = use_memo(move || match &*detected_types.read() {
         Some(TypeFetch::Detected(_, detected_for, bound))
             if *bound == *bindings.read() && same_metric_names(detected_for, &refs.read()) =>
@@ -773,12 +773,10 @@ fn AutoContent(
 
     // Not ready: the fixed-height box holds the layout stable until the missing knowledge lands (the run list, a point lookup, or the URL run's record). No leaf is mounted, so nothing queried under it.
     if !*ready.read() {
-        crate::state::heal_loading(loading);
         return rsx! { div { class: "rect-loading", "Loading..." } };
     }
     // A ready panel with no refs has no metric or no runs to show: knowledge, not a wait. No leaf mounts.
     if refs.read().is_empty() {
-        crate::state::heal_loading(loading);
         let missing = if bindings.read().is_empty() {
             "No metric chosen"
         } else {
@@ -793,7 +791,6 @@ fn AutoContent(
         Some(TypeFetch::Detected(_, detected_for, _) | TypeFetch::RunUnavailable(detected_for))
             if *detected_for != *shown_refs.read() =>
         {
-            crate::state::heal_loading(loading);
             rsx! { div { class: "rect-loading", "Loading..." } }
         }
         // The hint while these bindings detect, in band, unless it answered for these very refs: an edit that leaves them unchanged (a source switched to specific runs, which start as the shown ones) keeps its renderer while the detection runs.
@@ -802,19 +799,16 @@ fn AutoContent(
                 && *type_allowed.read()
                 && hinted_for.as_ref() != Some(&*refs.read()) =>
         {
-            crate::state::heal_loading(loading);
             rsx! { div { class: "rect-loading", "Loading..." } }
         }
         Some(TypeFetch::Detected(Detection::One(kind), ..)) => render_for_type(kind),
         Some(TypeFetch::Detected(Detection::Nothing, ..)) => render_for_type(&DisplayType::Numeric),
         Some(TypeFetch::Detected(Detection::Mixed, ..)) => {
-            crate::state::heal_loading(loading);
             rsx! { div { class: "rect-error", "Cannot mix different metric types" } }
         }
         // No type check needed, the hint held for these refs while they detect, or the Far fallback out of band: use the hint.
         Some(TypeFetch::UseHint(_)) => render_for_type(&display_type_hint()),
         Some(TypeFetch::RunUnavailable(_)) => {
-            crate::state::heal_loading(loading);
             rsx! { div { class: "rect-empty", {visibility::RUN_GONE} } }
         }
         // Still loading, and no type check is needed: use the hint.
@@ -858,6 +852,7 @@ fn CdnContent(
     let allowed = use_memo(move || *zone.read() != Zone::Far);
     // One in-flight signal for spinner + bridge, exactly as in NumericContent.
     let refresh = crate::state::use_version_bridge(my_version, loading, allowed);
+    use_drop(move || crate::state::heal_loading(loading));
 
     // The (refs, stamps) -> key-series memoization lives in CDN_KEYS_CACHE (module-level, survives this body unmounting at Far), so re-entering the band with nothing changed is network-free.
     // Written only by settled fetches, so deferred passes retain the last

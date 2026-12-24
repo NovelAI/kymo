@@ -68,18 +68,16 @@ async fn wait_until(mut ready: impl FnMut() -> bool) {
     .expect("condition not reached within 5s");
 }
 
-fn validate_environment_namespace() -> anyhow::Result<()> {
+/// Refuse to start on a renamed or removed setting: the hosted ones, and `extra`, the ones the calling binary renamed.
+pub fn validate_environment_namespace(extra: &[(&str, &str)]) -> anyhow::Result<()> {
     env::reject_retired_environment(retired_env::RETIRED_HOSTED_ENV)?;
-    // Not in the shared list: the launcher would trip on unrelated software's CDN_ROOT.
-    env::reject_retired_environment(&[("CDN_ROOT", "KYMO_CDN_ROOT")])?;
-    anyhow::ensure!(
-        std::env::var_os("MKDB2_RUN_REAPER_INTERVAL_SECONDS").is_none(),
-        "MKDB2_RUN_REAPER_INTERVAL_SECONDS is no longer supported; remove it (the production cadence is fixed at one hour)"
-    );
-    anyhow::ensure!(
-        std::env::var_os("KYMO_RUN_REAPER_INTERVAL_SECONDS").is_none(),
-        "KYMO_RUN_REAPER_INTERVAL_SECONDS is not supported; remove it (the production cadence is fixed at one hour)"
-    );
+    env::reject_retired_environment(extra)?;
+    for (name, instead) in retired_env::REMOVED_HOSTED_ENV {
+        anyhow::ensure!(
+            std::env::var_os(name).is_none(),
+            "{name} is no longer supported; remove it ({instead})"
+        );
+    }
     Ok(())
 }
 
@@ -485,7 +483,8 @@ fn cdn_preflight() -> anyhow::Result<(Option<cdn_store::GcsStore>, cdn_gc::Confi
 }
 
 pub async fn run() -> anyhow::Result<()> {
-    validate_environment_namespace()?;
+    // CDN_ROOT is not in the shared list: the launcher would trip on unrelated software's.
+    validate_environment_namespace(&[("CDN_ROOT", "KYMO_CDN_ROOT")])?;
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

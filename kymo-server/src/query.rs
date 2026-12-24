@@ -21,13 +21,14 @@ use crate::ingest::{
 use crate::lifecycle::{LifecycleGates, ReadGuards, RunKey};
 use crate::liveness::{PRESUMED_DEAD_WINDOW_MS, RUNNING_WINDOW_MS};
 use crate::pg::{
-    InitRunError, PgStore, RestoreMutationKind, RunAccessError, RunInfoRow, RunLifecycleClass,
+    InitRunError, PgStore, RestoreRunOutcome, RunAccessError, RunInfoRow, RunLifecycleClass,
     RunRecordRow, TimedRunRows, TrashListQuery, TrashMutationKind, TrashPageCursor,
     TRASH_RETENTION_MS,
 };
 use crate::proto;
 use crate::proto::smoothing_config::Algorithm;
-use crate::series_cache::{EvictedSize, SeriesKey, SeriesSnapshot};
+use crate::registry_cache::MetricKind;
+use crate::series_cache::{CachedRow, EvictedSize, SeriesKey, SeriesSnapshot, TagRows};
 
 #[cfg(test)]
 mod alloc_probe;
@@ -439,60 +440,78 @@ impl ChartPlan {
         )
     }
 
-    /// The bytes series `index`, in hand, pins and builds: its whole snapshot at the cache's accounting (a pin holds all of it) and, with `transients`, transients over the rows the request keeps of it ([`Self::prepared_rows`]), which it also returns.
-    fn pinned(&self, index: usize, rows: &SeriesSnapshot, transients: bool) -> (u64, Kept) {
-        let kept = if transients {
-            self.prepared_rows(index, rows)
-        } else {
-            Kept::NONE
+    /// What a build is priced to keep of each series at the floor of the chart they show, which can widen a smoothed step zoom's margins. `price` says it of a series, by index, for the steps a build reads ([`ChartParams::fetch_range`]).
+    fn at_chart_floor(&self, price: impl Fn(usize, (i64, i64)) -> Kept) -> Vec<Kept> {
+        let at = |range| {
+            let indices = 0..self.series.len();
+            indices.map(|index| price(index, range)).collect()
         };
-        (rows.bytes() as u64 + Self::transient_bytes(kept.rows), kept)
+        let range = self.params.fetch_range(chart::Floor::default());
+        let kept: Vec<Kept> = at(range);
+        if !self.params.floor_widens_margins() {
+            return kept;
+        }
+        let known = kept.iter().filter(|kept| kept.steps != ANY_STEPS);
+        let (first, last) = known.fold(Kept::NONE, |all, &kept| all.join(kept)).steps;
+        let floor = chart::zoom_floor(first as f64, last as f64, self.params.spec);
+        match self.params.fetch_range(floor) {
+            wider if wider != range => at(wider),
+            _ => kept,
+        }
     }
 
-    /// What `prepare` keeps of series `index` over every ref naming it: for each ref, the rows in the fetch range of the tag groups it selects ([`selected_groups`]), each group one series, and nothing of a ref selecting more than [`MAX_TAG_GROUPS`], since `prepare` refuses it before collecting any. Each tag's rows in range are found once, by a binary search over its chunks.
-    fn prepared_rows(&self, index: usize, rows: &SeriesSnapshot) -> Kept {
-        let (lo, hi) = (self.params.fetch_min, self.params.fetch_max);
+    /// A bound on what a build keeps of each series, every ref's rows in hand.
+    fn kept(&self, all_rows: &[Arc<SeriesSnapshot>]) -> Vec<Kept> {
+        self.at_chart_floor(|index, range| {
+            self.prepared_rows(index, &all_rows[self.refs[index][0]], range)
+        })
+    }
+
+    /// What `prepare` keeps of series `index` over every ref naming it: for each ref, the rows of the tag groups it selects ([`selected_groups`]), each group one series, and nothing of a ref selecting more than [`MAX_TAG_GROUPS`], since `prepare` refuses it before collecting any. Each tag's rows in the steps `lo..=hi` a build reads are found by binary searches over its chunks.
+    fn prepared_rows(&self, index: usize, rows: &SeriesSnapshot, (lo, hi): (i64, i64)) -> Kept {
         let groups: Vec<(&str, Kept)> = rows
             .tags()
             .filter_map(|tag| {
-                let mut group = Kept {
+                let mut shown = tag
+                    .between(self.params.step_min, self.params.step_max)
+                    .filter(|chunk| !chunk.is_empty());
+                let first = shown.next()?;
+                let last = shown.last().unwrap_or(first);
+                let count = tag.rows_between(lo, hi);
+                let group = Kept {
+                    rows: count,
+                    largest: count,
                     series: 1,
-                    ..Kept::NONE
+                    steps: (first[0].step, last[last.len() - 1].step),
                 };
-                for chunk in tag.between(lo, hi) {
-                    if let (Some(first), Some(last)) = (chunk.first(), chunk.last()) {
-                        group.rows += chunk.len();
-                        group.steps = (group.steps.0.min(first.step), last.step);
-                    }
-                }
-                group.largest = group.rows;
-                (group.rows > 0).then_some((tag.tag(), group))
+                Some((tag.tag(), group))
             })
             .collect();
         self.refs[index]
             .iter()
-            .map(|&r| selected_groups(groups.iter().map(|&(tag, _)| tag), self.params.admits(r)).0)
+            .map(|&r| selected_groups(groups.iter().copied(), self.params.admits(r)))
             .filter(|picked| picked.len() <= MAX_TAG_GROUPS)
             .flatten()
-            .fold(Kept::NONE, |kept, i| kept.join(groups[i].1))
+            .fold(Kept::NONE, Kept::join)
     }
 
     /// What `prepare` keeps of evicted series `index`, priced from its recovery `record` ([`EvictedSize`]): the share of its rows the fetch range spans at their mean density (all of them for an unzoomed chart), spread evenly over its groups. Each ref naming it keeps every group, or as many as the tags it lists, and nothing where that is more than [`MAX_TAG_GROUPS`], which `prepare` refuses, as [`Self::prepared_rows`] does; each group it keeps forms a series. A series that grew since, a range over denser steps than its average, a listed tag it never held, or groups larger than their mean, adds what its read corrects.
-    fn evicted_rows(&self, index: usize, record: EvictedSize) -> Kept {
+    fn evicted_rows(&self, index: usize, record: EvictedSize, (lo, hi): (i64, i64)) -> Kept {
         let EvictedSize {
             rows,
             steps,
             groups,
             ..
         } = record;
-        let (lo, hi) = (
-            self.params.fetch_min.max(steps.0),
-            self.params.fetch_max.min(steps.1),
+        let shown = (
+            self.params.step_min.max(steps.0),
+            self.params.step_max.min(steps.1),
         );
-        // A record that held nothing in the range (an empty one's steps are an empty range) keeps no series: priced as any, it would add groups that take the chart's columns ([`Self::output_bound`]).
-        if lo > hi {
+        // A record that held nothing in the requested range (an empty one's steps are an empty range) keeps no series: priced as any, it would add groups that take the chart's columns ([`Self::output_bound`]).
+        if shown.0 > shown.1 {
             return Kept::NONE;
         }
+        let (lo, hi) = (lo.max(steps.0), hi.min(steps.1));
         // u128: a span of every i64 step is 2^64 steps.
         let span = u128::from(steps.1.abs_diff(steps.0)) + 1;
         let share = u128::from(hi.abs_diff(lo)) + 1;
@@ -513,13 +532,13 @@ impl ChartPlan {
                     rows: (kept * picked as u128).div_ceil(groups as u128) as usize,
                     largest: kept.div_ceil(groups as u128) as usize,
                     series: picked,
-                    steps: (lo, hi),
+                    steps: shown,
                 }
             })
             .fold(Kept::NONE, Kept::join)
     }
 
-    /// Step 1's charge, reserved before any lookup pins anything and priced outside the cache's lock from the snapshots `sizes` pinned (dropped before step 1 waits): a retained series at [`Self::pinned`]; an evicted one at the bytes its recovery record's snapshot charged and, with transients, at what its record says the request keeps of it ([`Self::evicted_rows`]); any other miss as the prod-average series, with transients over all its rows for every ref naming it (an upper bound on the rows a range keeps).
+    /// Step 1's charge, reserved before any lookup pins anything and priced outside the cache's lock from the snapshots `sizes` pinned (dropped before step 1 waits): a retained series at its whole snapshot (a pin holds all of it) and, with transients, those over the rows the request keeps of it ([`Self::prepared_rows`]); an evicted one at the bytes its recovery record's snapshot charged and, with transients, at what its record says the request keeps of it ([`Self::evicted_rows`]); any other miss as the prod-average series, with transients over all its rows for every ref naming it (an upper bound on the rows a range keeps).
     ///
     /// Custom-X runs at that series' points; the output at its bound over the priced series ([`Self::output_bound`]), or for a held hint at what the advance holds beside its working copies.
     ///
@@ -534,40 +553,36 @@ impl ChartPlan {
                 CachedSize::Unknown => snapshot_bytes(budget::MISS_ESTIMATE_ROWS as usize) as u64,
             })
             .collect();
-        let mut kept = Kept::NONE;
-        let mut items: Vec<u64> = sizes
-            .iter()
-            .zip(&self.snapshots)
-            .enumerate()
-            .map(|(index, (size, &snapshot))| {
-                let series = if self.transients {
-                    match size {
-                        CachedSize::Cached(rows) => self.prepared_rows(index, rows),
-                        CachedSize::Evicted(record) => self.evicted_rows(index, *record),
-                        CachedSize::Unknown => {
-                            let rows = budget::MISS_ESTIMATE_ROWS as usize;
-                            let refs = self.refs[index].len();
-                            Kept {
-                                rows: rows * refs,
-                                largest: rows,
-                                series: refs,
-                                steps: (i64::MIN, i64::MAX),
-                            }
-                        }
+        let kept = if self.transients {
+            self.at_chart_floor(|index, range| match &sizes[index] {
+                CachedSize::Cached(rows) => self.prepared_rows(index, rows, range),
+                CachedSize::Evicted(record) => self.evicted_rows(index, *record, range),
+                CachedSize::Unknown => {
+                    let rows = budget::MISS_ESTIMATE_ROWS as usize;
+                    let refs = self.refs[index].len();
+                    Kept {
+                        rows: rows * refs,
+                        largest: rows,
+                        series: refs,
+                        steps: ANY_STEPS,
                     }
-                } else {
-                    Kept::NONE
-                };
-                kept = kept.join(series);
-                snapshot + Self::transient_bytes(series.rows)
+                }
             })
+        } else {
+            vec![Kept::NONE; sizes.len()]
+        };
+        let mut items: Vec<u64> = self
+            .snapshots
+            .iter()
+            .zip(&kept)
+            .map(|(&snapshot, kept)| snapshot + Self::transient_bytes(kept.rows))
             .collect();
         items.extend(std::iter::repeat_n(
             budget::MISS_ESTIMATE_ROWS * budget::X_BYTES_PER_ROW,
             self.x_runs,
         ));
         items.push(if self.transients {
-            self.output_bound(kept)
+            self.output_bound(Kept::total(&kept))
         } else {
             self.held_hint.unwrap_or(0)
         });
@@ -578,7 +593,7 @@ impl ChartPlan {
     }
 }
 
-/// What `prepare` keeps of one or more series as stage 2 prices it ([`ChartPlan::prepared_rows`]): their rows, the most one series keeps, the series formed and the lowest and highest of their steps.
+/// What `prepare` keeps of one or more series as stage 2 prices it ([`ChartPlan::prepared_rows`]): their rows, the most one series keeps, the series formed and the lowest and highest step they show.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Kept {
     rows: usize,
@@ -587,6 +602,9 @@ struct Kept {
     steps: (i64, i64),
 }
 
+/// The steps of a series that nothing is known of.
+const ANY_STEPS: (i64, i64) = (i64::MIN, i64::MAX);
+
 impl Kept {
     const NONE: Self = Self {
         rows: 0,
@@ -594,6 +612,10 @@ impl Kept {
         series: 0,
         steps: (i64::MAX, i64::MIN),
     };
+
+    fn total(kept: &[Self]) -> Self {
+        kept.iter().copied().fold(Self::NONE, Self::join)
+    }
 
     fn join(self, other: Self) -> Self {
         Self {
@@ -628,20 +650,20 @@ fn columns_bound(spec: chart::GridSpec, kept: Kept) -> usize {
     columns
 }
 
-/// The tag groups that become a ref's series, given the tags of the groups with rows in range, ascending: with any tagged group, the tagged ones (they win over stray scalar rows) the ref's filter `admits`; else the scalar group. Their positions, and whether they are tagged.
-pub(super) fn selected_groups<'a>(
-    tags: impl DoubleEndedIterator<Item = &'a str> + ExactSizeIterator + Clone,
+/// The groups that become a ref's series, of those with rows in the requested step range (not a smoothing margin alone), by ascending tag: the scalar group ("") if it is alone, else the tagged ones the ref's filter `admits` (any tagged group wins over stray scalar rows, even one the filter drops).
+fn selected_groups<'a, T>(
+    groups: impl Iterator<Item = (&'a str, T)>,
     admits: impl Fn(&str) -> bool,
-) -> (Vec<usize>, bool) {
-    if tags.clone().next_back().is_some_and(|tag| !tag.is_empty()) {
-        let picked = tags
-            .enumerate()
-            .filter_map(|(i, tag)| (!tag.is_empty() && admits(tag)).then_some(i))
-            .collect();
-        (picked, true)
-    } else {
-        (tags.len().checked_sub(1).into_iter().collect(), false)
+) -> Vec<T> {
+    let mut groups = groups.peekable();
+    if let Some((_, scalar)) = groups.next_if(|(tag, _)| tag.is_empty()) {
+        if groups.peek().is_none() {
+            return vec![scalar];
+        }
     }
+    groups
+        .filter_map(|(tag, group)| admits(tag).then_some(group))
+        .collect()
 }
 
 /// Liveness state machine. Pure function of timestamps + the explicit exit
@@ -656,14 +678,8 @@ pub(super) fn selected_groups<'a>(
 /// they are fresh, then UNRESPONSIVE for the 10 minutes to PRESUMED_DEAD.
 /// Before any main metric, `created_at_ms` stands in for one, so a brand-new
 /// run reads as RUNNING for the first 10 seconds.
-fn compute_status(
-    now_ms: i64,
-    created_at_ms: i64,
-    last_main_metric_at_ms: Option<i64>,
-    last_system_metric_at_ms: Option<i64>,
-    exit_code: Option<i32>,
-) -> proto::RunStatus {
-    if let Some(code) = exit_code {
+fn compute_status(run: &RunInfoRow, now_ms: i64) -> proto::RunStatus {
+    if let Some(code) = run.exit_code {
         return if code == 0 {
             proto::RunStatus::Finished
         } else {
@@ -671,9 +687,9 @@ fn compute_status(
         };
     }
 
-    let main_at = last_main_metric_at_ms.unwrap_or(created_at_ms);
+    let main_at = run.last_main_metric_at_ms.unwrap_or(run.created_at_ms);
     // Never before main_at, so RUNNING needs no check of it.
-    let alive_at = last_system_metric_at_ms.unwrap_or(main_at).max(main_at);
+    let alive_at = run.last_system_metric_at_ms.unwrap_or(main_at).max(main_at);
 
     // A negative age (clock skew) is below every window.
     let main_age = now_ms - main_at;
@@ -694,22 +710,38 @@ fn compute_status(
 mod liveness_status_tests {
     use super::*;
 
+    /// The status at `now_ms` of a run created and last heard from (main, system) then.
+    fn status(
+        now_ms: i64,
+        created_at_ms: i64,
+        last_main_metric_at_ms: Option<i64>,
+        last_system_metric_at_ms: Option<i64>,
+    ) -> proto::RunStatus {
+        let run = RunInfoRow {
+            created_at_ms,
+            last_main_metric_at_ms,
+            last_system_metric_at_ms,
+            ..Default::default()
+        };
+        compute_status(&run, now_ms)
+    }
+
     #[test]
     fn resumed_main_baseline_provides_grace_without_requiring_system_metrics() {
         let old_created = 1_000;
         let resumed_at = old_created + PRESUMED_DEAD_WINDOW_MS + 1;
         assert_eq!(
-            compute_status(resumed_at, old_created, None, None, None),
+            status(resumed_at, old_created, None, None),
             proto::RunStatus::PresumedDead
         );
         assert_eq!(
-            compute_status(resumed_at, old_created, Some(resumed_at), None, None),
+            status(resumed_at, old_created, Some(resumed_at), None),
             proto::RunStatus::Running
         );
 
         let later_main = resumed_at + RUNNING_WINDOW_MS;
         assert_eq!(
-            compute_status(later_main, old_created, Some(later_main), None, None),
+            status(later_main, old_created, Some(later_main), None),
             proto::RunStatus::Running
         );
     }
@@ -720,27 +752,22 @@ mod liveness_status_tests {
         let stale = now - RUNNING_WINDOW_MS;
         // Printing (system slot) while log() has stalled is STUCK.
         assert_eq!(
-            compute_status(now, 0, Some(stale), Some(now), None),
+            status(now, 0, Some(stale), Some(now)),
             proto::RunStatus::Stuck
         );
         // A run without system metrics that printed once and then only logs.
         assert_eq!(
-            compute_status(now, 0, Some(now), Some(stale), None),
+            status(now, 0, Some(now), Some(stale)),
             proto::RunStatus::Running
         );
         assert_eq!(
-            compute_status(now, 0, Some(stale), Some(stale), None),
+            status(now, 0, Some(stale), Some(stale)),
             proto::RunStatus::Unresponsive
         );
         // Alive as of the main metric, though the system one is older than PRESUMED_DEAD's window.
+        let long_stale = now - PRESUMED_DEAD_WINDOW_MS;
         assert_eq!(
-            compute_status(
-                now,
-                0,
-                Some(stale),
-                Some(now - PRESUMED_DEAD_WINDOW_MS),
-                None
-            ),
+            status(now, 0, Some(stale), Some(long_stale)),
             proto::RunStatus::Unresponsive
         );
     }
@@ -749,16 +776,8 @@ mod liveness_status_tests {
     fn run_lists_use_the_database_clock_that_authored_liveness_timestamps() {
         let database_now_ms = 1_000;
         let row = RunInfoRow {
-            project_id: "project".into(),
-            run_id: "run".into(),
-            run_name: "run".into(),
-            ordinal: 1,
             created_at_ms: database_now_ms,
-            last_main_metric_at_ms: None,
-            last_system_metric_at_ms: None,
-            last_ingested_at_ms: None,
-            terminated_at_ms: None,
-            exit_code: None,
+            ..Default::default()
         };
 
         let app_clock_ahead = database_now_ms + RUNNING_WINDOW_MS + 1;
@@ -775,13 +794,7 @@ mod liveness_status_tests {
 }
 
 fn run_info_row_to_proto(row: RunInfoRow, now_ms: i64) -> proto::RunInfo {
-    let status = compute_status(
-        now_ms,
-        row.created_at_ms,
-        row.last_main_metric_at_ms,
-        row.last_system_metric_at_ms,
-        row.exit_code,
-    );
+    let status = compute_status(&row, now_ms);
     proto::RunInfo {
         project_id: row.project_id,
         run_id: row.run_id,
@@ -833,27 +846,11 @@ fn run_record_row_to_proto(row: RunRecordRow, now_ms: i64) -> proto::RunRecord {
         RunLifecycleClass::Purging => proto::RunLifecycleState::Purging,
         RunLifecycleClass::Purged | RunLifecycleClass::Missing => proto::RunLifecycleState::Unknown,
     };
-    let status = compute_status(
-        now_ms,
-        row.created_at_ms,
-        row.last_main_metric_at_ms,
-        row.last_system_metric_at_ms,
-        row.exit_code,
-    );
     let purge_at_ms = row
         .deleted_at_ms
         .map(|deleted| deleted.saturating_add(TRASH_RETENTION_MS));
     proto::RunRecord {
-        run: Some(proto::RunInfo {
-            project_id: row.project_id,
-            run_id: row.run_id,
-            run_name: row.run_name,
-            ordinal: row.ordinal as u64,
-            created_at_ms: row.created_at_ms,
-            status: status as i32,
-            last_ingested_at_ms: row.last_ingested_at_ms,
-            terminated_at_ms: row.terminated_at_ms,
-        }),
+        run: Some(run_info_row_to_proto(row.info, now_ms)),
         state: state as i32,
         deleted_at_ms: row.deleted_at_ms,
         purge_at_ms,
@@ -1166,17 +1163,8 @@ fn extend_trash_errors(results: &mut Vec<proto::TrashRunResult>, run_ids: &[Stri
     }));
 }
 
-fn restore_metric_discovery_runs(kind: RestoreMutationKind, run_id: &str) -> Vec<String> {
-    matches!(
-        kind,
-        RestoreMutationKind::Restored | RestoreMutationKind::AlreadyActive
-    )
-    .then(|| vec![run_id.to_string()])
-    .unwrap_or_default()
-}
-
 /// The single source of truth for whether a ListTrash request is an identity
-/// lookup (filtered) rather than a page scan. main.rs gates the lifecycle
+/// lookup (filtered) rather than a page scan. lib.rs gates the lifecycle
 /// snapshot barrier on this and `list_trash` selects its query shape from it;
 /// both must agree, or a filtered lookup could bypass the reconciliation fence.
 pub(crate) fn list_trash_is_filtered(req: &proto::ListTrashRequest) -> bool {
@@ -1258,13 +1246,11 @@ struct ChartParams {
     filters: Option<Arc<[std::collections::HashSet<String>]>>,
     step_min: i64,
     step_max: i64,
-    // With smoothing and a zoom range, fetch a margin past both zoom edges so the smoothed curve keeps its unzoomed shape (a fetch clipped at the zoom edge would clip windows there like a data edge); only [step_min, step_max] is emitted. Warmup bounds, not exactness guarantees: the user's widths are in samples and the margins in steps, so a Savitzky–Golay window clips early past a median gap of 8 steps where the floor's is no wider, its zoom's edge slots reading a one-sided window as at a real data edge (logging every 100 steps, window 10's last slot is about half the noise off). EMA needs left history only; 8 time constants decay the truncated mass to e⁻⁸ (the user's capped at 10⁶ steps: τ up to 125,000). A bounded step zoom's margins also cover its floor (`chart_params`); a step range on a timestamp axis (no client sends one smoothed) keeps the user's margins.
-    fetch_min: i64,
-    fetch_max: i64,
     use_time: bool,
     relative: bool,
     is_smoothed: bool,
     algo: Algorithm,
+    /// At most [`chart::MAX_SMOOTHING_WINDOW`]: the wire value is untrusted and can span all u32.
     window_size: u32,
     time_constant: f64,
     poly_order: u32,
@@ -1277,6 +1263,72 @@ struct ChartParams {
 }
 
 impl ChartParams {
+    /// Whether the request bounds the steps it shows.
+    fn zoomed(&self) -> bool {
+        self.step_min != i64::MIN || self.step_max != i64::MAX
+    }
+
+    /// The steps a build reads, given its chart's `floor`; only [step_min, step_max] is emitted. With smoothing, a zoom reads margins past its edges so the smoothed curve keeps its unzoomed shape (a read clipped at the zoom's edge would clip windows there like a data edge): what the user's widths need, or what the floor widens them to if that is more, eight of an EMA's time constants at the zoom's first step (it only grows with x) and Savitzky-Golay's half-width wherever a slot's window reaches farthest.
+    ///
+    /// Beyond the request, the margins depend on the floor alone, and so on the grid's tier: a delta, which keeps the tier, keeps them.
+    ///
+    /// Warmup bounds, not exactness guarantees: a Savitzky-Golay window is in samples and its margin in steps, so it clips early past a median gap of 8 steps where the floor's is no wider, its zoom's edge slots reading a one-sided window as at a real data edge (logging every 100 steps, window 10's last slot is about half the noise off). EMA needs left history only; 8 time constants decay the truncated mass to e⁻⁸ (the user's capped at 10⁶ steps: τ up to 125,000).
+    fn fetch_range(&self, floor: chart::Floor) -> (i64, i64) {
+        let deg = self.poly_order.min(2) as usize;
+        // Only a step axis's floor is in steps.
+        let floored = |r: f64, x: i64| match self.spec.is_step_axis {
+            true => r * floor.at(x as f64),
+            false => 0.0,
+        };
+        let (left, right): (u64, u64) = match self.algo {
+            Algorithm::None => (0, 0),
+            Algorithm::Ema => {
+                let user = ((8.0 * self.time_constant).ceil() as u64).clamp(1, 1_000_000);
+                let floored = (8.0 * floored(chart::EMA_FLOOR_R[deg], self.step_min)).ceil();
+                (user.max(floored as u64), 0)
+            }
+            // Causal like EMA (nothing ahead), but its weights never decay, so a
+            // correct value needs the whole run behind it: a margin of i64's whole span.
+            Algorithm::Triangular => (u64::MAX, 0),
+            Algorithm::SavitzkyGolay => {
+                let user = self.window_size.max(3) as u64 * 4;
+                let h = |x: i64| floored(chart::SAVGOL_FLOOR_R[deg], x);
+                let span = self.step_max as f64 - self.step_min as f64;
+                let left = h(self.step_min).max(h(self.step_max) - span).ceil() as u64;
+                (user.max(left), user.max(h(self.step_max).ceil() as u64))
+            }
+        };
+        // An open end is already i64's limit.
+        (
+            self.step_min.saturating_sub_unsigned(left),
+            self.step_max.saturating_add_unsigned(right),
+        )
+    }
+
+    /// Whether what a build reads depends on its chart's floor, which can widen the margins of an EMA or Savitzky-Golay step zoom ([`Self::fetch_range`]). An unzoomed chart and Triangular read every row before the zoom's end anyway, and target 0 never downsamples.
+    fn floor_widens_margins(&self) -> bool {
+        self.spec.is_step_axis
+            && self.spec.target > 0
+            && self.zoomed()
+            && matches!(self.algo, Algorithm::Ema | Algorithm::SavitzkyGolay)
+    }
+
+    /// The tags of the ref at `request_index` that form series: a tag forms a group when a row in the requested step range passes `keep` (rows in a smoothing margin alone would show nothing, yet could displace a scalar series or pass the tag cap), and [`selected_groups`] picks among them.
+    fn selected_tags<'a>(
+        &self,
+        request_index: usize,
+        rows: &'a SeriesSnapshot,
+        keep: impl Fn(&CachedRow) -> bool,
+    ) -> Vec<TagRows<'a>> {
+        let groups = rows.tags().filter_map(|tag| {
+            tag.between(self.step_min, self.step_max)
+                .flatten()
+                .any(&keep)
+                .then_some((tag.tag(), tag))
+        });
+        selected_groups(groups, self.admits(request_index))
+    }
+
     /// Whether the tag filter of the ref at `request_index` admits `tag`: every tag when it names none.
     fn admits(&self, request_index: usize) -> impl Fn(&str) -> bool + '_ {
         let filter = self.filters.as_ref().map(|filters| &filters[request_index]);
@@ -1285,45 +1337,14 @@ impl ChartParams {
 }
 
 fn chart_params(req: &proto::ChartRequest) -> ChartParams {
-    let step_min = req.step_min.unwrap_or(i64::MIN);
-    let step_max = req.step_max.unwrap_or(i64::MAX);
     let smoothing = req.smoothing.unwrap_or_default();
     let algo = smoothing.algorithm();
-    let is_smoothed = algo != Algorithm::None;
-    // Keep fetch bounds and delta invalidation on the same window the
-    // smoother executes. The wire value is untrusted and can span all u32.
-    let window_size = smoothing.window_size.min(chart::MAX_SMOOTHING_WINDOW);
     let spec = chart::GridSpec {
         target: req.target_resolution as usize,
         is_step_axis: !req.use_timestamp_axis && req.x_series.is_none(),
         log_buckets: req.log_buckets,
         // Step/timestamp log ladders run in log(x+1) so step 0 renders; custom-x keeps plain log(x) (a +1 shift would crush sub-1 domains).
         shift_one: req.log_buckets && req.x_series.is_none(),
-    };
-    // A step chart's floor widens its smoothers past the user's widths, at most to R·w(x) of the widest floor its zoom range allows (`chart::zoom_floor`), which the margins also cover: eight of an EMA's time constants at the zoom's first step (it only grows with x) and Savitzky-Golay's half-width wherever a slot's window reaches farthest. A range open at one end (which the frontend never sends smoothed) bounds no floor: it keeps the user's margins rather than fetch every sample.
-    let deg = smoothing.poly_order.min(2) as usize;
-    let bounded = req.step_min.is_some() && req.step_max.is_some();
-    let floor = (spec.is_step_axis && is_smoothed && bounded)
-        .then(|| chart::zoom_floor(step_min as f64, step_max as f64, spec));
-    let floored = |r: f64, x: i64| floor.map_or(0.0, |floor| r * floor.at(x as f64));
-    let (margin_l, margin_r): (u64, u64) = match algo {
-        Algorithm::None => (0, 0),
-        Algorithm::Ema => (
-            ((8.0 * smoothing.time_constant).ceil() as u64)
-                .clamp(1, 1_000_000)
-                .max((8.0 * floored(chart::EMA_FLOOR_R[deg], step_min)).ceil() as u64),
-            0,
-        ),
-        // Causal like EMA (nothing ahead), but its weights never decay, so a
-        // correct value needs the whole run behind it: a margin of i64's whole span.
-        Algorithm::Triangular => (u64::MAX, 0),
-        _ => {
-            let w = window_size.max(3) as u64 * 4;
-            let h = |x: i64| floored(chart::SAVGOL_FLOOR_R[deg], x);
-            let span = step_max as f64 - step_min as f64;
-            let left = h(step_min).max(h(step_max) - span).ceil() as u64;
-            (w.max(left), w.max(h(step_max).ceil() as u64))
-        }
     };
     ChartParams {
         filters: req.y_series.iter().any(|s| !s.tags.is_empty()).then(|| {
@@ -1332,16 +1353,13 @@ fn chart_params(req: &proto::ChartRequest) -> ChartParams {
                 .map(|s| s.tags.iter().cloned().collect())
                 .collect()
         }),
-        step_min,
-        step_max,
-        // An unsmoothed chart's margins are 0, and an open end is already i64's limit.
-        fetch_min: step_min.saturating_sub_unsigned(margin_l),
-        fetch_max: step_max.saturating_add_unsigned(margin_r),
+        step_min: req.step_min.unwrap_or(i64::MIN),
+        step_max: req.step_max.unwrap_or(i64::MAX),
         use_time: req.use_timestamp_axis,
         relative: req.use_timestamp_axis && req.relative_time,
-        is_smoothed,
+        is_smoothed: algo != Algorithm::None,
         algo,
-        window_size,
+        window_size: smoothing.window_size.min(chart::MAX_SMOOTHING_WINDOW),
         time_constant: smoothing.time_constant,
         poly_order: smoothing.poly_order,
         exact_smoothing_state: req.x_series.is_none()
@@ -1394,9 +1412,9 @@ struct PreparedSeries {
     xnan_held: bool,
     /// Per-sample [`chart::AGE_OLD`]/ANCHOR/NEW relative to verified cutoffs (all NEW when none apply), parallel to `xs`; empty on custom x, which has none.
     age: Vec<u8>,
-    /// Whether a delta may CONTINUE this series (name the held one it extends) rather than ship it complete: some in-range plottable sample is verified-held, or no plottable sample is in range and some fetched row (smoothing warmup, unplottable x) is. The second case keeps such all-gap series from failing the held-count gate; their only possible change is a column-0 kind-4 marker appearing, which the planner answers in full. A series whose in-range plottable samples are ALL new ships complete even when held rows exist: its held columns were empty, and the held-count gate answers full for that one poll. The echoed held-series count still guards pairing after refs or tag groups change.
+    /// Whether a delta may CONTINUE this series (name the held one it extends) rather than ship it complete: some plottable sample is verified-held, or none is plottable and an unplottable one is held. A series whose plottable samples are ALL new ships complete even when unplottable ones are held: its held columns were empty, and the held-count gate answers full for that one poll. The echoed held-series count still guards pairing after refs or tag groups change.
     continues: bool,
-    /// The exact output-determining whole-series smoothing plan used for this response. `NoState` is explicit so margin-only series preserve positional alignment without computing or gating on discarded samples.
+    /// The exact output-determining whole-series smoothing plan used for this response. `NoState` is explicit so a series with nothing to smooth keeps its place in the list.
     smoothing_plan: chart::SmoothingPlan,
     /// A derived median plan's counts, which held state keeps ([`chart::MedianGaps`]); empty otherwise and under the audit's held plans, whose build is never captured.
     median_gaps: chart::MedianGaps,
@@ -1439,7 +1457,7 @@ impl SlotInputs {
         (steps, keys): (&[i64], &[i64]),
         p: &ChartParams,
     ) -> Self {
-        let run = if p.use_time && (p.step_min != i64::MIN || p.step_max != i64::MAX) {
+        let run = if p.use_time && p.zoomed() {
             0..0
         } else {
             emitted_range(x.len(), |i| steps[i], |i| keys[i], p)
@@ -1484,7 +1502,7 @@ struct Preparation {
     largest: usize,
 }
 
-/// Whether the client holds exactly the continuing series, whose plans `continuing_plans` lists. Verified lineages and shared-ref order prove that continuing groups were held; the client's echoed series count still detects removed refs/tag groups and held groups that no longer continue, such as a margin-only group gaining in-range samples, and positional splicing requires that every held series is paired. With exact smoothing state, their plans must also equal the ones stamped on the response the client holds (new complete series do not participate); missing state safely forces one full answer, which seeds plans for subsequent deltas.
+/// Whether the client holds exactly the continuing series, whose plans `continuing_plans` lists. Verified lineages and shared-ref order prove that continuing groups were held; the client's echoed series count still detects removed refs/tag groups and held groups that no longer continue, and positional splicing requires that every held series is paired. With exact smoothing state, their plans must also equal the ones stamped on the response the client holds (new complete series do not participate); missing state safely forces one full answer, which seeds plans for subsequent deltas.
 fn continuing_series_match(
     req: &proto::ChartRequest,
     p: &ChartParams,
@@ -1533,154 +1551,149 @@ fn prepare(
     held_plans: Option<&[(SeriesIdentity, chart::SmoothingPlan)]>,
 ) -> Result<Preparation, Status> {
     let old_only = held_plans.is_some();
-    // (step, x_key, value, age) — x_key is the plot key (the step, or
-    // timestamp_ms in time mode). The step rides along so range trims and
-    // x-metric lookups always work in step space, whatever the chart plots.
-    type RawPoint = (i64, i64, f64, u8);
-    struct RawSeries {
+    let age = move |cutoff: Option<i64>, row: &CachedRow| match cutoff {
+        Some(w) if row.inserted_ms <= w => chart::AGE_OLD,
+        _ => chart::AGE_NEW,
+    };
+    let kept = move |age: u8| !(old_only && age == chart::AGE_NEW);
+    /// One series to form.
+    struct Group<'a> {
         identity: SeriesIdentity,
         label: String,
-        run_id: String,
-        points: Vec<RawPoint>,
+        run_id: &'a str,
+        tag: TagRows<'a>,
+        /// The ref's verified held cutoff.
+        cutoff: Option<i64>,
     }
-    let mut raw_series: Vec<RawSeries> = Vec::new();
+    let mut groups: Vec<Group<'_>> = Vec::new();
     for (request_index, (s, rows)) in req.y_series.iter().zip(all_rows).enumerate() {
-        let wm = held_rows.and_then(|held| held.cutoff(request_index));
-        let (fetch_min, fetch_max, use_time) = (p.fetch_min, p.fetch_max, p.use_time);
-        let age = move |row: &crate::series_cache::CachedRow| match wm {
-            Some(w) if row.inserted_ms <= w => chart::AGE_OLD,
-            _ => chart::AGE_NEW,
-        };
-        // Rows are the FULL series from the cache, in tag order, so the scalar group ('') is first if present. A tag forms a group when it keeps a row: one in the fetch range, and under old_only a verified held one. Only the chosen groups are collected: a build allocates the rows it keeps, what stage 2 charges ([`ChartPlan::prepared_rows`]), never those of a group it drops.
-        let formed: Vec<_> = rows
-            .tags()
-            .filter(|tag| {
-                tag.between(fetch_min, fetch_max)
-                    .flatten()
-                    .any(|row| !(old_only && age(row) == chart::AGE_NEW))
-            })
-            .collect();
-        let (picked, tagged) =
-            selected_groups(formed.iter().map(|tag| tag.tag()), p.admits(request_index));
-        let mut groups = picked.iter().map(move |&i| {
-            let tag = &formed[i];
-            // Sized at the tag's rows in range (those it keeps, or under old_only at most those), so the build holds no growth slack.
-            let mut points: Vec<RawPoint> =
-                Vec::with_capacity(tag.rows_between(fetch_min, fetch_max));
-            // Extended chunk by chunk: this visits every row a build prepares, and a per-row `for` over these slices measured about 5% slower in full-range builds.
-            for rows in tag.between(fetch_min, fetch_max) {
-                points.extend(rows.iter().filter_map(|row| {
-                    let age = age(row);
-                    let xk = if use_time { row.timestamp_ms } else { row.step };
-                    let kept = !(old_only && age == chart::AGE_NEW);
-                    kept.then_some((row.step, xk, row.value as f64, age))
-                }));
-            }
-            (tag.tag().to_owned(), points)
-        });
-        if tagged {
-            if picked.len() > MAX_TAG_GROUPS {
-                return Err(Status::invalid_argument(format!(
-                    "Tagged metric '{}' has {} tags, max {MAX_TAG_GROUPS} per chart",
-                    s.metric_name,
-                    picked.len()
-                )));
-            }
-            for (tag, points) in groups {
-                let label = if p.all_same_run && p.all_same_metric {
-                    tag.clone()
-                } else if p.all_same_metric {
-                    format!("{}/{}", s.run_id, tag)
-                } else if p.all_same_run {
-                    format!("{}_{}", s.metric_name, tag)
-                } else {
-                    format!("{}/{}_{}", s.run_id, s.metric_name, tag)
-                };
-                raw_series.push(RawSeries {
-                    identity: SeriesIdentity { request_index, tag },
-                    label,
-                    run_id: s.run_id.clone(),
-                    points,
-                });
-            }
-        } else if let Some((tag, points)) = groups.next() {
-            // Scalar metric (tag = '')
-            let label = if p.all_same_metric {
-                s.run_id.clone()
-            } else if p.all_same_run {
-                s.metric_name.clone()
-            } else {
-                format!("{}/{}", s.run_id, s.metric_name)
+        let cutoff = held_rows.and_then(|held| held.cutoff(request_index));
+        // Rows are the FULL series from the cache; under old_only, only verified held ones count.
+        let picked = p.selected_tags(request_index, rows, |row| kept(age(cutoff, row)));
+        if picked.len() > MAX_TAG_GROUPS {
+            return Err(Status::invalid_argument(format!(
+                "Tagged metric '{}' has {} tags, max {MAX_TAG_GROUPS} per chart",
+                s.metric_name,
+                picked.len()
+            )));
+        }
+        for tag in picked {
+            let name = tag.tag();
+            let tagged = !name.is_empty();
+            let label = match (tagged, p.all_same_run, p.all_same_metric) {
+                (true, true, true) => name.to_owned(),
+                (true, false, true) => format!("{}/{}", s.run_id, name),
+                (true, true, false) => format!("{}_{}", s.metric_name, name),
+                (true, false, false) => format!("{}/{}_{}", s.run_id, s.metric_name, name),
+                (false, _, true) => s.run_id.clone(),
+                (false, true, false) => s.metric_name.clone(),
+                (false, false, false) => format!("{}/{}", s.run_id, s.metric_name),
             };
-            raw_series.push(RawSeries {
-                identity: SeriesIdentity { request_index, tag },
+            groups.push(Group {
+                identity: SeriesIdentity {
+                    request_index,
+                    tag: name.to_owned(),
+                },
                 label,
-                run_id: s.run_id.clone(),
-                points,
+                run_id: &s.run_id,
+                tag,
+                cutoff,
             });
         }
     }
-
-    let rows = raw_series.iter().map(|rs| rs.points.len()).sum();
-    let largest = raw_series
-        .iter()
-        .map(|rs| rs.points.len())
-        .max()
-        .unwrap_or(0);
     // `held_series` is untrusted client bytes. Prove the held plans' whole pairing before smoothing: an extra old-only group could otherwise shift the plans onto the wrong series and overrun the plan slice, a 500.
     if held_plans.is_some_and(|plans| {
-        !raw_series
+        !groups
             .iter()
-            .map(|rs| &rs.identity)
+            .map(|group| &group.identity)
             .eq(plans.iter().map(|(identity, _)| identity))
     }) {
         return Ok(Preparation {
             series: Vec::new(),
             axis: chart::AxisDecision::Empty,
             audit_plans_aligned: false,
-            rows,
-            largest,
+            rows: 0,
+            largest: 0,
         });
     }
 
-    // Time mode plots client-set timestamps, which nothing guarantees
-    // monotone (clock steps, multi-host runs). Sort each series by its
-    // plot key so every downstream ascending-x assumption — smoothing
-    // windows, resampling scans, the response's sorted-x invariant —
-    // holds. Nearly sorted in practice, so the adaptive sort is ~O(n).
-    if p.use_time {
-        for rs in &mut raw_series {
-            rs.points.sort_by_key(|pt| pt.1);
+    // Margins that follow the chart's floor are read once its axis is decided, from the steps it emits.
+    let axis = p.floor_widens_margins().then(|| {
+        let from = if p.spec.log_buckets {
+            p.step_min.max(0)
+        } else {
+            p.step_min
+        };
+        let emitted: Vec<Vec<f64>> = groups
+            .iter()
+            .map(|group| {
+                let rows = group.tag.between(from, p.step_max).flatten();
+                rows.filter(|row| kept(age(group.cutoff, row)))
+                    .map(|row| row.step as f64)
+                    .collect()
+            })
+            .collect();
+        let emitted: Vec<&[f64]> = emitted.iter().map(Vec::as_slice).collect();
+        chart::AxisDecision::of(&emitted, p.spec)
+    });
+    let floor = axis.as_ref().map(chart::AxisDecision::floor);
+    let (fetch_min, fetch_max) = p.fetch_range(floor.unwrap_or_default());
+
+    // (step, x_key, value, age) — x_key is the plot key (the step, or
+    // timestamp_ms in time mode). The step rides along so range trims and
+    // x-metric lookups always work in step space, whatever the chart plots.
+    type RawPoint = (i64, i64, f64, u8);
+    let use_time = p.use_time;
+    let collect = move |group: &Group<'_>| {
+        // Sized at the tag's rows in range (those it keeps, or under old_only at most those), so the build holds no growth slack.
+        let mut points: Vec<RawPoint> =
+            Vec::with_capacity(group.tag.rows_between(fetch_min, fetch_max));
+        // Extended chunk by chunk: this visits every row a build prepares, and a per-row `for` over these slices measured about 5% slower in full-range builds.
+        for rows in group.tag.between(fetch_min, fetch_max) {
+            points.extend(rows.iter().filter_map(|row| {
+                let age = age(group.cutoff, row);
+                let xk = if use_time { row.timestamp_ms } else { row.step };
+                kept(age).then_some((row.step, xk, row.value as f64, age))
+            }));
         }
-    }
-    // For relative time mode: offset each series so it starts from 0
-    // (first == min thanks to the sort above).
-    if p.relative {
-        for rs in &mut raw_series {
-            if let Some(&(_, min_x, ..)) = rs.points.first() {
-                for pt in &mut rs.points {
-                    pt.1 -= min_x;
-                }
+        // Time mode plots client-set timestamps, which nothing guarantees
+        // monotone (clock steps, multi-host runs). Sort each series by its
+        // plot key so every downstream ascending-x assumption — smoothing
+        // windows, resampling scans, the response's sorted-x invariant —
+        // holds. Nearly sorted in practice, so the adaptive sort is ~O(n).
+        if use_time {
+            points.sort_by_key(|pt| pt.1);
+        }
+        // For relative time mode: offset each series so it starts from 0
+        // (first == min thanks to the sort above).
+        if p.relative {
+            let min_x = points.first().map_or(0, |pt| pt.1);
+            for pt in &mut points {
+                pt.1 -= min_x;
             }
         }
-    }
+        points
+    };
+    let points: Vec<Vec<RawPoint>> = groups.iter().map(collect).collect();
 
-    let mut prepared: Vec<PreparedSeries> = Vec::with_capacity(raw_series.len());
-    for (series_index, rs) in raw_series.into_iter().enumerate() {
-        let steps_v: Vec<i64> = rs.points.iter().map(|&(s, ..)| s).collect();
-        let xkeys_v: Vec<i64> = rs.points.iter().map(|&(_, x, ..)| x).collect();
-        let raw_v: Vec<f64> = rs.points.iter().map(|&(_, _, v, ..)| v).collect();
+    let rows = points.iter().map(Vec::len).sum();
+    let largest = points.iter().map(Vec::len).max().unwrap_or(0);
+    let mut prepared: Vec<PreparedSeries> = Vec::with_capacity(groups.len());
+    for (series_index, (group, points)) in groups.into_iter().zip(points).enumerate() {
+        let steps_v: Vec<i64> = points.iter().map(|&(s, ..)| s).collect();
+        let xkeys_v: Vec<i64> = points.iter().map(|&(_, x, ..)| x).collect();
+        let raw_v: Vec<f64> = points.iter().map(|&(_, _, v, ..)| v).collect();
         // Custom x has no verified history, so no ages.
         let age_v: Vec<u8> = match x_maps {
             Some(_) => Vec::new(),
-            None => rs.points.iter().map(|&(_, _, _, a)| a).collect(),
+            None => points.iter().map(|&(_, _, _, a)| a).collect(),
         };
         // Nothing reads the points again: free them before this series' working copies are built.
-        drop(rs.points);
-        // Trim the smoothing warmup back to the requested STEP range whatever the plot key is. The precheck exactly matches the later axis filter, so a margin-only/unplottable series can skip plan derivation and smoothing entirely.
+        drop(points);
+        // Trim the smoothing warmup back to the requested STEP range whatever the plot key is. The precheck exactly matches the later axis filter, so an unplottable series can skip plan derivation and smoothing entirely.
         let in_range = |i: usize| steps_v[i] >= p.step_min && steps_v[i] <= p.step_max;
         // Resolve this run's custom-x map once for both the output precheck and emission. A non-finite x never plots, nor on a log axis a nonpositive one: such an x becomes a kind-4 marker (docs/log-scale-buckets.md).
-        let x_map = x_maps.map(|maps| maps.get(&rs.run_id));
+        let x_map = x_maps.map(|maps| maps.get(group.run_id));
         let plottable = |x: f64| x.is_finite() && !(p.spec.log_buckets && x <= 0.0);
         let is_output_position = |i: usize| match x_map {
             Some(xm) => {
@@ -1838,12 +1851,11 @@ fn prepare(
                 }
             }
         }
-        let held = |ages: &[u8]| ages.iter().any(|&k| k != chart::AGE_NEW);
-        let continues = held(&age) || (xs.is_empty() && held(&age_v));
+        let continues = age.iter().any(|&k| k != chart::AGE_NEW) || (xs.is_empty() && xnan_held);
         prepared.push(PreparedSeries {
-            identity: rs.identity,
-            label: rs.label,
-            run_id: rs.run_id,
+            identity: group.identity,
+            label: group.label,
+            run_id: group.run_id.to_owned(),
             xs,
             plot,
             raw,
@@ -1859,8 +1871,10 @@ fn prepare(
         });
     }
     // The axis every series' emitted x decide, which `respond` builds on; step and time charts' slot smoothers widen to its floor ([`chart::Floor`]).
-    let xs: Vec<&[f64]> = prepared.iter().map(|ps| ps.xs.as_slice()).collect();
-    let axis = chart::AxisDecision::of(&xs, p.spec);
+    let axis = axis.unwrap_or_else(|| {
+        let xs: Vec<&[f64]> = prepared.iter().map(|ps| ps.xs.as_slice()).collect();
+        chart::AxisDecision::of(&xs, p.spec)
+    });
     let floor = axis.floor();
     for slot in prepared.iter_mut().filter_map(|ps| ps.slot.as_mut()) {
         slot.smoother = slot.smoother.floored(floor);
@@ -1927,37 +1941,6 @@ fn respond(
         .map(|evaluator| evaluator.map_or_else(Vec::new, chart::SlotEvaluator::finish))
         .collect();
     (chart, axis, checkpoints)
-}
-
-/// Relative-time offsets require an untrimmed request and timestamps monotone across the held boundary.
-/// Verified lineages preserve a held step prefix within each tag, including after eviction recovery; non-relative charts need no additional row scan.
-fn relative_offsets_stable(
-    req: &proto::ChartRequest,
-    p: &ChartParams,
-    all_rows: &[Arc<SeriesSnapshot>],
-    held_rows: &VerifiedLineages,
-) -> bool {
-    if req.step_min.is_some() || req.step_max.is_some() {
-        return false;
-    }
-    for (index, rows) in all_rows.iter().enumerate() {
-        let Some(wm) = held_rows.cutoff(index) else {
-            continue; // not held: the whole series ships complete
-        };
-        for tag in rows.tags() {
-            let mut old_max_ts = i64::MIN;
-            for row in tag.between(p.fetch_min, p.fetch_max).flatten() {
-                if row.inserted_ms > wm {
-                    if row.timestamp_ms < old_max_ts {
-                        return false;
-                    }
-                } else {
-                    old_max_ts = old_max_ts.max(row.timestamp_ms);
-                }
-            }
-        }
-    }
-    true
 }
 
 /// The audit oracle's verdict: the first `from_col` columns of the reconstructed held model must be bit-identical to the new one — the axis, the chart-level bucket extents, and every continuing series (paired in order, see to_delta).
@@ -2060,15 +2043,12 @@ fn plan_delta_from_col(
     axis: &chart::incremental::HeldAxis,
 ) -> usize {
     for ps in prepared.iter_mut() {
-        // A kind-4 marker's appearance (the held rows had no unplottable sample) is the one change no numeric column shows. A run with no plottable x has its marker on column 0, so no prefix survives. Otherwise the marker sits on its anchor sample's slot, the run's first plottable x, and moves only with that sample's cell: dirty the anchor.
+        // A kind-4 marker's appearance (the held rows had no unplottable sample) is the one change no numeric column shows. The marker sits on its anchor sample's slot, the run's first plottable x, and moves only with that sample's cell: dirty the anchor.
         if ps.xnan_count == 0 || ps.xnan_held {
             continue;
         }
-        if ps.xs.is_empty() {
-            if ps.continues {
-                return 0;
-            }
-        } else if ps.age[0] == chart::AGE_OLD {
+        // A run with no plottable x here (its marker on column 0) held nothing: it ships complete.
+        if ps.age.first() == Some(&chart::AGE_OLD) {
             // On standard axes every unplottable sample is carried to the first plottable x.
             debug_assert_eq!(ps.xnan_xs.as_slice(), &ps.xs[..1]);
             ps.age[0] = chart::AGE_ANCHOR;
@@ -2213,9 +2193,16 @@ fn build_chart(
         // No plottable point anywhere: series ship their unplottable counts over an empty axis, so the panel can say why it has nothing to draw, and nothing is stamped to continue from.
         emit_full(&full)
     } else {
+        // A relative axis offsets each series by its first timestamp, which stays while the series' first sample in time is a held one (a zoom trims by step, so its first column says nothing of it).
+        let offsets_stable = || {
+            !p.zoomed()
+                && prepared
+                    .iter()
+                    .all(|ps| !ps.continues || ps.age.first() != Some(&chart::AGE_NEW))
+        };
         // Appends can change a global smoothing plan even with verified held inputs; the audit reuses the exact matched plan.
-        let deltable = held_rows
-            .is_some_and(|f| !p.relative || relative_offsets_stable(req, p, snapshots, f))
+        let deltable = held_rows.is_some()
+            && (!p.relative || offsets_stable())
             && continuing_series_match(
                 req,
                 p,
@@ -2353,16 +2340,17 @@ fn settle_memo(
     }
 }
 
-/// Registry row (name, type-string) → wire MetricInfo. One string→enum
-/// mapping shared by the per-run and run-set discovery paths.
-fn metric_info_from_row((metric_name, metric_type): (String, String)) -> proto::MetricInfo {
+/// Registry row → wire MetricInfo.
+fn metric_info_from_row((metric_name, kind): (String, MetricKind)) -> proto::MetricInfo {
+    use proto::metric_info::MetricType;
+    let metric_type = match kind {
+        MetricKind::Cdn => MetricType::Cdn,
+        MetricKind::Numeric => MetricType::Numeric,
+        MetricKind::TextStream => MetricType::TextStream,
+    };
     proto::MetricInfo {
         metric_name,
-        metric_type: match metric_type.as_str() {
-            "NUMERIC" => proto::metric_info::MetricType::Numeric as i32,
-            "TEXT_STREAM" => proto::metric_info::MetricType::TextStream as i32,
-            _ => proto::metric_info::MetricType::Cdn as i32,
-        },
+        metric_type: metric_type as i32,
     }
 }
 
@@ -2460,17 +2448,12 @@ impl StatusWatch {
         let mut cur = std::collections::HashMap::with_capacity(timed_rows.rows.len());
         let mut changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for row in timed_rows.rows {
-            let status = compute_status(
-                timed_rows.server_now_ms,
-                row.created_at_ms,
-                row.last_main_metric_at_ms,
-                row.last_system_metric_at_ms,
-                row.exit_code,
-            );
-            if self.prev.get(&(row.project_id.clone(), row.run_id.clone())) != Some(&status) {
-                changed.insert(row.project_id.clone());
+            let status = compute_status(&row, timed_rows.server_now_ms);
+            let run = (row.project_id, row.run_id);
+            if self.prev.get(&run) != Some(&status) {
+                changed.insert(run.0.clone());
             }
-            cur.insert((row.project_id, row.run_id), status);
+            cur.insert(run, status);
         }
         let mut announced = Vec::new();
         // A clean first scan seeds silently; one after a failed scan heals. Dropping runs that left the window loses nothing on a healthy tick: they transitioned to their pinned state while still inside it (the 1-minute margin covers a missed tick).
@@ -2520,14 +2503,8 @@ mod status_watch_tests {
             .map(|&(project_id, run_id)| RunInfoRow {
                 project_id: project_id.into(),
                 run_id: run_id.into(),
-                run_name: String::new(),
-                ordinal: 1,
-                created_at_ms: 0,
                 last_main_metric_at_ms: Some(0),
-                last_system_metric_at_ms: None,
-                last_ingested_at_ms: None,
-                terminated_at_ms: None,
-                exit_code: None,
+                ..Default::default()
             })
             .collect();
         Ok(TimedRunRows {
@@ -2924,8 +2901,10 @@ mod frontier_delta_tests {
         let params = chart_params(&request);
         assert_eq!(params.window_size, chart::MAX_SMOOTHING_WINDOW);
         let margin = i64::from(chart::MAX_SMOOTHING_WINDOW) * 4;
-        assert_eq!(params.fetch_min, 100_000 - margin);
-        assert_eq!(params.fetch_max, 200_000 + margin);
+        assert_eq!(
+            params.fetch_range(chart::Floor::default()),
+            (100_000 - margin, 200_000 + margin)
+        );
     }
 
     /// `request` continued from `held`, as the client polls it next.
@@ -3437,9 +3416,10 @@ mod frontier_delta_tests {
             r.step_max = Some(half + half / 2);
             r.smoothing = smoothing(algorithm, 9, 4.0, 1);
             let p = chart_params(&r);
+            let (lo, hi) = p.fetch_range(chart::Floor::default());
             let mut fetched: Vec<_> = rows
                 .iter()
-                .filter(|row| (p.fetch_min..=p.fetch_max).contains(&row.step))
+                .filter(|row| (lo..=hi).contains(&row.step))
                 .collect();
             fetched.sort_by_key(|row| row.timestamp_ms);
             let xs: Vec<f64> = fetched.iter().map(|row| row.timestamp_ms as f64).collect();
@@ -3673,32 +3653,10 @@ mod frontier_delta_tests {
         }
     }
 
-    /// Target 0 never downsamples, so its zoom keeps the user's margins: no floor's (a log ladder at target 0 would have one bucket per octave).
-    #[test]
-    fn an_unlimited_zoom_has_no_floor_margin() {
-        let mut r = req(&["a"], 0);
-        r.step_min = Some(40_000);
-        r.step_max = Some(80_000);
-        r.log_buckets = true;
-        r.smoothing = smoothing(Algorithm::Ema, 0, 5.0, 2);
-        assert_eq!(chart_params(&r).fetch_min, 40_000 - 40);
-    }
-
-    /// A range open at one end (no client sends one smoothed) bounds no floor: its zoom keeps the user's margins, four windows of steps.
-    #[test]
-    fn an_open_ended_zoom_keeps_the_users_margins() {
-        let mut r = req(&["a"], 500);
-        r.step_min = Some(40_000);
-        r.smoothing = smoothing(Algorithm::SavitzkyGolay, 10, 1.0, 2);
-        assert_eq!(chart_params(&r).fetch_min, 40_000 - 40);
-    }
-    /// A zoom's fetch margins cover the floor its smoothers widen to, past the user's widths (window 10, time constant 5): every slot is the floored smoother over all samples, Savitzky-Golay's bit for bit and EMA's within its e⁻⁸ warmup, on a linear grid and the log ladder. At 4 pixels over 7 octaves the ladder has one bucket per octave, whose half-width outgrows x: the last slot's window reaches farthest back, into negative steps.
+    /// A zoom's fetch margins cover the floor its smoothers widen to, past the user's widths (window 10, time constant 5): every slot is the floored smoother over all samples, Savitzky-Golay's bit for bit and EMA's within its e⁻⁸ warmup, on a linear grid and the log ladder. At 4 pixels over 7 octaves the ladder has one bucket per octave, whose half-width outgrows x: the last slot's window reaches farthest back, into negative steps. The same holds for a zoom following the newest data (no `step_max`, data ending at the edge).
     #[test]
     fn zoom_margins_cover_the_floor() {
         let noise = |s: i64| (((s * 7919) % 1009) as f32 / 1009.0 - 0.5) * 2.0;
-        let all: Vec<(i64, f32)> = (-40_000..=120_000).map(|s| (s, noise(s))).collect();
-        let xs: Vec<f64> = all.iter().map(|&(s, _)| s as f64).collect();
-        let ys: Vec<f64> = all.iter().map(|&(_, v)| f64::from(v)).collect();
         for (algorithm, window, tc, order, (lo, hi), target) in [
             (Algorithm::SavitzkyGolay, 10, 1.0, 0, (40_000, 80_000), 500),
             (Algorithm::SavitzkyGolay, 10, 1.0, 1, (40_000, 80_000), 500),
@@ -3710,14 +3668,19 @@ mod frontier_delta_tests {
             (Algorithm::Ema, 0, 5.0, 2, (40_000, 80_000), 500),
             (Algorithm::Ema, 0, 5.0, 2, (512, 65_536), 4),
         ] {
-            for log in [false, true] {
+            for (log, follows) in [(false, false), (true, false), (false, true), (true, true)] {
+                let end = if follows { hi } else { 120_000 };
+                let all: Vec<(i64, f32)> = (-40_000..=end).map(|s| (s, noise(s))).collect();
+                let xs: Vec<f64> = all.iter().map(|&(s, _)| s as f64).collect();
+                let ys: Vec<f64> = all.iter().map(|&(_, v)| f64::from(v)).collect();
                 // A log axis plots no negative step.
                 let from = if log { lo.max(0) } else { lo };
                 let emitted: Vec<f64> = (from..=hi).map(|s| s as f64).collect();
-                let at = format!("{algorithm:?} order {order} {lo}..{hi} log={log}");
+                let at =
+                    format!("{algorithm:?} order {order} {lo}..{hi} log={log} follows={follows}");
                 let mut r = req(&["a"], target);
                 r.step_min = Some(lo);
-                r.step_max = Some(hi);
+                r.step_max = (!follows).then_some(hi);
                 r.log_buckets = log;
                 r.smoothing = smoothing(algorithm, window, tc, order);
                 let model = inflate_full(&build(&r, &[rows_at(&all)]));
@@ -4042,13 +4005,11 @@ mod frontier_delta_tests {
         r.step_min = Some(5_000);
         r.step_max = Some(6_000);
         r.smoothing = smoothing(Algorithm::Triangular, 0, 0.0, 1);
-        let p = chart_params(&r);
         assert_eq!(
-            p.fetch_min,
-            i64::MIN,
-            "must reach back to the first step, not a warmup margin before step_min"
+            chart_params(&r).fetch_range(chart::Floor::default()),
+            (i64::MIN, 6_000),
+            "back to the first step, not a warmup margin before step_min, and causal: no look-ahead past step_max"
         );
-        assert_eq!(p.fetch_max, 6_000, "causal: no look-ahead past step_max");
     }
 
     #[test]
@@ -4329,69 +4290,36 @@ mod frontier_delta_tests {
         ));
     }
 
+    /// Rows in a zoom's smoothing margin alone form no series, as in the unsmoothed zoom (steps 1010.., zoom [0, 1000], Savitzky-Golay window 20, which reads to 1080): a run parked past the zoom's edge costs the others no delta, tagged rows there hide no scalar series, and any number of tags pass the cap.
     #[test]
-    fn margin_only_series_keeps_the_delta_as_all_nan() {
-        // Run b's samples sit ONLY in the smoothing fetch margin of the zoomed range (steps 1010.., zoom [0, 1000], Savitzky–Golay window 20 → fetch to 1080): it ships as an all-NaN series the client holds and counts in held_series, while the range trim leaves it no in-range sample. Verified pre-trim membership (PreparedSeries::continues) continues it; without that, the held-count gate answered full on EVERY poll for as long as the shape persisted — and with ascending steps a run parked past the zoom edge persists indefinitely.
-        let zoomed = |runs: &[&str]| {
-            let mut q = savgol_req(runs, 300);
-            q.step_min = Some(0);
-            q.step_max = Some(1000);
-            q
-        };
-        // The held margin is uniform, then appended rows make its cadence irregular. Because no point renders, neither shape may derive or gate on a smoothing plan.
-        let b = |n: i64| {
-            rows_shaped(
-                n,
-                |i| {
-                    if i < 40 {
-                        1010 + i
-                    } else {
-                        1050 + 2 * (i - 40)
-                    }
-                },
-                |i| 1_000_000 + i,
-            )
-        };
-        let r = zoomed(&["a", "b"]);
-        let held = build(&r, &[rows(900, 3), b(40)]);
-        assert_eq!(
-            held.series.len(),
-            2,
-            "the margin-only run ships all-NaN and the client holds it"
-        );
-        assert!(
-            held.series[1].values.is_empty(),
-            "an all-gap series carries no value entries on the wire"
-        );
-        assert!(inflate_full(&held).series[1]
-            .values
-            .iter()
-            .all(|v| v.is_nan()));
-        assert_eq!(
-            held.frontiers.get(&smoothing_state_key(0)),
-            Some(&(1.0f64.to_bits() as i64))
-        );
-        assert_eq!(held.frontiers.get(&smoothing_state_key(1)), Some(&0));
-
-        let grown = [rows(950, 3), b(60)];
-        let r2 = continuation(&r, &held);
-        let out = counted((1, 0), || build(&r2, &grown));
-        assert!(out.delta, "a margin-only series must not cost the delta");
-        assert_eq!(out.splice_from_cached, vec![0, 1]);
+    fn rows_in_a_margin_alone_form_no_series() {
+        let mut r = savgol_req(&["a", "b"], 300);
+        r.step_min = Some(0);
+        r.step_max = Some(1000);
+        let past = |n: i64| rows_shaped(n, |i| 1010 + i, |i| 1_000_000 + i);
+        let held = build(&r, &[rows(900, 3), past(40)]);
+        assert_eq!(held.series.len(), 1);
+        let grown = [rows(950, 3), past(60)];
+        let out = counted((1, 0), || build(&continuation(&r, &held), &grown));
+        assert!(out.delta);
+        assert_eq!(out.splice_from_cached, vec![0]);
         assert!(eq(
             &splice(&inflate_full(&held), &out),
             &inflate_full(&build(&r, &grown))
         ));
 
-        // A margin-only run the held response never saw (no echoed frontier, nothing provably held) ships COMPLETE — all-NaN over the full axis — inside a normal delta.
-        let held_a = build(&zoomed(&["a"]), &[rows(900, 3)]);
-        let r3 = continuation(&r, &held_a);
-        let out = build(&r3, &[rows(900, 3), b(40)]);
-        assert!(out.delta);
-        assert_eq!(out.splice_from_cached, vec![0, -1]);
+        let mut r = savgol_req(&["a"], 300);
+        r.step_min = Some(0);
+        r.step_max = Some(1000);
+        let scalar = rows(900, 3);
+        let mut tagged = scalar.as_ref().clone();
+        tagged.extend((0..=MAX_TAG_GROUPS as i64).map(|t| VersionedRawPoint {
+            tag: format!("t{t:02}"),
+            ..scalar_row(1010, 5.0)
+        }));
         assert!(eq(
-            &splice(&inflate_full(&held_a), &out),
-            &inflate_full(&build(&r, &[rows(900, 3), b(40)]))
+            &inflate_full(&build(&r, &[Arc::new(tagged)])),
+            &inflate_full(&build(&r, &[scalar]))
         ));
     }
 
@@ -4591,7 +4519,7 @@ mod frontier_delta_tests {
     /// A forged/corrupt cache state — one that UNDERCOUNTS held_series so it slips past the count gate while the old-only audit reconstruction still contains the extra group — must answer in full, never smooth a series under another's plan, 500 (a plan-slice overrun) or fail the audit, for every smoother (a step axis's causal ones have no plan words to forge, only the count). The audit keys plans by request/tag identity and gates to full on any mismatch, because `held_series` is client-controlled and its count alone cannot prove old-only and continuing groups align.
     #[test]
     fn forged_smoothing_state_answers_full_not_panic() {
-        // A: dense across the zoom (continuing). B: OLD rows only in the warmup margin, NEW rows in-range (provably-held yet NON-continuing). M: margin-only (continuing, NoState).
+        // On a log axis, whose negative steps have no place. A: dense across the zoom (continuing). B: its OLD rows unplottable, its NEW ones not (provably-held yet NON-continuing). M: unplottable rows only (continuing, NoState).
         let at = |steps: &[i64]| -> Arc<Vec<VersionedRawPoint>> {
             Arc::new(
                 steps
@@ -4601,9 +4529,9 @@ mod frontier_delta_tests {
             )
         };
         let a: Vec<i64> = (60..=240).collect();
-        let mut b: Vec<i64> = (60..=99).collect();
+        let mut b: Vec<i64> = (-40..=-1).collect();
         b.extend(150..=200);
-        let m: Vec<i64> = (60..=99).collect();
+        let m: Vec<i64> = (-40..=-1).collect();
         // [A,B] overruns the plan slice at B; [B,A,M] shifts NoState onto the active Savitzky–Golay series A and overruns at M (each a 500). The identity gate turns BOTH into a clean full answer.
         type ForgedCase = (
             Vec<&'static str>,
@@ -4627,15 +4555,15 @@ mod frontier_delta_tests {
             .flat_map(|&algorithm| cases.clone().map(|case| (algorithm, case)))
         {
             let mut r = req(&runs, 100);
-            // Each margin (EMA's 8 time constants, Savitzky-Golay's 4 windows, Triangular's whole run) holds B's and M's rows.
+            r.log_buckets = true;
             r.smoothing = smoothing(algorithm, 10, 10.0, 0);
-            r.step_min = Some(100);
+            r.step_min = Some(-50);
             r.step_max = Some(200);
             let held_rows: Vec<Arc<Vec<VersionedRawPoint>>> = runs
                 .iter()
                 .zip(&rows)
                 .map(|(run, rows)| {
-                    let cutoff = if *run == "A" { 150 } else { 99 } * 10_000_000;
+                    let cutoff = if *run == "A" { 150 } else { -1 } * 10_000_000;
                     Arc::new(
                         rows.iter()
                             .filter(|row| row.inserted_ms <= cutoff)
@@ -5306,13 +5234,10 @@ impl QueryService {
                 .await
             {
                 Ok(outcome) => {
-                    if outcome.bumped_project.is_some() || outcome.bumped_global.is_some() {
+                    if let Some((project, global)) = outcome.bumped {
                         let _ = self.events.send(crate::events::VersionEvent {
-                            projects: outcome
-                                .bumped_project
-                                .map(|version| vec![(req.project_id.clone(), version)])
-                                .unwrap_or_default(),
-                            global: outcome.bumped_global,
+                            projects: vec![(req.project_id.clone(), project)],
+                            global: Some(global),
                             ..Default::default()
                         });
                     }
@@ -5393,53 +5318,39 @@ impl QueryService {
             }
         };
 
-        let metric_discovery_runs = restore_metric_discovery_runs(outcome.kind, &req.run_id);
-        if outcome.bumped_project.is_some()
-            || outcome.bumped_global.is_some()
-            || !metric_discovery_runs.is_empty()
-        {
-            let _ = self.events.send(crate::events::VersionEvent {
-                runs: outcome
-                    .bumped_run
-                    .map(|version| vec![(req.run_id.clone(), version)])
-                    .unwrap_or_default(),
-                projects: outcome
-                    .bumped_project
-                    .map(|version| vec![(req.project_id.clone(), version)])
-                    .unwrap_or_default(),
-                global: outcome.bumped_global,
-                // Registry contents do not change on Restore, but a saved
-                // cross-project Specific panel may have settled terminal
-                // before a leaf mounted. Re-list its metric type immediately;
-                // ALREADY_ACTIVE also heals a lost earlier Restore hint.
-                metrics_changed_runs: metric_discovery_runs,
-                ..Default::default()
-            });
-        }
-        if outcome.kind == RestoreMutationKind::Restored {
-            if let Some(row) = &outcome.row {
+        // Registry contents do not change on Restore, but a saved cross-project
+        // Specific panel may have settled terminal before a leaf mounted. Re-list
+        // its metric type immediately; ALREADY_ACTIVE also heals a lost earlier
+        // Restore hint.
+        let relist = crate::events::VersionEvent {
+            metrics_changed_runs: vec![req.run_id.clone()],
+            ..Default::default()
+        };
+        let kind = match outcome {
+            RestoreRunOutcome::Restored(restored) => {
+                let _ = self.events.send(crate::events::VersionEvent {
+                    runs: vec![(req.run_id, restored.bumped_run)],
+                    projects: vec![(req.project_id, restored.bumped_project)],
+                    global: Some(restored.bumped_global),
+                    ..relist
+                });
+                let run = restored.info;
                 self.notify(proto::RunLifecycleEvent {
                     kind: proto::run_lifecycle_event::Kind::Restored as i32,
-                    project_id: row.project_id.clone(),
-                    run_id: row.run_id.clone(),
-                    run_name: row.run_name.clone(),
-                    exit_code: row.exit_code,
-                    restore_baseline_status: compute_status(
-                        outcome.server_now_ms,
-                        row.created_at_ms,
-                        row.last_main_metric_at_ms,
-                        row.last_system_metric_at_ms,
-                        row.exit_code,
-                    ) as i32,
+                    exit_code: run.exit_code,
+                    restore_baseline_status: compute_status(&run, restored.server_now_ms) as i32,
+                    project_id: run.project_id,
+                    run_id: run.run_id,
+                    run_name: run.run_name,
                 });
+                proto::RestoreRunOutcome::Restored
             }
-        }
-
-        let kind = match outcome.kind {
-            RestoreMutationKind::Restored => proto::RestoreRunOutcome::Restored,
-            RestoreMutationKind::AlreadyActive => proto::RestoreRunOutcome::AlreadyActive,
-            RestoreMutationKind::NotFound => proto::RestoreRunOutcome::NotFound,
-            RestoreMutationKind::Expired => proto::RestoreRunOutcome::Expired,
+            RestoreRunOutcome::AlreadyActive => {
+                let _ = self.events.send(relist);
+                proto::RestoreRunOutcome::AlreadyActive
+            }
+            RestoreRunOutcome::NotFound => proto::RestoreRunOutcome::NotFound,
+            RestoreRunOutcome::Expired => proto::RestoreRunOutcome::Expired,
         };
         Ok(Response::new(proto::RestoreRunResponse {
             outcome: kind as i32,
@@ -5695,28 +5606,30 @@ impl QueryService {
         guards: ReadGuards,
     ) -> Result<ControlFlow<proto::ChartResponse, (held::Advance, Vec<u64>)>, Status> {
         use futures::stream::{self, StreamExt, TryStreamExt};
-        use futures::FutureExt;
 
-        // Once a series' rows are in hand, its charge is their real size; a correction never waits. With transients, it counts what the request keeps of the series, over which a full build's output is bounded ([`ChartPlan::output_bound`]).
-        let kept_in_hand = std::sync::Mutex::new(Kept::NONE);
-        let correct = |key: &SeriesKey, rows: &SeriesSnapshot| {
-            let index = plan.index_of(key);
-            let (bytes, kept) = plan.pinned(index, rows, plan.transients);
-            let mut in_hand = kept_in_hand.lock().unwrap();
-            *in_hand = in_hand.join(kept);
+        // A distinct series' rows, once in hand, go to every ref naming it, and its charge becomes their real size; a correction never waits. Transients count the user's margins until every series is in hand, whose chart's floor may widen them.
+        let mut all_rows = vec![None; req.y_series.len()];
+        let users_range = plan
+            .transients
+            .then(|| plan.params.fetch_range(chart::Floor::default()));
+        let mut land = |index: usize, rows: Arc<SeriesSnapshot>| {
+            let kept = users_range.map_or(0, |range| plan.prepared_rows(index, &rows, range).rows);
+            let bytes = rows.bytes() as u64 + ChartPlan::transient_bytes(kept);
             charge.correct(index, bytes);
+            for &r in &plan.refs[index] {
+                all_rows[r] = Some(Arc::clone(&rows));
+            }
         };
         // Fresh hits are judged once, on the snapshots pinned here: each is served as pinned, charged at its real size, and needs no read.
-        let mut pinned: std::collections::HashMap<&SeriesKey, Arc<SeriesSnapshot>> =
-            std::collections::HashMap::new();
-        for key in &plan.series {
-            if let Some(rows) = self.ch.series_cache().lookup_fresh(key) {
-                correct(key, &rows);
-                pinned.insert(key, rows);
+        let mut missing = Vec::new();
+        for (index, key) in plan.series.iter().enumerate() {
+            match self.ch.series_cache().lookup_fresh(key) {
+                Some(rows) => land(index, rows),
+                None => missing.push(key),
             }
         }
         // Their units go back to the gate; each remaining read keeps one.
-        permit.keep_for_reads(plan.series.len() - pinned.len() + plan.x_runs);
+        permit.keep_for_reads(missing.len() + plan.x_runs);
 
         let fetch_concurrency = self.chart_admission.fetch_concurrency();
         // Split lazily at election time: a unit leaves the request only when a detached refresh actually spawns, so protection lands on the series that scan. The refresh also holds its series' snapshot bytes, split off the request's charge, until it ends.
@@ -5734,8 +5647,8 @@ impl QueryService {
         // Distinct series grouped by (project, metric); a group's cache misses share one full read (clickhouse.rs fetch_full_many).
         // Election and unit splits run in this synchronous pass, before any per-series fetch below can split units or take slots; each batch is backed by one unit per series and spawns its detached tasks here.
         // A group of one distinct series keeps its own read (a larger group still elects a one-series batch when its other series are cached or busy), and batches take at most half of the request's `fetch_concurrency` reads, leaving the rest to the per-series stream below.
-        let mut groups = series_groups(plan.series.iter().filter(|key| !pinned.contains_key(*key)));
-        let mut batches = Vec::new();
+        let mut groups = series_groups(missing);
+        let batches = stream::FuturesUnordered::new();
         for group in &mut groups {
             if batches.len() >= fetch_concurrency / 2 {
                 break;
@@ -5754,55 +5667,32 @@ impl QueryService {
                 .iter()
                 .map(|miss| detach_for(&miss.key).expect("counted as spare"))
                 .collect();
-            batches.push(self.ch.spawn_full_read_batch(elected, ctx).map(|batch| {
-                if let Ok(rows) = &batch {
-                    for (key, rows) in rows {
-                        correct(key, rows);
-                    }
-                }
-                batch
-            }));
+            batches.push(self.ch.spawn_full_read_batch(elected, ctx));
         }
         let per_series_concurrency = fetch_concurrency - batches.len();
-        // The first failed batch fails the request at once, as a failed per-series read does; the other batches' tasks finish detached.
-        let batched_rows = futures::future::try_join_all(batches);
-
-        // Every other series: its own cached read (attached, incremental, or a full read of its own), concurrently, sharing the request's read bound with the batches.
-        let per_series_keys = groups.iter().flatten();
-        let fetches: Vec<_> = per_series_keys
-            .clone()
-            .map(|key| {
-                self.ch
-                    .query_raw_any_cached(
-                        &key.project_id,
-                        &key.run_id,
-                        &key.metric_name,
-                        move || detach_for(key),
-                    )
-                    .map(move |outcome| {
-                        if let Ok(rows) = &outcome {
-                            correct(key, rows);
-                        }
-                        outcome
-                    })
-            })
-            .collect();
-        let per_series = stream::iter(fetches)
-            .buffered(per_series_concurrency)
-            .try_collect::<Vec<_>>();
-        let (batched_rows, per_series) =
-            futures::try_join!(batched_rows, per_series).map_err(chart_fetch_status)?;
-        let rows: std::collections::HashMap<_, _> = batched_rows
-            .iter()
-            .flatten()
-            .map(|(key, rows)| (key, rows))
-            .chain(per_series_keys.zip(&per_series))
-            .chain(pinned.iter().map(|(&key, rows)| (key, rows)))
-            .collect();
-        let all_rows: Arc<[Arc<SeriesSnapshot>]> = req
-            .y_series
-            .iter()
-            .map(|s| Arc::clone(rows[&SeriesKey::new(&s.project_id, &s.run_id, &s.metric_name)]))
+        let batched = batches
+            .map_ok(|batch| stream::iter(batch.into_iter().map(Ok)))
+            .try_flatten();
+        // Every other series: its own cached read (attached, incremental, or a full read of its own), concurrently, sharing the request's read bound with the batches; unordered, so one slow read holds back only itself.
+        let fetches = groups.into_iter().flatten().map(|key| async move {
+            let rows = self
+                .ch
+                .query_raw_any_cached(&key.project_id, &key.run_id, &key.metric_name, || {
+                    detach_for(&key)
+                })
+                .await?;
+            Ok((key, rows))
+        });
+        let per_series = stream::iter(fetches).buffer_unordered(per_series_concurrency);
+        // The first failed read or batch fails the request at once; the other batches' tasks finish detached.
+        let mut reads = stream::select(batched, per_series);
+        while let Some((key, rows)) = reads.try_next().await.map_err(chart_fetch_status)? {
+            land(plan.index_of(&key), rows);
+        }
+        drop(reads);
+        let all_rows: Arc<[Arc<SeriesSnapshot>]> = all_rows
+            .into_iter()
+            .map(|rows| rows.expect("every series was cached or read"))
             .collect();
         // The Y reads are done: keep only the custom-X phase's units.
         permit.keep_for_reads(plan.x_runs);
@@ -5916,26 +5806,13 @@ impl QueryService {
         } else {
             plan.attempt
         };
-        // A full build's charge before its slot wait: each series with its transients, and the output at its bound ([`ChartPlan::output_bound`]), reserved before it is allocated. If step 1 charged transients, the corrections counted it; else (a memo or held state was stored) it is charged here ([`budget::ChartCharge::correct_all`]). Either way, on a first pass ([`ChartPlan::known`]) the poll keeps it within its grant, and past it only if it fits now, ahead of any waiter ([`budget::ChartCharge::overrun`]). Without room the poll starts over at the sizes it now knows: a storm of first reads, reads during a bulk write, a run's appends or a lineage rotation make many polls build at once, and keeping what each came to would pin them all past the budget while they wait for build slots.
-        if plan.transients {
-            let kept = kept_in_hand.into_inner().unwrap();
-            charge.correct(output, plan.output_bound(kept));
-        } else {
-            // Every item of the charge: neither the memo nor held state serves custom x, so such a poll reads no x.
-            let mut kept = Kept::NONE;
-            let mut full: Vec<u64> = plan
-                .series
-                .iter()
-                .enumerate()
-                .map(|(index, key)| {
-                    let (bytes, series) = plan.pinned(index, rows[key], true);
-                    kept = kept.join(series);
-                    bytes
-                })
-                .collect();
-            full.push(plan.output_bound(kept));
-            charge.correct_all(&full);
+        // A full build's charge before its slot wait: each series with its transients, and the output at its bound ([`ChartPlan::output_bound`]), reserved before it is allocated. On a first pass ([`ChartPlan::known`]) the poll keeps it within its grant, and past it only if it fits now, ahead of any waiter ([`budget::ChartCharge::overrun`]). Without room the poll starts over at the sizes it now knows: a storm of first reads, reads during a bulk write, a run's appends or a lineage rotation make many polls build at once, and keeping what each came to would pin them all past the budget while they wait for build slots.
+        let kept = plan.kept(&all_rows);
+        for (index, (refs, series)) in plan.refs.iter().zip(&kept).enumerate() {
+            let snapshot = all_rows[refs[0]].bytes() as u64;
+            charge.correct(index, snapshot + ChartPlan::transient_bytes(series.rows));
         }
+        charge.correct(output, plan.output_bound(Kept::total(&kept)));
         if plan.known.is_empty() {
             if let Some(known) = charge.overrun() {
                 return Ok(ControlFlow::Continue((attempt, known)));
@@ -6553,7 +6430,7 @@ mod chart_admission_tests {
         )
     }
 
-    /// Peak bytes a build holds, the bytes stage 2 charges it, and those it reserved before its model existed: transients over the rows its refs prepare, as step 1 counts them ([`ChartPlan::prepared_rows`]), plus its output once the model's shape is known (the largest series' transients again among them, which step 1 counts as the build does), reserved at its bound ([`ChartPlan::output_bound`]).
+    /// Peak bytes a build holds, the bytes stage 2 charges it, and those it reserved before its model existed: transients over the rows its refs prepare ([`ChartPlan::kept`]), plus its output once the model's shape is known (the largest series' transients again among them), reserved at its bound ([`ChartPlan::output_bound`]).
     fn measured_build(
         request: &proto::ChartRequest,
         snapshots: &[Arc<SeriesSnapshot>],
@@ -6561,19 +6438,7 @@ mod chart_admission_tests {
         audit: bool,
     ) -> (proto::ChartResponse, u64, u64, u64, DenseShape) {
         let plan = plan_audited(request, audit);
-        let kept = plan
-            .series
-            .iter()
-            .enumerate()
-            .map(|(index, key)| {
-                let at = request
-                    .y_series
-                    .iter()
-                    .position(|s| SeriesKey::new(&s.project_id, &s.run_id, &s.metric_name) == *key)
-                    .expect("every planned series has a ref");
-                plan.prepared_rows(index, &snapshots[at])
-            })
-            .fold(Kept::NONE, Kept::join);
+        let kept = Kept::total(&plan.kept(snapshots));
         let shape = std::cell::Cell::new(None);
         let (built, peak, _) = alloc_probe::peak_and_live_bytes(|| {
             super::build_chart(
@@ -6592,7 +6457,7 @@ mod chart_admission_tests {
         assert_eq!(
             (shape.prepared_rows, shape.largest_series, shape.series),
             (kept.rows, kept.largest, kept.series),
-            "step 1 counts what the build prepares"
+            "the charge counts what the build prepares"
         );
         assert!(
             shape.columns <= columns_bound(plan.params.spec, kept),
@@ -7121,6 +6986,80 @@ mod chart_admission_tests {
         assert_eq!(admission.slots.available_permits(), 30);
     }
 
+    /// A smoothed zoom is priced with the margins its chart's floor reads, which on a coarse log ladder outgrow the zoom, and which a run that stopped just inside the zoom gets from the longer one's grid.
+    #[test]
+    fn a_smoothed_zoom_is_priced_with_its_floors_margins() {
+        let snapshots = [120_000, 40_100].map(|last| {
+            let rows = (0..=last).map(|step| point("", step, (step % 97) as f32, step + 1));
+            Arc::new(SeriesSnapshot::full(rows.collect()))
+        });
+        for (algorithm, log, target, step_max) in [
+            (Algorithm::SavitzkyGolay, true, 4, Some(65_536)),
+            (Algorithm::SavitzkyGolay, false, 500, Some(80_000)),
+            (Algorithm::Ema, false, 500, Some(80_000)),
+            (Algorithm::Ema, true, 500, None),
+        ] {
+            let request = proto::ChartRequest {
+                y_series: vec![series("a"), series("b")],
+                step_min: Some(40_000),
+                step_max,
+                target_resolution: target,
+                log_buckets: log,
+                smoothing: Some(proto::SmoothingConfig {
+                    algorithm: algorithm as i32,
+                    window_size: 10,
+                    time_constant: 5.0,
+                    poly_order: 2,
+                }),
+                ..Default::default()
+            };
+            let p = chart_params(&request);
+            let kept = prepare(&request, &p, &snapshots, None, None, None).unwrap();
+            let shown = step_max.unwrap_or(120_000) - 40_000 + 1 + 101;
+            assert!(kept.rows as i64 > shown + 80, "{algorithm:?} log={log}");
+            let mut plan = plan_off(&request);
+            let priced = plan.kept(&snapshots);
+            assert_eq!(
+                Kept::total(&priced).rows,
+                kept.rows,
+                "{algorithm:?} log={log}"
+            );
+            let estimate = plan.estimate(&snapshots.clone().map(CachedSize::Cached));
+            for ((rows, priced), item) in snapshots.iter().zip(&priced).zip(estimate) {
+                let transients = ChartPlan::transient_bytes(priced.rows);
+                assert_eq!(item, rows.bytes() as u64 + transients);
+            }
+        }
+    }
+
+    #[test]
+    fn a_zoom_with_wide_enough_user_margins_counts_each_series_once() {
+        let request = proto::ChartRequest {
+            y_series: vec![series("a"), series("b")],
+            step_min: Some(5_000),
+            target_resolution: 500,
+            smoothing: Some(proto::SmoothingConfig {
+                algorithm: Algorithm::Ema as i32,
+                time_constant: 100.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = plan_off(&request);
+        let calls = std::cell::Cell::new(0);
+        plan.at_chart_floor(|_, range| {
+            calls.set(calls.get() + 1);
+            assert_eq!(range, (4_200, i64::MAX));
+            Kept {
+                rows: 5_801,
+                largest: 5_801,
+                series: 1,
+                steps: (5_000, 10_000),
+            }
+        });
+        assert_eq!(calls.get(), 2);
+    }
+
     /// Transients are charged over the rows `prepare` keeps: in the fetch range, of the tag groups each ref selects (tagged groups over the scalar one, the ref's filter), for every ref naming a series.
     #[test]
     fn prepared_rows_count_what_prepare_keeps() {
@@ -7171,14 +7110,7 @@ mod chart_admission_tests {
                 largest,
                 series,
                 ..
-            } = plan
-                .series
-                .iter()
-                .enumerate()
-                .map(|(index, key)| {
-                    plan.prepared_rows(index, if key.run_id == "a" { &a } else { &b })
-                })
-                .fold(Kept::NONE, Kept::join);
+            } = Kept::total(&plan.kept(&snapshots));
             let p = chart_params(&request);
             let prepared = prepare(&request, &p, &snapshots, None, None, None).unwrap();
             let kept: usize = prepared.series.iter().map(|ps| ps.xs.len()).sum();
@@ -7223,7 +7155,7 @@ mod chart_admission_tests {
         for tags in [MAX_TAG_GROUPS, MAX_TAG_GROUPS + 1] {
             let rows = wide(tags);
             let mut plan = plan_off(&request);
-            let kept = plan.prepared_rows(0, &rows);
+            let kept = Kept::total(&plan.kept(std::slice::from_ref(&rows)));
             let estimate = plan.estimate(&[CachedSize::Cached(rows.clone())]);
             let prepared = prepare(&request, &p, std::slice::from_ref(&rows), None, None, None);
             if tags > MAX_TAG_GROUPS {
@@ -7374,7 +7306,7 @@ mod chart_admission_tests {
         };
         let plan = plan_off(&filtered);
         assert_eq!(plan.params.filters.as_ref().unwrap()[0].len(), 2);
-        let kept = plan.prepared_rows(0, &tagged);
+        let kept = Kept::total(&plan.kept(std::slice::from_ref(&tagged)));
         assert_eq!((kept.rows, kept.largest, kept.series), (20, 10, 2));
         request.use_timestamp_axis = true;
         canonicalize_chart_request(&mut request).unwrap();
@@ -7673,6 +7605,36 @@ mod chart_admission_tests {
             estimate,
             handle,
         )
+    }
+
+    /// A slow read holds back only itself, and refs naming one series each get its rows, in request order.
+    #[tokio::test]
+    async fn a_slow_series_does_not_block_the_next_read_or_reorder_duplicate_refs() {
+        let service = chart_service("http://127.0.0.1:9", admission(2));
+        // Three reads already in flight, to which the poll attaches two at a time: b's end lets c through while a waits.
+        let keys = ["a", "b", "c"].map(|id| SeriesKey::new("project", id, "loss"));
+        let mut reads = service.ch.elect_full_reads(&keys, 3);
+        assert_eq!(reads.len(), 3);
+        let request = proto::ChartRequest {
+            y_series: vec![series("a"), series("b"), series("c"), series("b")],
+            ..Default::default()
+        };
+        let (poll, estimate, charge) = admitted_with_charge(&service, request).await;
+        let mut poll = std::pin::pin!(poll);
+        assert!(futures::poll!(poll.as_mut()).is_pending());
+        cache_rows(&service, "b", 2);
+        cache_rows(&service, "c", 3);
+        drop(reads.split_off(1));
+        assert!(futures::poll!(poll.as_mut()).is_pending());
+        assert_eq!(charge.items()[0], estimate[0]);
+        assert!(charge.items()[2] < estimate[2], "c finished before a");
+
+        cache_rows(&service, "a", 1);
+        drop(reads);
+        let response = poll.await.unwrap();
+        let ids: Vec<_> = response.series.iter().map(|s| s.run_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "b"]);
+        assert_eq!(response.series[1], response.series[3]);
     }
 
     #[tokio::test]
@@ -9063,25 +9025,6 @@ mod chart_admission_tests {
             refusals > 0 && growth > 0,
             "the cases never reached the window's refusal or a growth eviction"
         );
-    }
-}
-
-#[cfg(test)]
-mod lifecycle_event_tests {
-    use super::*;
-
-    #[test]
-    fn successful_or_idempotent_restore_retries_metric_discovery() {
-        assert_eq!(
-            restore_metric_discovery_runs(RestoreMutationKind::Restored, "run"),
-            vec!["run"]
-        );
-        assert_eq!(
-            restore_metric_discovery_runs(RestoreMutationKind::AlreadyActive, "run"),
-            vec!["run"]
-        );
-        assert!(restore_metric_discovery_runs(RestoreMutationKind::Expired, "run").is_empty());
-        assert!(restore_metric_discovery_runs(RestoreMutationKind::NotFound, "run").is_empty());
     }
 }
 

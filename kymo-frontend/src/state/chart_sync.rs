@@ -151,7 +151,7 @@ pub fn inflate_response(resp: &ChartResponse) -> Option<DenseChart> {
 
 /// Query-parameter equality — everything but the y-series set. The shared gate for subset serves and frontier echoes: different smoothing/resolution/range/axis is a different chart, and nothing held transfers.
 fn params_match(a: &ChartRequest, b: &ChartRequest) -> bool {
-    // The x metric alone identifies the x series — the server maps each run through its OWN x metric and ignores the ref's run_id, which shifts with selection (it's refs.first()).
+    // The x metric alone identifies the x series — the server maps each run through its OWN x metric and ignores the ref's run_id, which shifts with the shown runs (it's refs.first()).
     let x_matches = match (&a.x_series, &b.x_series) {
         (None, None) => true,
         (Some(xa), Some(xb)) => xa.metric_name == xb.metric_name,
@@ -224,24 +224,14 @@ pub fn splice_response(cached: &Rc<DenseChart>, delta: &ChartResponse) -> Option
     }
     let tail_len = delta.x_values.len();
     let new_len = c + tail_len;
-    let mut x_values = cached.x_values[..c].to_vec();
-    x_values.extend_from_slice(&delta.x_values);
-    let mut xr_min = cached.xr_min[..c.min(cached.xr_min.len())].to_vec();
-    xr_min.extend(chart_delta::expand_segments(
-        &delta.xr_seg_starts,
-        &delta.xr_seg_lens,
-        &delta.xr_min,
-        tail_len,
-        c,
-    )?);
-    let mut xr_max = cached.xr_max[..c.min(cached.xr_max.len())].to_vec();
-    xr_max.extend(chart_delta::expand_segments(
-        &delta.xr_seg_starts,
-        &delta.xr_seg_lens,
-        &delta.xr_max,
-        tail_len,
-        c,
-    )?);
+    let x_values = [&cached.x_values[..c], &delta.x_values].concat();
+    let extents = |held: &[f64], sent: &[f64]| {
+        let (starts, lens) = (&delta.xr_seg_starts, &delta.xr_seg_lens);
+        let tail = chart_delta::expand_segments(starts, lens, sent, tail_len, c)?;
+        Some([&held[..c.min(held.len())], &tail].concat())
+    };
+    let xr_min = extents(&cached.xr_min, &delta.xr_min)?;
+    let xr_max = extents(&cached.xr_max, &delta.xr_max)?;
     let mut series = Vec::with_capacity(delta.series.len());
     let mut unchanged = tail_len == 0 && c == cached.x_values.len();
     let mut prev: i32 = -1;
@@ -338,8 +328,6 @@ pub fn filter_response(resp: &DenseChart, keep: &HashSet<String>) -> DenseChart 
         .filter(|s| keep.contains(&s.run_id))
         .collect();
     let n = resp.x_values.len();
-    // Wire default: a marker without a kind is kind 1.
-    let kind = |s: &DenseSeries, j: usize| s.nan_kinds.get(j).copied().unwrap_or(1);
     let mut occupied = vec![false; n];
     for s in &kept {
         // Any finite column marks the slot: values covers unsmoothed charts, raw/envelope cover smoothed and marker-evicted ones. Kinds 1-3 occupy their slot by definition. Kind 4 claims none: it rides its run's own finite column, except for a run with no plottable x, whose column-0 marker re-lands below.
@@ -350,8 +338,8 @@ pub fn filter_response(resp: &DenseChart, keep: &HashSet<String>) -> DenseChart 
                 }
             }
         }
-        for (j, &i) in s.nan_indices.iter().enumerate() {
-            if kind(s, j) != 4 {
+        for (i, kind) in s.markers() {
+            if kind != 4 {
                 if let Some(o) = occupied.get_mut(i as usize) {
                     *o = true;
                 }
@@ -378,16 +366,11 @@ pub fn filter_response(resp: &DenseChart, keep: &HashSet<String>) -> DenseChart 
         .map(|s| {
             // Markers remap through the compacted axis. A kind-4 marker whose slot left is the no-plottable-x marker: it re-lands on the first kept column, or leaves only its count on an empty axis.
             let (nan_indices, nan_kinds) = s
-                .nan_indices
-                .iter()
-                .enumerate()
-                .filter_map(|(j, &i)| {
-                    let k = kind(s, j);
-                    match slot_map.get(i as usize) {
-                        Some(&m) if m != u32::MAX => Some((m, k)),
-                        _ if k == 4 && !x_values.is_empty() => Some((0, 4)),
-                        _ => None,
-                    }
+                .markers()
+                .filter_map(|(i, kind)| match slot_map.get(i as usize) {
+                    Some(&m) if m != u32::MAX => Some((m, kind)),
+                    _ if kind == 4 && !x_values.is_empty() => Some((0, 4)),
+                    _ => None,
                 })
                 .unzip();
             DenseSeries {
@@ -723,7 +706,7 @@ mod tests {
             xr_max: vec![f64::NAN; 3],
             series: vec![
                 dense("z", vec![5.0, f64::NAN, f64::NAN], vec![], vec![]),
-                dense("a", vec![f64::NAN, 1.0, 2.0], vec![0], vec![1]),
+                dense("a", vec![f64::NAN, 1.0, 2.0], vec![0], vec![]),
             ],
         };
         let out2 = filter_response(&resp2, &["a".to_string()].into());
@@ -733,6 +716,7 @@ mod tests {
             "a marker at step 0 keeps the slot and the shift"
         );
         assert_eq!(out2.series[0].nan_indices, vec![0]);
+        assert_eq!(out2.series[0].nan_kinds, vec![1], "omitted kind means NaN");
     }
 
     /// A run with no plottable x marks column 0 without owning it: the filter keeps only its kept neighbours' columns and re-lands the marker on the first of them, or leaves just its count when none remain (the server's all-unplottable answer).

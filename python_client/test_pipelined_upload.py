@@ -3251,6 +3251,35 @@ class BatchBoundTests(unittest.TestCase):
                     self.assertEqual(decoded.size, expected_size)
                     self.assertEqual(decoded.mode, expected_mode)
 
+    def test_gray_arrays_encode_as_their_own_type(self):
+        cases = (
+            (np.array([[False, True]]), "1", [0, 255]),
+            (np.array([[0, 200]], dtype=np.uint8), "L", [0, 200]),
+            (np.array([[258, 65535]], dtype=np.uint16), "I;16", [258, 65535]),
+            (np.array([[0, 200]], dtype=">u2"), "I;16", [0, 200]),
+            (np.array([[0, 255]], dtype=np.int64), "L", [0, 255]),
+            (np.array([[0, 256]], dtype=np.int32), "I;16", [0, 256]),
+            (np.array([[0, 1]], dtype=">f4"), "L", [0, 255]),
+        )
+        for data, expected_mode, expected in cases:
+            with self.subTest(dtype=data.dtype):
+                encoded, _ = client_module._encode_image(Image(data))
+                with PILImage.open(io.BytesIO(encoded)) as decoded:
+                    self.assertEqual(decoded.mode, expected_mode)
+                    pixels = [decoded.getpixel((x, 0)) for x in range(2)]
+                    self.assertEqual(pixels, expected)
+        for outside in (-1, 65536):
+            with self.assertRaisesRegex(ValueError, "must be 0 to 65535"):
+                client_module._encode_image(Image(np.array([[0, outside]])))
+
+    @unittest.skipUnless(torch is not None, "requires torch")
+    def test_a_bfloat16_image_encodes_as_its_float32_twin(self):
+        image = torch.rand(4, 5, 3, dtype=torch.bfloat16)
+        self.assertEqual(
+            client_module._encode_image(Image(image)),
+            client_module._encode_image(Image(image.float())),
+        )
+
     def test_raw_image_bytes_detect_the_default_format_and_keep_overrides(self):
         payloads = {}
         for image_format in ("PNG", "JPEG"):
@@ -4485,6 +4514,26 @@ class AccountingTests(unittest.TestCase):
                 self.assertEqual(result, [True])
                 self.assertEqual(client_module._metric_queue.items, [[numeric(9)]])
                 self.assertEqual(status.value, 0)
+
+    def test_pending_budget_releases_published_calls_before_the_next_wait(self):
+        def gallery(step):
+            call = client_module._PendingLog([numeric(step)], [], galleries=True)
+            call.nbytes = 1
+            return call
+
+        pending = deque([gallery(1), gallery(2)])
+        first = weakref.ref(pending[0])
+        alive = []
+
+        def await_encoder():
+            gc.collect()
+            alive.append(first() is not None)
+
+        with _upload_state(
+            _pending=pending, _PENDING_MAX_BYTES=1, _await_encoder=await_encoder
+        ):
+            client_module._queue_pending_log(None, gallery(3), [])
+        self.assertEqual(alive, [True, False, False])
 
     def test_a_handler_that_publishes_the_pending_calls_ends_the_budget_loop(self):
         # A signal during the over-budget loop's wait for the encoder runs a handler kymo chains to that publishes every pending call (a wait_for_upload(), log() or finish()): the loop stops rather than index the empty FIFO.

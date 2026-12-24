@@ -1,7 +1,6 @@
 use std::process::Command;
 
-#[path = "../../shared/retired_env.rs"]
-mod retired_env;
+use kymo_server::retired_env;
 
 #[test]
 fn retired_local_names_fail_before_managed_root_creation_even_when_blank_and_masked() {
@@ -32,37 +31,23 @@ fn retired_local_names_fail_before_managed_root_creation_even_when_blank_and_mas
         );
     }
 
-    let temporary = tempfile::tempdir().unwrap();
-    let managed_root = temporary.path().join("managed");
-    let output = Command::new(env!("CARGO_BIN_EXE_kymo"))
-        .env_clear()
-        .env("KYMO_LOCAL_ROOT", &managed_root)
-        .env("MKDB2_RUN_REAPER_INTERVAL_SECONDS", "")
-        .args(["ensure", "--json"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("MKDB2_RUN_REAPER_INTERVAL_SECONDS is no longer supported")
-    );
-    assert!(!managed_root.exists());
-
-    let temporary = tempfile::tempdir().unwrap();
-    let managed_root = temporary.path().join("managed");
-    let output = Command::new(env!("CARGO_BIN_EXE_kymo"))
-        .env_clear()
-        .env("KYMO_LOCAL_ROOT", &managed_root)
-        .env("KYMO_RUN_REAPER_INTERVAL_SECONDS", "")
-        .args(["ensure", "--json"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("KYMO_RUN_REAPER_INTERVAL_SECONDS is not supported")
-    );
-    assert!(!managed_root.exists());
+    for (name, _) in retired_env::REMOVED_HOSTED_ENV {
+        let temporary = tempfile::tempdir().unwrap();
+        let managed_root = temporary.path().join("managed");
+        let output = Command::new(env!("CARGO_BIN_EXE_kymo"))
+            .env_clear()
+            .env("KYMO_LOCAL_ROOT", &managed_root)
+            .env(name, "")
+            .args(["ensure", "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name} was accepted");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{name} is no longer supported; remove it"))
+        );
+        assert!(!managed_root.exists());
+    }
 }
 
 #[test]

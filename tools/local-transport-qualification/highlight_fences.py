@@ -456,9 +456,10 @@ def checks(page, url: str) -> None:
 
     def narrow(width: str, shown) -> None:
         """Reload with a sidebar `width`% of the window and `shown` on charts."""
+        hidden = [run for run in fixture.runs if run not in shown]
         page.evaluate(
-            "([width, key, shown]) => { localStorage.setItem('kymo_sidebar_w', width); localStorage.setItem(key, shown); }",
-            [width, f"kymo_selected_runs_v2_{PROJECT}", json.dumps(shown)],
+            "([width, key, hidden]) => { localStorage.setItem('kymo_sidebar_w', width); localStorage.setItem(key, hidden); }",
+            [width, f"kymo_hidden_runs_{PROJECT}", json.dumps(hidden)],
         )
         page.reload(wait_until="domcontentloaded")
         page.wait_for_selector(".sidebar-run", timeout=30_000)

@@ -394,7 +394,9 @@ def _reserve_version() -> int:
 def _forget_pending() -> None:
     """Drop the pending calls unpublished, keeping their CUDA objects in _gpu.unfreeable."""
     global _pending_incomplete
-    _gpu.unfreeable.update(entry.reads for entry in _pending if entry.reads is not None)
+    # A copy: a signal handler that logs changes the queue meanwhile.
+    pending = list(_pending)
+    _gpu.unfreeable.update(entry.reads for entry in pending if entry.reads is not None)
     _pending.clear()
     _pending_incomplete = False
 
@@ -1738,13 +1740,15 @@ def _queue_pending_log(torch, entry: _PendingLog, gpu_scalars: list) -> None:
                 )
             _pending.append(entry)
             return
-        held = entry.nbytes + sum(pending.nbytes for pending in _pending)
+        # Sizes from a copy, as in _forget_pending. Not the calls: one published below must free its GPU sources and pinned buffers before the next copy.
+        sizes = [call.nbytes for call in list(_pending)]
+        held = entry.nbytes + sum(sizes)
         # A for loop: Python 3.13 leaves a conditional while loop's jump back, where a handler may raise, outside the with (cpython#130279; test_no_loop_leaves_its_handler_at_the_back_edge).
-        for oldest in list(_pending):
+        for size in sizes:
             # A handler kymo chains to may have published the pending calls meanwhile.
             if not _pending or held <= _PENDING_MAX_BYTES:
                 break
-            held -= oldest.nbytes
+            held -= size
             _publish_oldest_pending(None, wait_for_encoder=True)
         images = [image for batch in entry.gpu_batches for image in batch[3]]
         if gpu_scalars or images:
@@ -3912,16 +3916,32 @@ def _encode_image(img: "Image") -> tuple[bytes, str]:
                 pass
             else:
                 if isinstance(data, torch.Tensor):
-                    data = data.detach().cpu().numpy()
+                    data = data.detach().cpu()
+                    # NumPy has no bfloat16 or float8, which float32 holds exactly.
+                    if data.is_floating_point() and data.dtype not in (
+                        torch.float16,
+                        torch.float32,
+                        torch.float64,
+                    ):
+                        data = data.float()
+                    data = data.numpy()
         if not isinstance(data, np.ndarray):
             raise TypeError(f"Unsupported image data type: {type(data)}")
 
         # Handle float [0,1] or [0,255]
-        if data.dtype in (np.float32, np.float64, np.float16):
+        if data.dtype.kind == "f":
             if data.max() <= 1.0:
                 data = (data * 255).clip(0, 255).astype(np.uint8)
             else:
                 data = data.clip(0, 255).astype(np.uint8)
+        # Pillow writes whole numbers as uint8 and uint16 only (a class mask from argmax is int64): others are stored as the narrower that holds them exactly.
+        elif data.dtype.kind in "iu" and data.dtype.type not in (np.uint8, np.uint16):
+            low, high = data.min(), data.max()
+            if low < 0 or high > 65535:
+                raise ValueError(
+                    f"whole-number image values must be 0 to 65535, got {low} to {high}"
+                )
+            data = data.astype(np.uint8 if high <= 255 else np.uint16)
         # HWC is the documented form, preferred when both ends look like channel axes (a three-pixel-tall RGB image, say); CHW is transposed to it, and one channel is grayscale.
         if (
             data.ndim == 3
@@ -3931,11 +3951,7 @@ def _encode_image(img: "Image") -> tuple[bytes, str]:
             data = np.transpose(data, (1, 2, 0))
         if data.ndim == 3 and data.shape[2] == 1:
             data = data[:, :, 0]
-        pil_img = (
-            PILImage.fromarray(data, mode="L")
-            if data.ndim == 2
-            else PILImage.fromarray(data)
-        )
+        pil_img = PILImage.fromarray(data)
 
     buf = io.BytesIO()
     save_fmt = {"jpg": "JPEG", "jpeg": "JPEG"}.get(fmt, fmt.upper())

@@ -30,6 +30,16 @@ pub(crate) enum MetricKind {
 }
 
 impl MetricKind {
+    /// The kind a ClickHouse outbox row's `metric_type` code names (its materialized view, clickhouse.rs).
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Cdn),
+            2 => Some(Self::Numeric),
+            3 => Some(Self::TextStream),
+            _ => None,
+        }
+    }
+
     pub(crate) fn parse(metric_type: &str) -> Self {
         match metric_type {
             "TEXT_STREAM" => Self::TextStream,
@@ -117,12 +127,8 @@ impl Merger {
     }
 
     /// (name, type) rows in byte order of name; clients sort for display.
-    pub(crate) fn into_rows(self) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = self
-            .0
-            .into_iter()
-            .map(|(name, kind)| (name, kind.as_str().to_string()))
-            .collect();
+    pub(crate) fn into_rows(self) -> Vec<(String, MetricKind)> {
+        let mut rows: Vec<_> = self.0.into_iter().collect();
         rows.sort_unstable();
         rows
     }
@@ -575,9 +581,9 @@ mod tests {
         assert_eq!(
             merger.into_rows(),
             vec![
-                ("Acc".to_string(), "CDN".to_string()),
-                ("img".to_string(), "TEXT_STREAM".to_string()),
-                ("loss".to_string(), "NUMERIC".to_string()),
+                ("Acc".to_string(), MetricKind::Cdn),
+                ("img".to_string(), MetricKind::TextStream),
+                ("loss".to_string(), MetricKind::Numeric),
             ]
         );
     }

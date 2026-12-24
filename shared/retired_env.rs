@@ -1,5 +1,5 @@
-//! Retired `MKDB2_*` environment names and their canonical `KYMO_*` replacements.
-//! One list: the server rejects the hosted names, the local-runtime launcher rejects the hosted names plus its own, and both retired-env integration tests iterate these constants — so the rejection surface and its tests cannot drift apart. No dependencies; included via `#[path]`.
+//! Retired environment names: renamed ones with their canonical `KYMO_*` replacements, and removed ones.
+//! The server rejects the hosted names, the local-runtime launcher those and its own, and both retired-env integration tests iterate these constants — so the rejection surface and its tests cannot drift apart.
 
 /// Hosted server configuration names (also rejected by the launcher, which spawns the server).
 pub const RETIRED_HOSTED_ENV: &[(&str, &str)] = &[
@@ -10,7 +10,6 @@ pub const RETIRED_HOSTED_ENV: &[(&str, &str)] = &[
     ("MKDB2_SERIES_CACHE_MB", "KYMO_SERIES_CACHE_MB"),
     ("MKDB2_INGEST_BYTE_CAP", "KYMO_INGEST_BYTE_CAP"),
     ("MKDB2_FLUSH_CONCURRENCY", "KYMO_FLUSH_CONCURRENCY"),
-    ("MKDB2_CAP_UNARY_FLUSHES", "KYMO_CAP_UNARY_FLUSHES"),
     ("MKDB2_RUN_REAPER_ENABLED", "KYMO_RUN_REAPER_ENABLED"),
     ("MKDB2_RUN_REAPER_BATCH_SIZE", "KYMO_RUN_REAPER_BATCH_SIZE"),
     ("MKDB2_TEXT_INDEX_CACHE_MB", "KYMO_TEXT_INDEX_CACHE_MB"),
@@ -23,6 +22,17 @@ pub const RETIRED_HOSTED_ENV: &[(&str, &str)] = &[
     ("MKDB2_IMPORT_CUT_ROWS", "KYMO_IMPORT_CUT_ROWS"),
     ("MKDB2_IMPORT_CONCURRENCY", "KYMO_IMPORT_CONCURRENCY"),
     ("MKDB2_PROMETHEUS_URL", "KYMO_PROMETHEUS_URL"),
+];
+
+const HOURLY_REAPER: &str = "the reaper runs every hour";
+const SHARED_FLUSH_SLOTS: &str = "every insert takes one of KYMO_FLUSH_CONCURRENCY's slots";
+
+/// Hosted settings that are gone, with what holds instead (also rejected by the launcher).
+pub const REMOVED_HOSTED_ENV: &[(&str, &str)] = &[
+    ("MKDB2_RUN_REAPER_INTERVAL_SECONDS", HOURLY_REAPER),
+    ("KYMO_RUN_REAPER_INTERVAL_SECONDS", HOURLY_REAPER),
+    ("MKDB2_CAP_UNARY_FLUSHES", SHARED_FLUSH_SLOTS),
+    ("KYMO_CAP_UNARY_FLUSHES", SHARED_FLUSH_SLOTS),
 ];
 
 /// Local-runtime launcher names.

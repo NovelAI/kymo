@@ -70,22 +70,18 @@ macro_rules! run_info_sql {
 macro_rules! run_record_sql {
     ($prefix:literal, $suffix:literal) => {
         concat!(
-            $prefix,
-            " project_id, run_id, run_name, ordinal,\n",
-            "(EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS created_at_ms,\n",
-            "(EXTRACT(EPOCH FROM last_main_metric_at) * 1000)::BIGINT AS last_main_metric_at_ms,\n",
-            "(EXTRACT(EPOCH FROM last_system_metric_at) * 1000)::BIGINT AS last_system_metric_at_ms,\n",
-            "(EXTRACT(EPOCH FROM last_ingested_at) * 1000)::BIGINT AS last_ingested_at_ms,\n",
-            "(EXTRACT(EPOCH FROM terminated_at) * 1000)::BIGINT AS terminated_at_ms,\n",
-            "exit_code,\n",
-            "(EXTRACT(EPOCH FROM deleted_at) * 1000)::BIGINT AS deleted_at_ms,\n",
-            "(EXTRACT(EPOCH FROM purging_at) * 1000)::BIGINT AS purging_at_ms",
+            run_info_sql!(
+                $prefix,
+                ",
+(EXTRACT(EPOCH FROM deleted_at) * 1000)::BIGINT AS deleted_at_ms,
+(EXTRACT(EPOCH FROM purging_at) * 1000)::BIGINT AS purging_at_ms"
+            ),
             $suffix
         )
     };
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone, Default, FromRow)]
 pub struct RunInfoRow {
     pub project_id: String,
     pub run_id: String,
@@ -148,12 +144,35 @@ fn split_timed_run_rows(rows: Vec<TimedRunInfoRow>) -> TimedRunRows {
     }
 }
 
-async fn transaction_clock_ms(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> std::result::Result<i64, sqlx::Error> {
+/// PostgreSQL's wall clock, in epoch ms, also inside a transaction (whose NOW() stands still).
+async fn clock_ms(executor: impl sqlx::PgExecutor<'_>) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT")
-        .fetch_one(&mut **tx)
+        .fetch_one(executor)
         .await
+}
+
+/// Advances the version of what is discoverable across projects: the project list and Trash.
+async fn bump_global(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> sqlx::Result<u64> {
+    let version: i64 = sqlx::query_scalar(
+        "UPDATE global_seq SET version = version + 1 WHERE id = 1 RETURNING version",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(version as u64)
+}
+
+/// Advances the version of a project's run list, under [`lock_project`].
+async fn bump_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: &str,
+) -> sqlx::Result<u64> {
+    let version: i64 = sqlx::query_scalar(
+        "UPDATE projects SET version = version + 1 WHERE project_id = $1 RETURNING version",
+    )
+    .bind(project_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(version as u64)
 }
 
 /// Locks the project row, which every lifecycle write (InitRun, RenameRun, TerminateRun, Trash, Restore) takes before any run row. Lifecycle gates are per run, and InitRun, RenameRun and TerminateRun share theirs, so the gates do not keep these writes apart; this order keeps them out of a lock cycle.
@@ -192,16 +211,8 @@ pub struct TerminateRunOutcome {
 /// Canonical metadata for a run, including its reversible-deletion fields.
 #[derive(Debug, Clone, FromRow)]
 pub struct RunRecordRow {
-    pub project_id: String,
-    pub run_id: String,
-    pub run_name: String,
-    pub ordinal: i64,
-    pub created_at_ms: i64,
-    pub last_main_metric_at_ms: Option<i64>,
-    pub last_system_metric_at_ms: Option<i64>,
-    pub last_ingested_at_ms: Option<i64>,
-    pub terminated_at_ms: Option<i64>,
-    pub exit_code: Option<i32>,
+    #[sqlx(flatten)]
+    pub info: RunInfoRow,
     pub deleted_at_ms: Option<i64>,
     pub purging_at_ms: Option<i64>,
 }
@@ -216,42 +227,23 @@ pub enum RunLifecycleClass {
     Missing,
 }
 
+/// The lifecycle class of a run with a `runs` row.
 fn classify_lifecycle(
-    canonical_exists: bool,
-    was_purged: bool,
     deleted_at_ms: Option<i64>,
     purging_at_ms: Option<i64>,
-    is_expired: bool,
+    now_ms: i64,
 ) -> RunLifecycleClass {
-    if purging_at_ms.is_some() {
-        RunLifecycleClass::Purging
-    } else if deleted_at_ms.is_some() {
-        if is_expired {
-            RunLifecycleClass::Expired
-        } else {
-            RunLifecycleClass::Trashed
-        }
-    } else if canonical_exists {
-        RunLifecycleClass::Active
-    } else if was_purged {
-        RunLifecycleClass::Purged
-    } else {
-        RunLifecycleClass::Missing
+    match deleted_at_ms {
+        _ if purging_at_ms.is_some() => RunLifecycleClass::Purging,
+        Some(at) if at.saturating_add(TRASH_RETENTION_MS) <= now_ms => RunLifecycleClass::Expired,
+        Some(_) => RunLifecycleClass::Trashed,
+        None => RunLifecycleClass::Active,
     }
 }
 
 impl RunRecordRow {
     pub fn lifecycle_at(&self, now_ms: i64) -> RunLifecycleClass {
-        let is_expired = self.deleted_at_ms.is_some_and(|deleted_at_ms| {
-            deleted_at_ms.saturating_add(TRASH_RETENTION_MS) <= now_ms
-        });
-        classify_lifecycle(
-            true,
-            false,
-            self.deleted_at_ms,
-            self.purging_at_ms,
-            is_expired,
-        )
+        classify_lifecycle(self.deleted_at_ms, self.purging_at_ms, now_ms)
     }
 }
 
@@ -304,8 +296,8 @@ pub struct TrashMutationResult {
 
 pub struct TrashChunkOutcome {
     pub results: Vec<TrashMutationResult>,
-    pub bumped_project: Option<u64>,
-    pub bumped_global: Option<u64>,
+    /// The new project and global versions, when the chunk trashed any run.
+    pub bumped: Option<(u64, u64)>,
 }
 
 fn classify_trash_results(
@@ -348,22 +340,19 @@ fn classify_trash_results(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum RestoreMutationKind {
-    Restored,
+pub enum RestoreRunOutcome {
+    Restored(Box<RestoredRun>),
     AlreadyActive,
     NotFound,
     Expired,
 }
 
-pub struct RestoreMutationOutcome {
-    pub kind: RestoreMutationKind,
-    pub row: Option<RunRecordRow>,
+pub struct RestoredRun {
+    pub info: RunInfoRow,
     pub server_now_ms: i64,
-    /// New runs.version, present only for a successful restore.
-    pub bumped_run: Option<u64>,
-    pub bumped_project: Option<u64>,
-    pub bumped_global: Option<u64>,
+    pub bumped_run: u64,
+    pub bumped_project: u64,
+    pub bumped_global: u64,
 }
 
 pub struct PurgeClaimOutcome {
@@ -1049,24 +1038,41 @@ impl PgStore {
         .bind(run_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let mut bumped_global = None;
+        let mut bumped_run: Option<i64> = None;
         if let Some((deleted_at_ms, purging_at_ms, now_ms)) = existing {
-            let state = classify_lifecycle(
-                true,
-                false,
-                deleted_at_ms,
-                purging_at_ms,
-                deleted_at_ms.is_some_and(|deleted_at_ms| {
-                    deleted_at_ms.saturating_add(TRASH_RETENTION_MS) <= now_ms
-                }),
-            );
+            let state = classify_lifecycle(deleted_at_ms, purging_at_ms, now_ms);
             if state != RunLifecycleClass::Active {
                 return Err(InitRunError::NotInitializable {
                     key: RunKey::new(project_id, run_id),
                     state,
                 });
             }
-        }
-        if existing.is_none() {
+            if import_created_at_ms.is_none() {
+                // Re-init of an existing run (rare retry workflow). Clear the
+                // terminal exit signal and seed a fresh startup grace. Clear the
+                // prior execution's system heartbeat, which says nothing of this
+                // one's process (compute_status). Use wall-clock time here because
+                // the transaction may have waited on the project lock; PostgreSQL's
+                // NOW() is fixed at transaction start.
+                bumped_run = Some(
+                    sqlx::query_scalar(
+                        "UPDATE runs
+                         SET exit_code = NULL,
+                             terminated_at = NULL,
+                             last_main_metric_at = clock_timestamp(),
+                             last_system_metric_at = NULL,
+                             version = version + 1
+                         WHERE project_id = $1 AND run_id = $2 AND deleted_at IS NULL
+                         RETURNING version",
+                    )
+                    .bind(project_id)
+                    .bind(run_id)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                );
+            }
+        } else {
             let was_purged: bool = sqlx::query_scalar(
                 "SELECT EXISTS(
                     SELECT 1 FROM purged_runs WHERE project_id = $1 AND run_id = $2
@@ -1082,12 +1088,9 @@ impl PgStore {
                     state: RunLifecycleClass::Purged,
                 });
             }
-        }
 
-        // Allocate from a durable high-water mark only for a genuinely new
-        // identity. Purging the highest run can therefore never reuse its
-        // human-facing number.
-        let inserted_ordinal: Option<(i64,)> = if existing.is_none() {
+            // Allocate from a durable high-water mark. Purging the highest run
+            // can therefore never reuse its human-facing number.
             let ordinal: i64 = sqlx::query_scalar(
                 "UPDATE projects
                  SET next_run_ordinal = next_run_ordinal + 1
@@ -1097,29 +1100,18 @@ impl PgStore {
             .bind(project_id)
             .fetch_one(&mut *tx)
             .await?;
-            Some(
-                sqlx::query_as(
-                    "INSERT INTO runs (project_id, run_id, run_name, ordinal, created_at)
-                     VALUES ($1, $2, $3, $4,
-                             COALESCE(to_timestamp($5::BIGINT / 1000.0), NOW()))
-                     RETURNING ordinal",
-                )
-                .bind(project_id)
-                .bind(run_id)
-                .bind(run_name)
-                .bind(ordinal)
-                .bind(import_created_at_ms)
-                .fetch_one(&mut *tx)
-                .await?,
+            sqlx::query(
+                "INSERT INTO runs (project_id, run_id, run_name, ordinal, created_at)
+                 VALUES ($1, $2, $3, $4,
+                         COALESCE(to_timestamp($5::BIGINT / 1000.0), NOW()))",
             )
-        } else {
-            None
-        };
-
-        let newly_created = inserted_ordinal.is_some();
-        // A project is listed while it has any runs row, so discovery changes when this insert gives it its only one.
-        let mut bumped_global: Option<i64> = None;
-        if newly_created {
+            .bind(project_id)
+            .bind(run_id)
+            .bind(run_name)
+            .bind(ordinal)
+            .bind(import_created_at_ms)
+            .execute(&mut *tx)
+            .await?;
             let run_rows: i64 = sqlx::query_scalar(
                 "INSERT INTO project_activity (project_id, run_rows) VALUES ($1, 1)
                  ON CONFLICT (project_id)
@@ -1129,49 +1121,13 @@ impl PgStore {
             .bind(project_id)
             .fetch_one(&mut *tx)
             .await?;
+            // A project is listed while it has any runs row, so discovery changes when this insert gives it its only one.
             if run_rows == 1 {
-                bumped_global = Some(
-                    sqlx::query_scalar(
-                        "UPDATE global_seq SET version = version + 1 WHERE id = 1 RETURNING version",
-                    )
-                    .fetch_one(&mut *tx)
-                    .await?,
-                );
+                bumped_global = Some(bump_global(&mut tx).await?);
             }
         }
-        let mut bumped_run: Option<i64> = None;
-        if !newly_created && import_created_at_ms.is_none() {
-            // Re-init of an existing run (rare retry workflow). Clear the
-            // terminal exit signal and seed a fresh startup grace. Clear the
-            // prior execution's system heartbeat, which says nothing of this
-            // one's process (compute_status). Use wall-clock time here because
-            // the transaction may have waited on the project lock; PostgreSQL's
-            // NOW() is fixed at transaction start.
-            bumped_run = Some(
-                sqlx::query_scalar(
-                    "UPDATE runs
-                     SET exit_code = NULL,
-                         terminated_at = NULL,
-                         last_main_metric_at = clock_timestamp(),
-                         last_system_metric_at = NULL,
-                         version = version + 1
-                     WHERE project_id = $1 AND run_id = $2 AND deleted_at IS NULL
-                     RETURNING version",
-                )
-                .bind(project_id)
-                .bind(run_id)
-                .fetch_one(&mut *tx)
-                .await?,
-            );
-        }
         // Project bump in BOTH cases: a new run changes the run list; a re-init changes a run's list-level state (terminal -> derived). Either way the fresh liveness baseline re-enters the status watcher's candidate window, but its 5s tick is not prompt — the bump here is the immediate signal, the watcher's is the occasionally-redundant backup.
-        let bumped_project: i64 = sqlx::query_scalar(
-            "UPDATE projects SET version = version + 1
-             WHERE project_id = $1 RETURNING version",
-        )
-        .bind(project_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let bumped_project = bump_project(&mut tx, project_id).await?;
 
         // Read back the canonical row (either freshly inserted or pre-existing).
         let row: RunInfoRow = sqlx::query_as(run_info_sql!(
@@ -1182,7 +1138,7 @@ impl PgStore {
         .bind(run_id)
         .fetch_one(&mut *tx)
         .await?;
-        let server_now_ms = transaction_clock_ms(&mut tx).await?;
+        let server_now_ms = clock_ms(&mut *tx).await?;
 
         let writer_epoch: Option<i64> = sqlx::query_scalar(
             "UPDATE runs
@@ -1206,8 +1162,8 @@ impl PgStore {
             row,
             writer_epoch: writer_epoch as u32,
             server_now_ms,
-            bumped_global: bumped_global.map(|v| v as u64),
-            bumped_project: bumped_project as u64,
+            bumped_global,
+            bumped_project,
             bumped_run: bumped_run.map(|v| v as u64),
         })
     }
@@ -1356,15 +1312,7 @@ impl PgStore {
             != 0;
 
         let bumped_project = if changed {
-            Some(
-                sqlx::query_scalar(
-                    "UPDATE projects SET version = version + 1
-                     WHERE project_id = $1 RETURNING version",
-                )
-                .bind(project_id)
-                .fetch_one(&mut *tx)
-                .await?,
-            )
+            Some(bump_project(&mut tx, project_id).await?)
         } else {
             None
         };
@@ -1378,13 +1326,13 @@ impl PgStore {
         .bind(run_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let server_now_ms = transaction_clock_ms(&mut tx).await?;
+        let server_now_ms = clock_ms(&mut *tx).await?;
 
         tx.commit().await?;
         Ok(row.map(|row| RenameRunOutcome {
             row,
             server_now_ms,
-            bumped_project: bumped_project.map(|version: i64| version as u64),
+            bumped_project,
         }))
     }
 
@@ -1429,17 +1377,10 @@ impl PgStore {
 
         let mut outcome = None;
         if let Some((run_version, run_name)) = run {
-            let project_version: i64 = sqlx::query_scalar(
-                "UPDATE projects SET version = version + 1
-                 WHERE project_id = $1 RETURNING version",
-            )
-            .bind(project_id)
-            .fetch_one(&mut *tx)
-            .await?;
             outcome = Some(TerminateRunOutcome {
                 run_name,
                 bumped_run: run_version as u64,
-                bumped_project: project_version as u64,
+                bumped_project: bump_project(&mut tx, project_id).await?,
             });
         }
 
@@ -1656,34 +1597,27 @@ impl PgStore {
     /// Upsert newly observed metrics into the registry. The type can only
     /// ever upgrade along CDN < NUMERIC < TEXT_STREAM — the precedence the
     /// old ClickHouse multiIf encoded (a metric with both text and values
-    /// is a text stream). Rows are (project_id, run_id, metric_name,
-    /// metric_type). Returns the distinct run_ids whose registry actually
+    /// is a text stream). Rows are (project_id, run_id, metric_name, kind).
+    /// Returns the distinct run_ids whose registry actually
     /// changed (row inserted or type upgraded) — the push signal for
     /// clients to re-list those runs' metrics.
     pub async fn register_run_metrics(
         &self,
-        rows: &[(String, String, String, String)],
+        rows: &[(String, String, String, MetricKind)],
     ) -> Result<Vec<String>> {
         if rows.is_empty() {
             return Ok(Vec::new());
-        }
-        if let Some(metric_type) = rows
-            .iter()
-            .map(|row| row.3.as_str())
-            .find(|metric_type| !matches!(*metric_type, "CDN" | "NUMERIC" | "TEXT_STREAM"))
-        {
-            anyhow::bail!("invalid metric registry type {metric_type:?}");
         }
         let pids: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
         let rids: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
         let names: Vec<&str> = rows.iter().map(|r| r.2.as_str()).collect();
         let types: Vec<&str> = rows.iter().map(|r| r.3.as_str()).collect();
         let mut attempted = Attempted::new();
-        for (project_id, run_id, metric_name, metric_type) in rows {
+        for (project_id, run_id, metric_name, kind) in rows {
             attempted
                 .entry((project_id, run_id))
                 .or_default()
-                .push((metric_name, MetricKind::parse(metric_type)));
+                .push((metric_name, *kind));
         }
         let registration = self.registry.begin_registration(attempted);
         let changed: Vec<(String,)> = sqlx::query_as(
@@ -1722,7 +1656,7 @@ impl PgStore {
         &self,
         project_id: &str,
         run_ids: &[String],
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, MetricKind)>> {
         let lookup = self.registry.lookup(project_id, run_ids);
         metrics::counter!("mkdb2_registry_cache_lookups_total", "result" => "hit")
             .increment(lookup.hits.len() as u64);
@@ -1822,12 +1756,12 @@ impl PgStore {
         query.persistent(false).fetch(&self.pool)
     }
 
-    /// (metric_name, metric_type) for one run, name-ordered.
+    /// (metric name, kind) for one run, name-ordered.
     pub async fn list_run_metrics(
         &self,
         project_id: &str,
         run_id: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, MetricKind)>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT metric_name, metric_type FROM run_metrics
              WHERE project_id = $1 AND run_id = $2
@@ -1837,7 +1771,10 @@ impl PgStore {
         .bind(run_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .map(|(name, metric_type)| (name, MetricKind::parse(&metric_type)))
+            .collect())
     }
 
     /// Projects with at least one runs row, in Trash or not, ordered by id.
@@ -1888,7 +1825,7 @@ impl PgStore {
             String,
             Option<i64>,
             Option<i64>,
-            bool,
+            i64,
             bool,
             Option<i64>,
         );
@@ -1896,12 +1833,7 @@ impl PgStore {
             "SELECT wanted.project_id, wanted.run_id,
                     (EXTRACT(EPOCH FROM runs.deleted_at) * 1000)::BIGINT AS deleted_at_ms,
                     (EXTRACT(EPOCH FROM runs.purging_at) * 1000)::BIGINT AS purging_at_ms,
-                    COALESCE(
-                      runs.deleted_at + ($3::BIGINT * INTERVAL '1 millisecond')
-                        <= clock_timestamp(),
-                      FALSE
-                    )
-                      AS is_expired,
+                    (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT AS now_ms,
                     purged_runs.run_id IS NOT NULL AS was_purged,
                     runs.version
              FROM UNNEST($1::TEXT[], $2::TEXT[]) AS wanted(project_id, run_id)
@@ -1912,22 +1844,18 @@ impl PgStore {
         )
         .bind(&project_ids)
         .bind(&run_ids)
-        .bind(TRASH_RETENTION_MS)
         .fetch_all(&self.pool)
         .await?;
 
         let mut classes = HashMap::with_capacity(keys.len());
-        for (project_id, run_id, deleted_at_ms, purging_at_ms, is_expired, was_purged, version) in
-            rows
+        for (project_id, run_id, deleted_at_ms, purging_at_ms, now_ms, was_purged, version) in rows
         {
             // runs.version is NOT NULL, so it is present exactly when the canonical row is.
-            let class = classify_lifecycle(
-                version.is_some(),
-                was_purged,
-                deleted_at_ms,
-                purging_at_ms,
-                is_expired,
-            );
+            let class = match version {
+                Some(_) => classify_lifecycle(deleted_at_ms, purging_at_ms, now_ms),
+                None if was_purged => RunLifecycleClass::Purged,
+                None => RunLifecycleClass::Missing,
+            };
             classes.insert(
                 RunKey::new(project_id, run_id),
                 (class, version.unwrap_or(0) as u64),
@@ -1985,18 +1913,33 @@ impl PgStore {
         Ok(versions)
     }
 
-    pub async fn lifecycle_snapshot(&self) -> Result<LifecycleSnapshot> {
+    /// A read-only repeatable-read transaction, with the global version and the wall clock it starts at.
+    async fn begin_snapshot(
+        &self,
+    ) -> Result<(
+        sqlx::Transaction<'static, sqlx::Postgres>,
+        LifecycleSnapshot,
+    )> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
         let (global_version, server_now_ms): (i64, i64) = sqlx::query_as(
-            "SELECT version,
-                    (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
+            "SELECT version, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              FROM global_seq WHERE id = 1",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(LifecycleSnapshot {
+        let snapshot = LifecycleSnapshot {
             global_version: global_version as u64,
             server_now_ms,
-        })
+        };
+        Ok((tx, snapshot))
+    }
+
+    /// PostgreSQL's wall clock, in epoch ms.
+    pub async fn clock_ms(&self) -> Result<i64> {
+        Ok(clock_ms(&self.pool).await?)
     }
 
     /// Trash one chunk in one transaction. The public RPC takes up to MAX_REQUEST_RUN_IDS (query.rs) positions; QueryService feeds this method chunks of 256 of them and continues after a failed chunk.
@@ -2041,24 +1984,23 @@ impl PgStore {
         .bind(run_ids)
         .fetch_all(&mut *tx)
         .await?;
-        let now_ms = transaction_clock_ms(&mut tx).await?;
+        let now_ms = clock_ms(&mut *tx).await?;
 
         let before_by_id: HashMap<String, RunRecordRow> = before
             .into_iter()
-            .map(|row| (row.run_id.clone(), row))
+            .map(|row| (row.info.run_id.clone(), row))
             .collect();
         let active_ids: Vec<String> = before_by_id
             .values()
             .filter(|row| row.lifecycle_at(now_ms) == RunLifecycleClass::Active)
-            .map(|row| row.run_id.clone())
+            .map(|row| row.info.run_id.clone())
             .collect();
         let active_ingested_ms: Vec<Option<i64>> = active_ids
             .iter()
             .map(|run_id| pending_last_ingested_at_ms.get(run_id).copied())
             .collect();
 
-        let mut bumped_project = None;
-        let mut bumped_global = None;
+        let mut bumped = None;
         if !active_ids.is_empty() {
             sqlx::query(
                 "UPDATE runs
@@ -2082,20 +2024,8 @@ impl PgStore {
             .bind(&active_ingested_ms)
             .execute(&mut *tx)
             .await?;
-            let version: i64 = sqlx::query_scalar(
-                "UPDATE projects SET version = version + 1
-                 WHERE project_id = $1 RETURNING version",
-            )
-            .bind(project_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            bumped_project = Some(version as u64);
-            let global: i64 = sqlx::query_scalar(
-                "UPDATE global_seq SET version = version + 1 WHERE id = 1 RETURNING version",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            bumped_global = Some(global as u64);
+            let project = bump_project(&mut tx, project_id).await?;
+            bumped = Some((project, bump_global(&mut tx).await?));
         }
 
         let purged: HashSet<String> = sqlx::query_scalar(
@@ -2111,18 +2041,10 @@ impl PgStore {
         let results = classify_trash_results(run_ids, &before_by_id, &purged, now_ms);
 
         tx.commit().await?;
-        Ok(TrashChunkOutcome {
-            results,
-            bumped_project,
-            bumped_global,
-        })
+        Ok(TrashChunkOutcome { results, bumped })
     }
 
-    pub async fn restore_run(
-        &self,
-        project_id: &str,
-        run_id: &str,
-    ) -> Result<RestoreMutationOutcome> {
+    pub async fn restore_run(&self, project_id: &str, run_id: &str) -> Result<RestoreRunOutcome> {
         let mut tx = self.pool.begin().await?;
         lock_project(&mut tx, project_id).await?;
         let before: Option<RunRecordRow> = sqlx::query_as(run_record_sql!(
@@ -2133,7 +2055,7 @@ impl PgStore {
         .bind(run_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let now_ms = transaction_clock_ms(&mut tx).await?;
+        let now_ms = clock_ms(&mut *tx).await?;
 
         let Some(before) = before else {
             let purged: bool = sqlx::query_scalar(
@@ -2146,31 +2068,17 @@ impl PgStore {
             .fetch_one(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Ok(RestoreMutationOutcome {
-                kind: if purged {
-                    RestoreMutationKind::Expired
-                } else {
-                    RestoreMutationKind::NotFound
-                },
-                row: None,
-                server_now_ms: now_ms,
-                bumped_run: None,
-                bumped_project: None,
-                bumped_global: None,
+            return Ok(if purged {
+                RestoreRunOutcome::Expired
+            } else {
+                RestoreRunOutcome::NotFound
             });
         };
 
         match before.lifecycle_at(now_ms) {
             RunLifecycleClass::Active => {
                 tx.commit().await?;
-                Ok(RestoreMutationOutcome {
-                    kind: RestoreMutationKind::AlreadyActive,
-                    row: None,
-                    server_now_ms: now_ms,
-                    bumped_run: None,
-                    bumped_project: None,
-                    bumped_global: None,
-                })
+                Ok(RestoreRunOutcome::AlreadyActive)
             }
             RunLifecycleClass::Trashed => {
                 // Advance past the synthetic `stored + 1` generation that an
@@ -2197,55 +2105,28 @@ impl PgStore {
                         "cannot restore {project_id}/{run_id}: run version counter has no terminal-generation headroom"
                     )
                 })?;
-                let project: i64 = sqlx::query_scalar(
-                    "UPDATE projects SET version = version + 1
-                     WHERE project_id = $1 RETURNING version",
-                )
-                .bind(project_id)
-                .fetch_one(&mut *tx)
-                .await?;
-                let global: i64 = sqlx::query_scalar(
-                    "UPDATE global_seq SET version = version + 1 WHERE id = 1 RETURNING version",
-                )
-                .fetch_one(&mut *tx)
-                .await?;
-                let server_now_ms = transaction_clock_ms(&mut tx).await?;
+                let bumped_project = bump_project(&mut tx, project_id).await?;
+                let bumped_global = bump_global(&mut tx).await?;
+                let server_now_ms = clock_ms(&mut *tx).await?;
                 tx.commit().await?;
-                Ok(RestoreMutationOutcome {
-                    kind: RestoreMutationKind::Restored,
+                Ok(RestoreRunOutcome::Restored(Box::new(RestoredRun {
                     // The locked pre-update row has all event metadata.
-                    row: Some(before),
+                    info: before.info,
                     server_now_ms,
-                    bumped_run: Some(restored_run_version as u64),
-                    bumped_project: Some(project as u64),
-                    bumped_global: Some(global as u64),
-                })
+                    bumped_run: restored_run_version as u64,
+                    bumped_project,
+                    bumped_global,
+                })))
             }
             _ => {
                 tx.commit().await?;
-                Ok(RestoreMutationOutcome {
-                    kind: RestoreMutationKind::Expired,
-                    row: None,
-                    server_now_ms: now_ms,
-                    bumped_run: None,
-                    bumped_project: None,
-                    bumped_global: None,
-                })
+                Ok(RestoreRunOutcome::Expired)
             }
         }
     }
 
     pub async fn list_trash(&self, query: TrashListQuery) -> Result<TrashListPage> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        let (global_version, server_now_ms): (i64, i64) = sqlx::query_as(
-            "SELECT version, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
-             FROM global_seq WHERE id = 1",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let (mut tx, snapshot) = self.begin_snapshot().await?;
         let total_count: Option<i64> = if matches!(&query, TrashListQuery::Page { after: None, .. })
         {
             Some(
@@ -2322,9 +2203,9 @@ impl PgStore {
                 rows.last().and_then(|row| {
                     row.deleted_at_ms.map(|deleted_at_ms| TrashPageCursor {
                         purge_at_ms: deleted_at_ms.saturating_add(TRASH_RETENTION_MS),
-                        project_id: row.project_id.clone(),
-                        ordinal: row.ordinal,
-                        run_id: row.run_id.clone(),
+                        project_id: row.info.project_id.clone(),
+                        ordinal: row.info.ordinal,
+                        run_id: row.info.run_id.clone(),
                     })
                 })
             }
@@ -2333,10 +2214,7 @@ impl PgStore {
         tx.commit().await?;
         Ok(TrashListPage {
             rows,
-            snapshot: LifecycleSnapshot {
-                global_version: global_version as u64,
-                server_now_ms,
-            },
+            snapshot,
             total_count: total_count.map(|count| count as u64),
             next,
         })
@@ -2366,16 +2244,7 @@ impl PgStore {
         project_id: &str,
         run_id: &str,
     ) -> Result<Option<(RunRecordRow, LifecycleSnapshot)>> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await?;
-        let (global_version, server_now_ms): (i64, i64) = sqlx::query_as(
-            "SELECT version, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
-             FROM global_seq WHERE id = 1",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let (mut tx, snapshot) = self.begin_snapshot().await?;
         let row: Option<RunRecordRow> = sqlx::query_as(run_record_sql!(
             "SELECT",
             " FROM runs WHERE project_id = $1 AND run_id = $2"
@@ -2385,15 +2254,7 @@ impl PgStore {
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(row.map(|row| {
-            (
-                row,
-                LifecycleSnapshot {
-                    global_version: global_version as u64,
-                    server_now_ms,
-                },
-            )
-        }))
+        Ok(row.map(|row| (row, snapshot)))
     }
 
     /// Current physically-deletable backlog and age of its oldest recovery
@@ -2507,12 +2368,7 @@ impl PgStore {
         let bumped_global = if newly_claimed.is_empty() {
             None
         } else {
-            let version: i64 = sqlx::query_scalar(
-                "UPDATE global_seq SET version = version + 1 WHERE id = 1 RETURNING version",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            Some(version as u64)
+            Some(bump_global(&mut tx).await?)
         };
         tx.commit().await?;
         let terminal_versions = rows
@@ -2605,12 +2461,7 @@ impl PgStore {
             .bind(deleted as i64)
             .execute(&mut *tx)
             .await?;
-            let version: i64 = sqlx::query_scalar(
-                "UPDATE global_seq SET version = version + 1 WHERE id = 1 RETURNING version",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            Some(version as u64)
+            Some(bump_global(&mut tx).await?)
         };
         tx.commit().await?;
         Ok(bumped_global)
@@ -2724,16 +2575,7 @@ mod lifecycle_tests {
 
     fn record(deleted_at_ms: Option<i64>, purging_at_ms: Option<i64>) -> RunRecordRow {
         RunRecordRow {
-            project_id: "p".into(),
-            run_id: "r".into(),
-            run_name: "run".into(),
-            ordinal: 1,
-            created_at_ms: 0,
-            last_main_metric_at_ms: None,
-            last_system_metric_at_ms: None,
-            last_ingested_at_ms: None,
-            terminated_at_ms: None,
-            exit_code: None,
+            info: RunInfoRow::default(),
             deleted_at_ms,
             purging_at_ms,
         }
@@ -2760,38 +2602,10 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn lifecycle_precedence_is_shared_by_rows_and_lookup_results() {
-        assert_eq!(
-            classify_lifecycle(false, false, None, None, false),
-            RunLifecycleClass::Missing
-        );
-        assert_eq!(
-            classify_lifecycle(false, true, None, None, false),
-            RunLifecycleClass::Purged
-        );
-        assert_eq!(
-            classify_lifecycle(true, true, None, None, false),
-            RunLifecycleClass::Active
-        );
-        assert_eq!(
-            classify_lifecycle(true, false, Some(1_000), None, false),
-            RunLifecycleClass::Trashed
-        );
-        assert_eq!(
-            classify_lifecycle(true, false, Some(1_000), None, true),
-            RunLifecycleClass::Expired
-        );
-        assert_eq!(
-            classify_lifecycle(true, false, Some(1_000), Some(2_000), false),
-            RunLifecycleClass::Purging
-        );
-    }
-
-    #[test]
     fn duplicate_trash_positions_report_only_one_transition() {
         let active = record(None, None);
-        let run_ids = vec![active.run_id.clone(); 257];
-        let before_by_id = HashMap::from([(active.run_id.clone(), active)]);
+        let run_ids = vec![active.info.run_id.clone(); 257];
+        let before_by_id = HashMap::from([(active.info.run_id.clone(), active)]);
 
         let results = classify_trash_results(&run_ids, &before_by_id, &HashSet::new(), 123);
 
@@ -2818,20 +2632,6 @@ mod lifecycle_tests {
         assert!((MAX_RESTORABLE_RUN_VERSION + 1)
             .checked_add(RESTORE_VERSION_INCREMENT)
             .is_none());
-    }
-
-    #[tokio::test]
-    async fn registry_rejects_unknown_types_before_querying_postgres() {
-        let error = PgStore::test_store()
-            .register_run_metrics(&[(
-                "project".into(),
-                "run".into(),
-                "metric".into(),
-                "BOGUS".into(),
-            )])
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("invalid metric registry type"));
     }
 }
 
@@ -3585,20 +3385,22 @@ mod live_pg_tests {
             project_id.clone(),
             run_id.clone(),
             "metric".to_string(),
-            "CDN".to_string(),
+            MetricKind::Cdn,
         );
         let orphan = (
             project_id.clone(),
             orphan_run_id.clone(),
             "ghost".to_string(),
-            "TEXT_STREAM".to_string(),
+            MetricKind::TextStream,
         );
         anyhow::ensure!(
             store.register_run_metrics(&[cdn.clone(), orphan]).await? == vec![run_id.clone()]
         );
-        let listed = |metric_type: &str| vec![("metric".to_string(), metric_type.to_string())];
+        let listed = |kind| vec![("metric".to_string(), kind)];
         let runs = std::slice::from_ref(&run_id);
-        anyhow::ensure!(store.list_run_set_metrics(&project_id, runs).await? == listed("CDN"));
+        anyhow::ensure!(
+            store.list_run_set_metrics(&project_id, runs).await? == listed(MetricKind::Cdn)
+        );
         anyhow::ensure!(store
             .register_run_metrics(std::slice::from_ref(&cdn))
             .await?
@@ -3608,21 +3410,23 @@ mod live_pg_tests {
             project_id.clone(),
             run_id.clone(),
             "metric".to_string(),
-            "NUMERIC".to_string(),
+            MetricKind::Numeric,
         );
         anyhow::ensure!(store.register_run_metrics(&[numeric]).await? == vec![run_id.clone()]);
-        anyhow::ensure!(store.list_run_set_metrics(&project_id, runs).await? == listed("NUMERIC"));
+        anyhow::ensure!(
+            store.list_run_set_metrics(&project_id, runs).await? == listed(MetricKind::Numeric)
+        );
         anyhow::ensure!(store.register_run_metrics(&[cdn]).await?.is_empty());
 
         let text = (
             project_id.clone(),
             run_id.clone(),
             "metric".to_string(),
-            "TEXT_STREAM".to_string(),
+            MetricKind::TextStream,
         );
         anyhow::ensure!(store.register_run_metrics(&[text]).await? == vec![run_id.clone()]);
         anyhow::ensure!(
-            store.list_run_set_metrics(&project_id, runs).await? == listed("TEXT_STREAM")
+            store.list_run_set_metrics(&project_id, runs).await? == listed(MetricKind::TextStream)
         );
 
         let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -3674,15 +3478,18 @@ mod live_pg_tests {
                 .bind(&run_ids)
                 .fetch_all(&pool)
                 .await?;
-                anyhow::Ok(rows)
+                let kinds = rows
+                    .into_iter()
+                    .map(|(name, t)| (name, MetricKind::parse(&t)));
+                anyhow::Ok(kinds.collect::<Vec<_>>())
             }
         };
-        let row = |run_id: &str, name: &str, metric_type: &str| {
+        let row = |run_id: &str, name: &str, kind: MetricKind| {
             (
                 project_id.clone(),
                 run_id.to_string(),
                 name.to_string(),
-                metric_type.to_string(),
+                kind,
             )
         };
         let mut rows = Vec::new();
@@ -3690,16 +3497,20 @@ mod live_pg_tests {
             store
                 .init_run(&project_id, run_id, "cache test", None)
                 .await?;
-            rows.push(row(run_id, "loss", "NUMERIC"));
-            rows.push(row(run_id, &format!("only/{i}"), "CDN"));
+            rows.push(row(run_id, "loss", MetricKind::Numeric));
+            rows.push(row(run_id, &format!("only/{i}"), MetricKind::Cdn));
             if i % 7 == 0 {
-                rows.push(row(run_id, "Log", "TEXT_STREAM"));
+                rows.push(row(run_id, "Log", MetricKind::TextStream));
             }
             // One name logged as different types by different runs lists as the highest.
             rows.push(row(
                 run_id,
                 "mixed",
-                if i % 2 == 0 { "CDN" } else { "NUMERIC" },
+                if i % 2 == 0 {
+                    MetricKind::Cdn
+                } else {
+                    MetricKind::Numeric
+                },
             ));
         }
         store.register_run_metrics(&rows).await?;
@@ -3739,14 +3550,14 @@ mod live_pg_tests {
         // A registration reaches the cached lists: a new name, and an upgrade of an existing one.
         store
             .register_run_metrics(&[
-                row(&run_ids[3], "new", "CDN"),
-                row(&run_ids[4], "only/4", "NUMERIC"),
+                row(&run_ids[3], "new", MetricKind::Cdn),
+                row(&run_ids[4], "only/4", MetricKind::Numeric),
             ])
             .await?;
         let cached = store.list_run_set_metrics(&project_id, &subset).await?;
         anyhow::ensure!(cached == sql(subset.clone()).await?);
-        anyhow::ensure!(cached.contains(&("new".into(), "CDN".into())));
-        anyhow::ensure!(cached.contains(&("only/4".into(), "NUMERIC".into())));
+        anyhow::ensure!(cached.contains(&("new".into(), MetricKind::Cdn)));
+        anyhow::ensure!(cached.contains(&("only/4".into(), MetricKind::Numeric)));
 
         // Purging cascades the registry rows away and drops the cached lists.
         let purged: Vec<&str> = run_ids[..10].iter().map(String::as_str).collect();
@@ -3760,13 +3571,13 @@ mod live_pg_tests {
         store.finalize_purged_runs(&project_id, &purged).await?;
         let cached = store.list_run_set_metrics(&project_id, &subset).await?;
         anyhow::ensure!(cached == sql(subset.clone()).await?);
-        anyhow::ensure!(!cached.contains(&("new".into(), "CDN".into())));
+        anyhow::ensure!(!cached.contains(&("new".into(), MetricKind::Cdn)));
 
         // A fill over the limit merges instead, answers as the cache does, leaves nothing cached, and marks the project so later requests merge directly.
         let remaining = run_ids[10..70].to_vec();
         let expected = store.list_run_set_metrics(&project_id, &remaining).await?;
         anyhow::ensure!(expected == sql(remaining.clone()).await?);
-        anyhow::ensure!(expected.contains(&("mixed".into(), "NUMERIC".into())));
+        anyhow::ensure!(expected.contains(&("mixed".into(), MetricKind::Numeric)));
         let requested = run_ids[10..WHOLE_PROJECT_MIN_MISSES + 10].to_vec();
         // The smaller limit overflows on the empty lists alone; the larger one mid-stream.
         for budget in [1_000, 30_000] {
@@ -4011,12 +3822,12 @@ mod live_pg_tests {
             .get_run(&project_id, &missing_id)
             .await?
             .context("NULL-snapshot fixture disappeared")?;
-        anyhow::ensure!(missing.last_ingested_at_ms.is_none());
+        anyhow::ensure!(missing.info.last_ingested_at_ms.is_none());
         let (newer, _) = store
             .get_run(&project_id, &newer_id)
             .await?
             .context("GREATEST fixture disappeared")?;
-        anyhow::ensure!(newer.last_ingested_at_ms == Some(stored_ingested_at_ms));
+        anyhow::ensure!(newer.info.last_ingested_at_ms == Some(stored_ingested_at_ms));
 
         store.delete_live_projects(&[project_id]).await?;
         Ok(())
@@ -4505,7 +4316,7 @@ mod live_pg_tests {
             let actual = page
                 .rows
                 .iter()
-                .map(|row| format!("{}/{}", row.project_id, row.run_id))
+                .map(|row| format!("{}/{}", row.info.project_id, row.info.run_id))
                 .collect::<Vec<_>>();
             anyhow::ensure!(
                 actual == *expected,

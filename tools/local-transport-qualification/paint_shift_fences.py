@@ -30,7 +30,7 @@ def checks(page, url: str) -> None:
     fixture.serve(page)
     # Start with every marker off to avoid chart requests for the initial runs.
     page.add_init_script(
-        f"localStorage.setItem({json.dumps(f'kymo_selected_runs_v2_{PROJECT}')}, '[]')"
+        f"localStorage.setItem({json.dumps(f'kymo_hidden_runs_{PROJECT}')}, {json.dumps(json.dumps(fixture.runs))})"
     )
     page.goto(f"{url.rstrip('/')}/{PROJECT}/", wait_until="domcontentloaded")
     page.wait_for_selector(".sidebar-run", timeout=30_000)

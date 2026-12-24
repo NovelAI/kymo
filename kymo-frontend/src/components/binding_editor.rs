@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 use crate::components::metric_rect::rect_title;
 use crate::components::options_editor::{
-    AxisFields, EditorSection, SmoothingFields, OPTIONS_ID_PREFIX,
+    AxisFields, EditorSection, NumberBox, SmoothingFields, OPTIONS_ID_PREFIX,
 };
 use crate::components::options_panel::OptionsPanel;
 use crate::components::sidebar::{sidebar_needs_run_ordinals, sidebar_run_label};
@@ -528,17 +528,12 @@ pub fn BindingEditor(
             div { class: "editor-options",
                 div { class: "binding-field", "data-help": crate::help::WIDTH,
                     label { r#for: "{OPTIONS_ID_PREFIX}-width", "Width" }
-                    input {
+                    NumberBox {
                         id: "{OPTIONS_ID_PREFIX}-width",
-                        r#type: "number",
-                        min: "1",
-                        max: "{max_columns}",
-                        value: draft_opts.read().column_span.clamp(1, max_columns).to_string(),
-                        oninput: move |e: Event<FormData>| {
-                            if let Ok(v) = e.value().parse::<u32>() {
-                                draft_opts.write().column_span = v.clamp(1, max_columns);
-                            }
-                        },
+                        min: 1,
+                        max: max_columns,
+                        value: draft_opts.read().column_span.clamp(1, max_columns),
+                        onwrite: move |span| draft_opts.write().column_span = span,
                     }
                 }
             }

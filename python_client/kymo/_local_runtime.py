@@ -280,7 +280,6 @@ def open_local_run(
     run_id: str,
     *,
     expected_installation_uuid: str,
-    timeout: float = 600.0,
 ) -> str:
     """Wake the local stack, open its dashboard, and return the stable, non-secret URL.
 
@@ -288,6 +287,7 @@ def open_local_run(
     still succeeds and the returned URL is the thing to forward and open.
     """
     launcher = _launcher_path()
+    timeout = _ensure_timeout()
     command = [
         launcher,
         "open",

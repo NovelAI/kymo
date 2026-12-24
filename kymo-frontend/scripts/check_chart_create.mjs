@@ -422,7 +422,7 @@ test("a kept run's envelope counts even when its smoothed line is empty", () => 
   });
   assert.equal(c.series[3]._focus, true, "the late run's min edge");
   assert.equal(c.series[1].alpha, 0.25);
-  // Zoom past the run. Only the smoothing margin still has its samples.
+  // New data in which the run has no point.
   c.setData(p.window.__kymo_hp.nullGaps([[10, 20], early, early, gap, gap, early, gap]));
   assert.equal(c.series[1].alpha, 1, "the other run's data cannot keep this chart dimmed");
 });

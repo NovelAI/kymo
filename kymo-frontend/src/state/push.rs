@@ -16,13 +16,13 @@ fn refresh_direct_run(state: DashboardState) {
     }
 }
 
-/// Run ids for the version catch-up polls, grouped by project (the server answers for one project per call). Scopes expand each binding's runs with `run_ref_ids`, as chart resolution does, so what gets polled is exactly what charts can render — All-bound charts (every run regardless of selection) and cross-project Specific refs included. Any of these can hold a run that terminated while no connection existed and will never push again.
+/// Run ids for the version catch-up polls, grouped by project (the server answers for one project per call). Scopes expand each binding's runs with `run_ref_ids`, as chart resolution does, so what gets polled is exactly what charts can render — All-bound charts (every run, hidden ones included) and cross-project Specific refs included. Any of these can hold a run that terminated while no connection existed and will never push again.
 fn poll_scopes(state: &DashboardState) -> Vec<(String, Vec<String>)> {
     // Built from peeks, not the dashboard's shared context: this must not subscribe, and a dirty Memo::peek is not authoritative.
     let ctx = ViewContext::new(
         state.project_id.peek().clone(),
         state.current_run.peek().clone(),
-        &state.selected_runs.peek(),
+        &state.hidden_runs.peek(),
         state.runs.peek().iter().map(|r| r.run_id.clone()).collect(),
     );
     scopes_for(&ctx, state.layout_config.peek().as_ref())
@@ -214,7 +214,7 @@ fn layout_project_scope(current_project: &str, layout: Option<&LayoutConfig>) ->
 /// CURRENT project's version refreshes the direct point view and the list when its snapshot does not already cover that version. Global-only reaper changes
 /// refresh that point view only while it displays a deleted run. On resync
 /// (per socket (re)connect — the first seeds the page's initial fetches — or
-/// a server-flagged event loss) it advances `resync_gen` to the transport
+/// flagged by the server: lost events, or over five minutes hidden) it advances `resync_gen` to the transport
 /// generation and polls the authoritative versions for each project in the page's scope.
 #[component]
 pub fn PushBridge() -> Element {

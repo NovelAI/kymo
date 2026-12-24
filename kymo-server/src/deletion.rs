@@ -20,6 +20,7 @@ use crate::pg::PgStore;
 use anyhow::{Context, Result};
 
 const DEFAULT_BATCH_SIZE: usize = 100;
+/// Fixed, so health alerts and cleanup scheduling cannot diverge.
 const REAPER_INTERVAL: Duration = Duration::from_secs(60 * 60);
 // A local stack can stop before the first hourly pass and restarts its schedule on every boot, so it cannot wait a full interval before its first pass.
 const LOCAL_FIRST_PASS_DELAY: Duration = Duration::from_secs(60);
@@ -154,7 +155,6 @@ pub struct ReaperConfig {
     /// expired runs remain unreadable and unrestorable while reaping is off.
     pub enabled: bool,
     pub first_pass_delay: Duration,
-    pub interval: Duration,
     pub batch_size: usize,
 }
 
@@ -164,16 +164,11 @@ impl ReaperConfig {
         Self {
             enabled: true,
             first_pass_delay: LOCAL_FIRST_PASS_DELAY,
-            interval: REAPER_INTERVAL,
             batch_size: DEFAULT_BATCH_SIZE,
         }
     }
 
     pub fn from_env() -> Result<Self> {
-        anyhow::ensure!(
-            std::env::var_os("KYMO_RUN_REAPER_INTERVAL_SECONDS").is_none(),
-            "KYMO_RUN_REAPER_INTERVAL_SECONDS is not supported; the production cadence is fixed at one hour so health alerts and cleanup scheduling cannot diverge"
-        );
         Ok(Self {
             // Physical deletion is an explicit rollout step. Expired runs
             // remain unreadable while this is false, but no bulk data is
@@ -181,7 +176,6 @@ impl ReaperConfig {
             enabled: crate::env::required_bool("KYMO_RUN_REAPER_ENABLED", false)?,
             // Wait one complete interval before the first destructive pass so a newly enabled deployment publishes backlog and health metrics before it claims any rows.
             first_pass_delay: REAPER_INTERVAL,
-            interval: REAPER_INTERVAL,
             batch_size: crate::env::required_bounded_usize(
                 "KYMO_RUN_REAPER_BATCH_SIZE",
                 DEFAULT_BATCH_SIZE,
@@ -401,7 +395,7 @@ impl DeletionReaper {
         }
         tracing::info!(
             enabled = worker.config.enabled,
-            interval_seconds = worker.config.interval.as_secs(),
+            interval_seconds = REAPER_INTERVAL.as_secs(),
             batch_size = worker.config.batch_size,
             "expired-run reaper configured"
         );
@@ -432,7 +426,7 @@ impl DeletionReaper {
         let mut delay = self.config.first_pass_delay;
         loop {
             tokio::time::sleep(delay).await;
-            delay = self.config.interval;
+            delay = REAPER_INTERVAL;
             self.observe_backlog().await;
             if !self.config.enabled {
                 continue;
@@ -532,10 +526,9 @@ impl DeletionReaper {
         let pass_started_ms = timed(
             PG_TIMEOUT,
             "starting an expired-run purge pass",
-            self.pg.lifecycle_snapshot(),
+            self.pg.clock_ms(),
         )
-        .await?
-        .server_now_ms;
+        .await?;
         let mut total = ReapReport::default();
         loop {
             let report = self.reap_once(pass_started_ms, pass_deadline).await?;
@@ -1107,7 +1100,7 @@ mod tests {
                 .await?
                 .context("trashed run disappeared before deletion")?;
             assert_eq!(
-                record.last_ingested_at_ms,
+                record.info.last_ingested_at_ms,
                 pending_ingests.get(run_id).copied()
             );
         }
@@ -1174,7 +1167,6 @@ mod tests {
             ReaperConfig {
                 enabled: true,
                 first_pass_delay: Duration::from_secs(60),
-                interval: Duration::from_secs(60),
                 batch_size: 2,
             },
             crate::activity::ActivityTracker::new_local(),

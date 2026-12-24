@@ -46,7 +46,7 @@ const INFLATE_FAILED: &str =
 /// never clones or scans everything this tab has seen.
 #[derive(Default)]
 struct PushSnapshot {
-    /// Bumped when cached versions can no longer be trusted: per socket (re)connect (events during the gap are gone) and per server-flagged resync (broadcast lag). Consumers answer with one authoritative PollVersions + refetches.
+    /// Bumped when cached versions can no longer be trusted: per socket (re)connect (events during the gap are gone) and per server-flagged resync (broadcast lag, or a tab hidden for over five minutes). Consumers answer with one authoritative PollVersions + refetches.
     resync_gen: u64,
     /// Latest pushed run data versions (same numbers PollVersions returns).
     runs: HashMap<String, u64>,
@@ -321,6 +321,12 @@ pub(super) fn page_hidden() -> bool {
 /// Resolves once the page is visible (immediately if it already is).
 pub async fn wait_until_page_visible() {
     let _ = HIDDEN.subscribe().wait_for(|hidden| !hidden).await;
+}
+
+/// Resolves when a hidden page is shown again. Any change counts as having been hidden, since a watch keeps only the latest value.
+pub async fn wait_until_page_returns() {
+    let _ = HIDDEN.subscribe().changed().await;
+    wait_until_page_visible().await;
 }
 
 /// Record a visibility flip (from the root component's visibilitychange

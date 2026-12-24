@@ -2,8 +2,6 @@ mod generation;
 mod install;
 #[path = "../../shared/liveness.rs"]
 mod liveness;
-#[path = "../../shared/retired_env.rs"]
-mod retired_env;
 mod supervisor;
 
 use std::path::{Path, PathBuf};
@@ -137,7 +135,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     supervisor::close_inherited_descriptors_on_exec()?;
-    validate_environment_namespace()?;
+    kymo_server::validate_environment_namespace(kymo_server::retired_env::RETIRED_LOCAL_ENV)?;
     let paths = RuntimePaths::discover()?;
     match cli.command {
         Command::Install => {
@@ -219,27 +217,6 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Supervise => supervisor::run(&paths).await?,
     }
-    Ok(())
-}
-
-fn validate_environment_namespace() -> Result<()> {
-    for (legacy_name, canonical_name) in retired_env::RETIRED_LOCAL_ENV
-        .iter()
-        .chain(retired_env::RETIRED_HOSTED_ENV)
-    {
-        anyhow::ensure!(
-            std::env::var_os(legacy_name).is_none(),
-            "{legacy_name} is no longer supported; use {canonical_name}"
-        );
-    }
-    anyhow::ensure!(
-        std::env::var_os("MKDB2_RUN_REAPER_INTERVAL_SECONDS").is_none(),
-        "MKDB2_RUN_REAPER_INTERVAL_SECONDS is no longer supported; remove it (the production cadence is fixed at one hour)"
-    );
-    anyhow::ensure!(
-        std::env::var_os("KYMO_RUN_REAPER_INTERVAL_SECONDS").is_none(),
-        "KYMO_RUN_REAPER_INTERVAL_SECONDS is not supported; remove it (the production cadence is fixed at one hour)"
-    );
     Ok(())
 }
 

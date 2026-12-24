@@ -274,15 +274,6 @@ impl ChartCharge {
         }
     }
 
-    /// Charge `items` (as [`Self::recharge`] takes them) in place of what the charge holds, as corrections would. The caller is a poll that skipped its build transients at step 1 and builds in full after all; it then decides as any first pass does ([`Self::overrun`]).
-    pub(super) fn correct_all(&self, items: &[u64]) {
-        let mut held = lock(&self.held);
-        let (counted, old) = (held.counted(), held.items.iter().sum::<u64>());
-        held.items.copy_from_slice(items);
-        held.absorb(old, items.iter().sum());
-        self.recount(&mut held, counted);
-    }
-
     /// Whether a first pass may keep what its corrections took it to: `None` if so, else what it holds. No more than it was granted, it keeps it; more, it keeps it, granted in place, if it fits now, ahead of any waiter ([`ByteBudget::settle`]). Kept, the pass settles: its credit goes to the waiters. Otherwise nothing changes and this returns what it holds: the caller, a poll whose reads or skipped transients came to more than it was granted, starts over with that ([`Self::recharge`]), which gives it back before awaiting anything. It does not wait here: holding its bytes, it could wait behind a request waiting for them, and its pins, of snapshots the series cache may no longer hold, would be counted by nothing while it waited.
     pub(super) fn overrun(&self) -> Option<Vec<u64>> {
         let mut held = lock(&self.held);
@@ -438,7 +429,9 @@ mod tests {
 
     /// Charge `items` in place, as a poll that skipped its transients does, and decide as its first pass does: whether it keeps them.
     fn recharged(poll: &ChartCharge, items: &[u64]) -> bool {
-        poll.correct_all(items);
+        for (index, &bytes) in items.iter().enumerate() {
+            poll.correct(index, bytes);
+        }
         poll.overrun().is_none()
     }
 

@@ -75,10 +75,10 @@ pub fn Sidebar() -> Element {
     let mut filter = use_signal(String::new);
     let mut picking_color_for = use_signal(|| None::<ColorPickerTarget>);
     // Deletion selection is deliberately transient and completely separate
-    // from `selected_runs`, whose filled/hollow markers mean "visible on charts".
+    // from `hidden_runs`, which the hollow markers show.
     let mut trash_pick = use_signal(|| None::<HashSet<String>>);
     // One drag-paint gesture at a time, whichever mode armed it: bulk mode
-    // paints the deletion selection, normal mode paints `selected_runs`.
+    // paints the deletion selection, normal mode paints `hidden_runs`.
     let paint = use_signal(|| None::<SelectionPaint>);
     let trash_busy = use_signal(|| false);
     let action_feedback = use_signal(String::new);
@@ -136,67 +136,19 @@ pub fn Sidebar() -> Element {
             }
         }
     });
-    // Restore selected runs from localStorage on first load
-    let mut loaded = use_signal(|| false);
-    let mut skip_initial_persist = use_signal(|| true);
-    if !*loaded.read() && !runs.is_empty() {
-        loaded.set(true);
-        let key_v2 = selected_runs_key(&project_id);
-        let selection = if let Some(saved) = local_storage::get(&key_v2) {
-            restored_json_run_selection(&saved, &runs)
-        } else if let Some(saved) = local_storage::get(&legacy_selected_runs_v2_key(&project_id))
-            .filter(|value| is_json_run_selection(value))
-        {
-            restored_json_run_selection(&saved, &runs)
-        } else {
-            let legacy_key = legacy_selected_runs_v1_key(&project_id);
-            local_storage::get(&legacy_key).and_then(|saved| restored_run_selection(&saved, &runs))
-        };
-        if let Some(selection) = selection {
-            // An encoded empty selection shows no runs, distinct from missing
-            // or stale data (which keeps first-load auto-selection).
-            state.selected_runs.set(selection);
-        }
-    }
-
-    // Once the list has loaded, an empty project forgets its saved selection, however its runs left (this tab, another tab, or before this visit).
-    use_effect({
-        let project_id = project_id.clone();
-        move || {
-            if *state.runs_loaded.read() && state.runs.read().is_empty() {
-                forget_run_selection(&project_id);
-            }
+    // Back from a run page.
+    use_hook(|| {
+        if *state.runs_loaded.peek() {
+            reload_hidden_runs(state);
         }
     });
-
-    // Persist selected runs to localStorage on change (only after initial load)
-    use_effect({
-        let project_id = project_id.clone();
-        move || {
-            let sel = state.selected_runs.read();
-            if !*loaded.read() {
-                return;
-            }
-            // A drag writes the selection at each row it crosses: save once, when it ends. Only during such a drag does this effect subscribe to `paint`, so a bulk-mode pick, which sets `paint` too but leaves the selection alone, never reruns it.
-            if paint.peek().is_some() {
-                let _ = paint.read();
-                return;
-            }
-            // Restoring state is a pure read. Persist only after the next state
-            // change so an ordinary visit leaves rollback state untouched.
-            if *skip_initial_persist.peek() {
-                skip_initial_persist.set(false);
-                return;
-            }
-            // An empty project keeps no saved selection (the effect above).
-            if state.runs.peek().is_empty() {
-                return;
-            }
-            let key = selected_runs_key(&project_id);
-            if local_storage::set(&key, &persisted_run_selection(&sel)) {
-                remove_owned_legacy_run_selections(&project_id);
-            }
+    use_effect(move || {
+        // A drag writes the hidden runs at each row it crosses: save once, when it ends. Only during such a drag does this effect subscribe to `paint`, so a bulk-mode pick, which sets `paint` too but leaves the hidden runs alone, never reruns it.
+        if paint.peek().is_some() {
+            let _ = paint.read();
+            return;
         }
+        save_hidden_runs(state);
     });
 
     let listed = use_memo(move || {
@@ -257,17 +209,17 @@ pub fn Sidebar() -> Element {
         rename_target.set(None);
         focus_run_overflow_trigger(orphan.ordinal);
     }
-    let selected = state.selected_runs.read();
+    let hidden = state.hidden_runs.read();
     let kept_run = state.kept_run.read();
     let kept_id = kept_run.as_deref();
     let pending_count = pending_trash.len();
-    let active_selected_count = if in_trash_mode {
+    let header_count = if in_trash_mode {
         pending_count
     } else {
-        selected.len()
+        state.view_context().shown.len()
     };
     let header_padlock_label =
-        header_kept_run(kept_id, filtered_run_ids, &selected, &runs).map(|run| {
+        header_kept_run(kept_id, filtered_run_ids, &hidden, &runs).map(|run| {
             format!(
                 "{} on {}",
                 crate::help::CLEAR_KEPT_HIGHLIGHT,
@@ -275,7 +227,7 @@ pub fn Sidebar() -> Element {
             )
         });
     let (select_all, clear_all) = selection_action_labels(in_trash_mode, !filter.read().is_empty());
-    let (action_label, action_twin) = if active_selected_count == 0 {
+    let (action_label, action_twin) = if header_count == 0 {
         (select_all, clear_all)
     } else {
         (clear_all, select_all)
@@ -314,7 +266,7 @@ pub fn Sidebar() -> Element {
             div { class: "sidebar-actions",
                 button {
                     class: "btn-link",
-                    disabled: (active_selected_count == 0 && filtered_run_ids.is_empty()) || bulk_move_pending,
+                    disabled: (header_count == 0 && filtered_run_ids.is_empty()) || bulk_move_pending,
                     // The label a click flips to holds the button's size (kymo.css, `[data-width]`).
                     "data-width": action_twin,
                     onmousedown: primary(move |_| {
@@ -324,8 +276,16 @@ pub fn Sidebar() -> Element {
                             if let Some(pick) = trash_pick.write().as_mut() {
                                 all_or_none_selection(pick, listed_run_ids);
                             }
+                        } else if header_count == 0 {
+                            let mut hidden = state.hidden_runs.write();
+                            for run_id in listed_run_ids.iter() {
+                                hidden.remove(run_id);
+                            }
                         } else {
-                            all_or_none_selection(&mut state.selected_runs.write(), listed_run_ids);
+                            // First what other tabs saved, so that a run one of them showed since this one hid it is hidden anew.
+                            reload_hidden_runs(state);
+                            let runs = state.runs.peek();
+                            state.hidden_runs.write().extend(runs.iter().map(|run| run.run_id.clone()));
                         }
                     }),
                     span { "{action_label}" }
@@ -356,7 +316,7 @@ pub fn Sidebar() -> Element {
                         "data-width": "{runs.len()}/{runs.len()}",
                         aria_live: "polite",
                         aria_atomic: "true",
-                        span { "{active_selected_count}/{runs.len()}" }
+                        span { "{header_count}/{runs.len()}" }
                     }
                     if in_trash_mode {
                         button {
@@ -423,7 +383,7 @@ pub fn Sidebar() -> Element {
                     RunBlock {
                         key: "{ordinal_block(rows[0].ordinal)}",
                         rows: rows.clone(),
-                        selected: block_mask(rows, &selected),
+                        hidden: block_mask(rows, &hidden),
                         pending: block_mask(rows, &pending_trash),
                         kept: kept_id.and_then(|id| rows.iter().position(|run| run.run_id == id)),
                         in_trash_mode,
@@ -843,11 +803,11 @@ fn RunLink(run: Rc<RunInfo>, show_run_ordinals: bool) -> Element {
     }
 }
 
-/// Consecutive runs that share an ordinal block (`ordinal_block`), with bitmasks marking which are selected or picked, and the kept run's place among them. Off screen, the browser skips a block as one box (kymo.css), and a render that changes none of its rows skips them too. Runs list newest first and an ordinal never changes, so a new run joins the top block, or starts a new one, and leaves the others as they are.
+/// Consecutive runs that share an ordinal block (`ordinal_block`), with bitmasks marking which are hidden or picked, and the kept run's place among them. Off screen, the browser skips a block as one box (kymo.css), and a render that changes none of its rows skips them too. Runs list newest first and an ordinal never changes, so a new run joins the top block, or starts a new one, and leaves the others as they are.
 #[component]
 fn RunBlock(
     rows: Rc<[Rc<RunInfo>]>,
-    selected: u32,
+    hidden: u32,
     pending: u32,
     kept: Option<usize>,
     in_trash_mode: bool,
@@ -860,7 +820,7 @@ fn RunBlock(
                 RunRow {
                     key: "{run.run_id}",
                     run: run.clone(),
-                    is_selected: selected & (1 << i) != 0,
+                    is_shown: hidden & (1 << i) == 0,
                     is_pending_trash: pending & (1 << i) != 0,
                     is_kept: kept == Some(i),
                     in_trash_mode,
@@ -872,11 +832,11 @@ fn RunBlock(
     }
 }
 
-/// One run row, its own component so a selection change re-renders only the rows whose props it changes.
+/// One run row, its own component so a marker change re-renders only the rows whose props it changes.
 #[component]
 fn RunRow(
     run: Rc<RunInfo>,
-    is_selected: bool,
+    is_shown: bool,
     is_pending_trash: bool,
     is_kept: bool,
     in_trash_mode: bool,
@@ -971,8 +931,8 @@ fn RunRow(
                                     range.apply(pick);
                                 }
                             }
-                        } else if range.changes(&state.selected_runs.peek()) {
-                            range.apply(&mut state.selected_runs.write());
+                        } else if range.changes(&state.hidden_runs.peek()) {
+                            range.apply(&mut state.hidden_runs.write());
                         }
                     }
                 }
@@ -992,7 +952,7 @@ fn RunRow(
                     "data-help": crate::help::TRASH_MARKING,
                     span {
                         // Keep chart visibility visible in Trash mode; the selected row class adds deletion fill and its warning halo without a second state check.
-                        class: if is_selected {
+                        class: if is_shown {
                             "run-marker run-marker-filled"
                         } else {
                             "run-marker"
@@ -1010,7 +970,7 @@ fn RunRow(
                         // Paint visibility without taking keyboard focus from another control.
                         e.prevent_default();
                         paint.set(Some(SelectionPaint::begin(
-                            &mut state.selected_runs.write(),
+                            &mut state.hidden_runs.write(),
                             &run_visibility_start.run_id,
                             row.list_place(),
                         )));
@@ -1026,13 +986,13 @@ fn RunRow(
                     input {
                         r#type: "checkbox",
                         class: "run-marker run-marker-input",
-                        checked: is_selected,
+                        checked: is_shown,
                         style: "--run-color: {color};",
                         // The row names the run; the accessible name carries it.
-                        title: if is_selected { "Hide run" } else { "Show run" },
+                        title: if is_shown { "Hide run" } else { "Show run" },
                         aria_label: "{display_name} visible on charts",
                         onchange: move |_| {
-                            toggle_membership(&mut state.selected_runs.write(), &run_toggle.run_id);
+                            toggle_membership(&mut state.hidden_runs.write(), &run_toggle.run_id);
                         },
                     }
                 }

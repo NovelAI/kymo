@@ -8,7 +8,7 @@ use gloo_timers::future::sleep;
 use crate::components::metric_rect::MetricRect;
 use crate::components::navbar::Navbar;
 use crate::components::options_panel::DashboardOptionsPanel;
-use crate::components::sidebar::Sidebar;
+use crate::components::sidebar::{load_hidden_runs, Sidebar};
 use crate::components::uplot_chart::ZoomBridge;
 use crate::grpc::proto::{MetricInfo, RunInfo, RunLifecycleState};
 use crate::route::{focus_chart, PathId, Route};
@@ -159,7 +159,7 @@ fn ProjectDashboard(project_id: String) -> Element {
     let maximize_bridge = crate::util::js_bridge::use_bridge("maximize_resize");
 
     // Discovery scope: the layout is built from the VISIBLE runs' metrics —
-    // the run page's run, or the project page's selection — so a chart
+    // the run page's run, or the project page's shown runs — so a chart
     // exists only when a run the user can see logged its metric. The route
     // is the authority for the run page.
     let route = use_route::<Route>();
@@ -178,10 +178,10 @@ fn ProjectDashboard(project_id: String) -> Element {
         state.direct_run.set(direct);
     }
 
-    // A run page's layout gates on its run's readability alone, so a GetRun refresh that leaves the run readable does not re-list its metrics.
-    let scope_readable = use_memo(move || {
+    // Whether the layout's metrics can be asked for: on a project page once the first run list lands, as before it no run is shown and rendering would flash an empty dashboard; on a run page while its run is readable, so a GetRun refresh that leaves the run readable does not re-list its metrics.
+    let scope_ready = use_memo(move || {
         if state.current_run.read().is_none() {
-            return true;
+            return *state.runs_loaded.read();
         }
         match &*state.direct_run.read() {
             DirectRunLoad::Loaded(view) => matches!(
@@ -218,7 +218,7 @@ fn ProjectDashboard(project_id: String) -> Element {
                             || (!matches!(
                                 &*state.direct_run.peek(),
                                 DirectRunLoad::Idle | DirectRunLoad::Loading
-                            ) && !*scope_readable.peek())
+                            ) && !*scope_ready.peek())
                     };
                     while !charts_known() && on_run_page() && now() < deadline {
                         sleep(Duration::from_millis(50)).await;
@@ -228,6 +228,9 @@ fn ProjectDashboard(project_id: String) -> Element {
                 let grpc = state.grpc.read().clone();
                 let snapshot =
                     retry_visible("list_runs", async || grpc.list_runs(&project_id).await).await;
+                if !*state.runs_loaded.peek() {
+                    load_hidden_runs(state, &snapshot.runs);
+                }
                 state.replace_runs(snapshot.runs);
                 // Coverage certifies these rows; a legacy response must clear earlier certification.
                 state.runs_project_version.set(snapshot.project_version);
@@ -336,36 +339,32 @@ fn ProjectDashboard(project_id: String) -> Element {
     }));
 
     // What layout discovery reruns on: the Shown Runs, compared by value, so a hidden run leaving the list changes nothing; the sum of their registry counters, which each of their registry events (a new metric, not data on a known one) raises, since no counter ever falls; and a resync. Not `versions_key`, which would sort every shown id at each drag step.
+    // None until `scope_ready`. Gated here, as a fetch with its own gate could start before the shown runs had followed the first list, and show an empty dashboard until it ran again for them.
     let discovery = use_memo(move || {
+        if !*scope_ready.read() {
+            return None;
+        }
         let shown = state.view_context().shown.clone();
         let generations = state.metrics_gen.read();
         let registry_events: u64 = shown.iter().filter_map(|id| generations.get(id)).sum();
-        (shown, registry_events, *state.resync_gen.read())
+        Some((shown, registry_events, *state.resync_gen.read()))
     });
 
     let _layout_fetch = use_resource({
         let project_id = project_id.clone();
         move || {
             let project_id = project_id.clone();
-            let (visible, ..) = discovery();
-            // The short-circuit keeps a run page unsubscribed, so the run list landing never re-runs this fetch there.
-            let scope_known = state.current_run.read().is_some() || *state.runs_loaded.read();
-            let _gen = *state.layout_generation.read();
-            let scope_readable = *scope_readable.read();
+            let scope = discovery();
             async move {
-                if !scope_readable {
-                    return;
-                }
                 // Surface a corrupt saved diff before anything else — even
-                // the runs gate: the recovery page must be reachable when
+                // the scope gate: the recovery page must be reachable when
                 // the server isn't.
                 if load_diff_or_route(&project_id, "load gate").is_none() {
                     return;
                 }
-                // A run page's scope comes from its URL. A project page waits for the first list_runs: an empty selection means "nothing visible" only once auto-select has filled it, and before that, rendering would flash an empty dashboard.
-                if !scope_known {
+                let Some((visible, ..)) = scope else {
                     return;
-                }
+                };
                 let grpc = state.grpc.read().clone();
                 // One aggregated registry query for the visible run set.
                 let all_metrics: Vec<MetricInfo> = if state.current_run.peek().is_some() {
@@ -404,6 +403,19 @@ fn ProjectDashboard(project_id: String) -> Element {
                 let shown = diff.apply(&base);
                 set_if_changed(state.base_layout, Some(base));
                 set_if_changed(state.layout_config, Some(shown));
+            }
+        }
+    });
+    // Shown again, the tab picks up the layout edits other tabs saved meanwhile. Ahead of the first metrics sweep there is no base, and the sweep reads them.
+    use_future(move || async move {
+        loop {
+            crate::grpc::wait_until_page_returns().await;
+            let base = state.base_layout.peek();
+            let Some(base) = base.as_ref() else {
+                continue;
+            };
+            if let Some(diff) = load_diff_or_route(&state.project_id.peek(), "tab shown") {
+                set_if_changed(state.layout_config, Some(diff.apply(base)));
             }
         }
     });

@@ -256,7 +256,7 @@ pub fn emit_series(s: &DenseSeries, c: usize) -> WireSeriesOwned {
         });
     let (band_seg_starts, band_seg_lens) = segment_spans(band.clone().map(|(lo, _)| lo), c);
     let banded = band_seg_lens.iter().sum::<u32>() as usize;
-    let (nan_indices, nan_kinds) = markers(s, c as u32, false);
+    let (nan_indices, nan_kinds) = marker_columns(s.markers().filter(|&(i, _)| i >= c as u32));
     WireSeriesOwned {
         label: s.label.clone(),
         run_id: s.run_id.clone(),
@@ -324,19 +324,20 @@ pub fn inflate_chart<'a>(
 
 /// Splice a delta series onto the cached one at column `c`: the cached prefix `[..c]`, then the delta's columns. Two absent vectors join to absent. A family ABSENT in the cache but present in the delta materializes as NaN over the kept prefix: envelope families are absent exactly while a series has no finite sample, so one springing into existence means its first finite samples arrived — new, at or past `c` by the dirty-column rule — and the prefix is provably all-NaN. The reverse (cached present, delta absent alongside a non-empty tail) is a protocol violation the caller refuses (chart_sync splice_response). Labels/run_ids adopt the delta's — they can legitimately change.
 pub fn splice_series(cached: &DenseSeries, delta: &DenseSeries, c: usize) -> DenseSeries {
-    let join = |a: &[f64], b: &[f64]| {
-        let mut v = if a.is_empty() && !b.is_empty() {
-            vec![f64::NAN; c]
+    // Each column at exactly its length: one grown from the prefix would keep up to twice that, which the chart cache counts.
+    let join = |old: &[f64], tail: &[f64]| {
+        if old.is_empty() && !tail.is_empty() {
+            let mut column = Vec::with_capacity(c + tail.len());
+            column.resize(c, f64::NAN);
+            column.extend_from_slice(tail);
+            column
         } else {
-            a[..c.min(a.len())].to_vec()
-        };
-        v.extend_from_slice(b);
-        v
+            [&old[..c.min(old.len())], tail].concat()
+        }
     };
-    let (mut nan_indices, mut nan_kinds) = markers(cached, c as u32, true);
-    let (di, dk) = markers(delta, c as u32, false);
-    nan_indices.extend(di);
-    nan_kinds.extend(dk);
+    let prefix = cached.markers().filter(|&(i, _)| i < c as u32);
+    let suffix = delta.markers().filter(|&(i, _)| i >= c as u32);
+    let (nan_indices, nan_kinds) = marker_columns(prefix.chain(suffix));
     DenseSeries {
         label: delta.label.clone(),
         run_id: delta.run_id.clone(),
@@ -350,21 +351,22 @@ pub fn splice_series(cached: &DenseSeries, delta: &DenseSeries, c: usize) -> Den
     }
 }
 
-/// A series' (index, kind) markers on one side of column `c`, kinds defaulted to 1 where absent (the client renderer's rule).
-fn markers(s: &DenseSeries, c: u32, below: bool) -> (Vec<u32>, Vec<u32>) {
-    let n = s
-        .nan_indices
-        .iter()
-        .filter(|&&idx| (idx < c) == below)
-        .count();
-    let (mut indices, mut kinds) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for (j, &idx) in s.nan_indices.iter().enumerate() {
-        if (idx < c) == below {
-            indices.push(idx);
-            kinds.push(s.nan_kinds.get(j).copied().unwrap_or(1));
-        }
+impl DenseSeries {
+    /// The (index, kind) markers, kinds defaulted to 1 where absent (the client renderer's rule).
+    pub(crate) fn markers(&self) -> impl Iterator<Item = (u32, u32)> + Clone + '_ {
+        self.nan_indices
+            .iter()
+            .enumerate()
+            .map(|(j, &i)| (i, self.nan_kinds.get(j).copied().unwrap_or(1)))
     }
-    (indices, kinds)
+}
+
+/// Markers as the index and kind columns, each at exactly its length.
+fn marker_columns(markers: impl Iterator<Item = (u32, u32)> + Clone) -> (Vec<u32>, Vec<u32>) {
+    let n = markers.clone().count();
+    let mut columns = (Vec::with_capacity(n), Vec::with_capacity(n));
+    columns.extend(markers);
+    columns
 }
 
 /// FNV-1a over 64-bit words. Not cryptographic — the result hashes guard against bugs, not adversaries; what matters is that any divergent bit, length, or family assignment moves the hash, deterministically and identically in both crates.
@@ -384,7 +386,7 @@ pub fn hash_axis(c: &DenseChart) -> u64 {
     h
 }
 
-/// Content hash of one series' columns and markers (ChartResponse.result_series_hashes), family-tagged so equal values can't slide between families. Labels, run_ids, and xnan_count are EXCLUDED — they ship complete on every series and can legitimately differ between the request the held response answered and the one the delta answers. The server stamps every delta with hashes of the FULL model it reconstructs to (query.rs to_delta); the client hashes its spliced rebuild and refuses a mismatch BEFORE rendering (chart_sync splice_response) — the end-to-end check on every delta, catching whatever diverged: a planner bug the sampled audit missed, a membership edge, drift accumulated by an earlier splice (the cache is the accumulated splices) — none of which the server can see from its side. Marker kinds default to 1 where absent, the same rule [`markers`] applies, so a series hashes the same before and after a splice materializes them. Y columns must already be [`round_y`]-rounded (the server rounds at build; the client's columns arrive f32).
+/// Content hash of one series' columns and markers (ChartResponse.result_series_hashes), family-tagged so equal values can't slide between families. Labels, run_ids, and xnan_count are EXCLUDED — they ship complete on every series and can legitimately differ between the request the held response answered and the one the delta answers. The server stamps every delta with hashes of the FULL model it reconstructs to (query.rs to_delta); the client hashes its spliced rebuild and refuses a mismatch BEFORE rendering (chart_sync splice_response) — the end-to-end check on every delta, catching whatever diverged: a planner bug the sampled audit missed, a membership edge, drift accumulated by an earlier splice (the cache is the accumulated splices) — none of which the server can see from its side. Marker kinds default to 1 where absent, the same rule [`DenseSeries::markers`] applies, so a series hashes the same before and after a splice materializes them. Y columns must already be [`round_y`]-rounded (the server rounds at build; the client's columns arrive f32).
 pub fn hash_series(s: &DenseSeries) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325;
     for (fi, col) in [&s.values, &s.raw_values, &s.min_values, &s.max_values]
@@ -397,8 +399,7 @@ pub fn hash_series(s: &DenseSeries) -> u64 {
         }
     }
     h = fnv64(h, s.nan_indices.len() as u64);
-    for (j, &idx) in s.nan_indices.iter().enumerate() {
-        let kind = s.nan_kinds.get(j).copied().unwrap_or(1);
+    for (idx, kind) in s.markers() {
         h = fnv64(h, ((idx as u64) << 32) | kind as u64);
     }
     h
@@ -668,6 +669,24 @@ mod tests {
         let mut chart3 = chart.clone();
         chart3.x_values.pop();
         assert_ne!(hash_axis(&chart), hash_axis(&chart3));
+    }
+
+    #[test]
+    fn splice_replaces_markers_at_the_cut_and_defaults_omitted_kinds() {
+        let cached = DenseSeries {
+            nan_indices: vec![0, 2, 3],
+            ..Default::default()
+        };
+        let tail = DenseSeries {
+            nan_indices: vec![3, 4],
+            nan_kinds: vec![2, 4],
+            ..Default::default()
+        };
+        let joined = splice_series(&cached, &tail, 3);
+        assert_eq!(joined.nan_indices, [0, 2, 3, 4]);
+        assert_eq!(joined.nan_kinds, [1, 1, 2, 4]);
+        assert_eq!(joined.nan_indices.capacity(), 4);
+        assert_eq!(joined.nan_kinds.capacity(), 4);
     }
 
     #[test]

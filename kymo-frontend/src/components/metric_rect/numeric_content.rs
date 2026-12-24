@@ -307,6 +307,7 @@ pub(super) fn NumericContent(
     let allowed = use_memo(move || *zone.read() != Zone::Far);
     // The shared `loading` prop is both the corner spinner and the bridge's busy flag (same signal-sharing as text_stream): it spans the whole fetch — admission wait and retries included — so every fetch spins the chart it touches, and a pushed bump propagates when the flag clears instead of cancelling the fetch mid-flight. That propagation usually lands on the cache entry's echoed versions (folded into the client's map at receipt, see the fetch below) — a cache hit, not a second query.
     let refresh = crate::state::use_version_bridge(my_version, loading, allowed);
+    use_drop(move || crate::state::heal_loading(loading));
 
     // The per-panel response cache lives in CHART_CACHE (module-level, survives this body unmounting at Far): re-entering the band with nothing changed serves it instead of re-querying, so scrolling around a settled dashboard is network-free.
     let data = use_resource({

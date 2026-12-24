@@ -310,7 +310,7 @@ impl Fixture {
                 .context("missing PostgreSQL run")?
                 .0;
             assert_eq!(
-                stored.last_ingested_at_ms,
+                stored.info.last_ingested_at_ms,
                 Some(*accepted),
                 "{run}: stored receipt"
             );
@@ -332,7 +332,7 @@ impl Fixture {
     }
 
     async fn database_now(&self) -> Result<i64> {
-        Ok(self.pg.lifecycle_snapshot().await?.server_now_ms)
+        self.pg.clock_ms().await
     }
 
     fn replay_receipt(&self, rows: &[MetricRow], receipt: i64) {
@@ -520,12 +520,12 @@ async fn heartbeat_ingest(fixture: &mut Fixture, run: &str, stale_system: bool) 
             .context("missing heartbeat run")?
             .0;
         assert_eq!(
-            stored.last_main_metric_at_ms,
+            stored.info.last_main_metric_at_ms,
             Some(now),
             "{run}: stored main heartbeat"
         );
         assert_eq!(
-            stored.last_system_metric_at_ms,
+            stored.info.last_system_metric_at_ms,
             Some(system),
             "{run}: stored system heartbeat"
         );

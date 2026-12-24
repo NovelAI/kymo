@@ -8,6 +8,7 @@ use wasm_bindgen::JsCast;
 
 use crate::components::copy_text::CopyText;
 use crate::components::icons::{CaretDownIcon, CaretLeftIcon, CaretRightIcon, CaretUpIcon};
+use crate::components::metadata_viewer::{use_closed_branches, MetadataViewer};
 use crate::components::metric_rect::{CdnRunData, CdnSourceId};
 use crate::route::Route;
 use crate::state::app_state::CdnManifestClass;
@@ -766,6 +767,7 @@ pub fn CdnGallery(
             .with(|c| c.borrow_mut().get(&persist_key))
             .unwrap_or(0)
     });
+    let closed_branches = use_closed_branches(&persist_key);
     let pick_index = use_callback(move |index: usize| {
         selected_index.set(index);
         GALLERY_INDEX.with(|c| c.borrow_mut().put(persist_key.clone(), index));
@@ -994,6 +996,7 @@ pub fn CdnGallery(
                             run_manifests,
                             mode: effective_mode,
                             metadata_diff_only,
+                            closed_branches,
                             selected_index,
                             on_index: pick_index,
                             on_lightbox: move |open| lightbox.set(Some(open)),
@@ -1258,6 +1261,7 @@ fn GalleryRenderer(
     run_manifests: Vec<RunManifest>,
     mode: CdnDisplayMode,
     metadata_diff_only: bool,
+    closed_branches: Signal<BTreeSet<String>>,
     selected_index: ReadSignal<usize>,
     on_index: EventHandler<usize>,
     on_lightbox: EventHandler<LightboxImage>,
@@ -1283,9 +1287,10 @@ fn GalleryRenderer(
             };
             let metadata_columns = metadata_columns(run_manifests, &display_runs);
             rsx! {
-                crate::components::metadata_viewer::MetadataViewer {
+                MetadataViewer {
                     columns: metadata_columns,
                     diff_only: metadata_diff_only,
+                    closed: closed_branches,
                 }
             }
         }

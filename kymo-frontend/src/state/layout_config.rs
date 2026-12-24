@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::de::DeserializeOwned;
@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::grpc::proto::metric_info::MetricType;
 use crate::grpc::proto::{MetricInfo, SeriesRef};
-use crate::util::sections::{group_by_prefix, section_of_metric};
+use crate::util::sections::section_of_metric;
 use crate::util::{local_storage, natural_cmp, warn};
 
 use super::section_order::{OrderContext, SectionGap, SectionKey, SectionOrder};
@@ -50,9 +50,9 @@ pub struct MetricBinding {
 #[derive(PartialEq)]
 pub struct ViewContext {
     pub current_project: String,
-    /// Shared with the dashboard's run-id memo, so a selection change builds no copy of it.
+    /// Shared with the dashboard's run-id memo, so a change of the hidden runs builds no copy of it.
     all_runs: Rc<[String]>,
-    /// Shown Runs: the run page's run, else the selected runs in run-list order (not the HashSet's: the run cap picks survivors by this order). A run page ignores the selection, so selection changes there leave the context equal. The layout fetch shares it.
+    /// Shown Runs: the run page's run, else the listed runs that aren't hidden, in run-list order (the run cap picks survivors by it). A run page ignores the hidden runs, so a change of them there leaves the context equal. The layout fetch shares it.
     pub shown: Rc<[String]>,
 }
 
@@ -60,14 +60,14 @@ impl ViewContext {
     pub fn new(
         current_project: String,
         current_run: Option<String>,
-        selected_runs: &HashSet<String>,
+        hidden_runs: &HashSet<String>,
         all_runs: Rc<[String]>,
     ) -> Self {
         let shown = match current_run {
             Some(run) => Rc::from([run]),
             None => all_runs
                 .iter()
-                .filter(|id| selected_runs.contains(*id))
+                .filter(|id| !hidden_runs.contains(*id))
                 .cloned()
                 .collect(),
         };
@@ -144,7 +144,7 @@ pub(crate) mod binding_resolution_tests {
         ViewContext::new(
             "project".to_string(),
             None,
-            &HashSet::from(["run-a".to_string(), "run-b".to_string()]),
+            &HashSet::new(),
             vec!["run-a".to_string(), "run-b".to_string()].into(),
         )
     }
@@ -291,11 +291,11 @@ pub(crate) mod binding_resolution_tests {
 
     #[test]
     fn shown_runs_follow_the_run_list_else_the_run_page() {
-        let selection = HashSet::from(["c".to_string(), "a".to_string()]);
+        let hidden = HashSet::from(["b".to_string(), "purged".to_string()]);
         let list: Rc<[String]> = ["c", "b", "a"].map(String::from).into();
-        let ctx = ViewContext::new("project".into(), None, &selection, list.clone());
+        let ctx = ViewContext::new("project".into(), None, &hidden, list.clone());
         assert_eq!(run_ref_ids(&RunRef::Selected, &ctx), ["c", "a"]);
-        let run_page = ViewContext::new("project".into(), Some("x".into()), &selection, list);
+        let run_page = ViewContext::new("project".into(), Some("x".into()), &hidden, list);
         assert_eq!(run_ref_ids(&RunRef::Selected, &run_page), ["x"]);
     }
 
@@ -647,12 +647,13 @@ impl RectConfig {
 }
 
 impl LayoutConfig {
+    pub fn rects(&self) -> impl Iterator<Item = &RectConfig> {
+        self.sections.iter().flat_map(|section| &section.rects)
+    }
+
     /// Every panel's sources, those with no metric chosen included.
     pub fn bindings(&self) -> impl Iterator<Item = &MetricBinding> {
-        self.sections
-            .iter()
-            .flat_map(|section| &section.rects)
-            .flat_map(|rect| &rect.bindings)
+        self.rects().flat_map(|rect| &rect.bindings)
     }
 
     /// Auto-generate a layout from discovered metrics.
@@ -663,15 +664,18 @@ impl LayoutConfig {
         // override/tombstone) — enforce it here, first occurrence wins,
         // rather than assuming it of callers.
         let mut seen_names = HashSet::new();
-        let metrics: Vec<MetricInfo> = metrics
-            .iter()
-            .filter(|m| seen_names.insert(m.metric_name.clone()))
-            .cloned()
-            .collect();
-        let groups = group_by_prefix(&metrics);
+        let mut groups: BTreeMap<&str, Vec<&MetricInfo>> = BTreeMap::new();
+        for m in metrics {
+            if seen_names.insert(m.metric_name.as_str()) {
+                let section = section_of_metric(&m.metric_name);
+                groups.entry(section).or_default().push(m);
+            }
+        }
         let sections = groups
             .into_iter()
-            .map(|(section_name, section_metrics)| {
+            .map(|(section_name, mut section_metrics)| {
+                // The chart order: natural, so `layer2` precedes `layer10`.
+                section_metrics.sort_by(|a, b| natural_cmp(&a.metric_name, &b.metric_name));
                 let rects = section_metrics
                     .iter()
                     .map(|m| {
@@ -701,7 +705,7 @@ impl LayoutConfig {
                         }
                     })
                     .collect();
-                SectionConfig::auto(section_name, rects)
+                SectionConfig::auto(section_name.to_string(), rects)
             })
             .collect();
         let mut layout = Self { sections };
@@ -728,10 +732,7 @@ impl LayoutConfig {
 
     /// The rect with the given id, searching every section.
     pub fn find_rect(&self, id: &str) -> Option<&RectConfig> {
-        self.sections
-            .iter()
-            .flat_map(|s| s.rects.iter())
-            .find(|r| r.id == id)
+        self.rects().find(|r| r.id == id)
     }
 
     /// The section holding rect `id`.
@@ -3468,7 +3469,7 @@ impl LayoutDiff {
     /// Distinguishes "no saved diff" from "saved but unparsable" so callers
     /// can route to a settings-error page rather than silently regenerating.
     pub fn load_strict(project_id: &str) -> LoadResult {
-        // Limit: storage the browser refuses (blocked, or full) is not handled (save() drops local_storage::set's refusal): a refused write shows its edit until the next edit, a layout refresh or a reload, and an editor opened meanwhile opens its options on the stored value while the chart still shows the edit; a refused read is no stored layout. Run selections save as their sorted ids: even every run selected in all 167 projects imported from W&B (33,504 runs) measured under WebKit's 5 MB, so only storage blocked from the start plausibly gets here.
+        // Limit: storage the browser refuses (blocked, or full) is not handled (save() drops local_storage::set's refusal): a refused write shows its edit until the next edit, a layout refresh or a reload, and an editor opened meanwhile opens its options on the stored value while the chart still shows the edit; a refused read is no stored layout. The hidden runs save as their ids: even every run of all 167 projects imported from W&B (33,504 runs) measured under WebKit's 5 MB, so only storage blocked from the start plausibly gets here.
         let json = local_storage::get(&diff_key(project_id)).or_else(|| {
             local_storage::get(&legacy_diff_key(project_id))
                 .filter(|value| !is_legacy_layout(value))

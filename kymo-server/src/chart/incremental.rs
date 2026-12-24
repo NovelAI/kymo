@@ -12,11 +12,11 @@ pub(crate) enum Fallback {
     Cutoff,
     /// A tag's rows do not extend the held ones as the lineage promises.
     Lineage,
-    /// A series appeared or disappeared: a tag group, a run's first rows in the fetch range, or the scalar group yielding to tags.
+    /// A series appeared or disappeared: a tag group, a run's first rows in the requested range, or the scalar group yielding to tags.
     Tags,
     /// A time-axis row before its series' held maximum, or held rows out of timestamp order.
     TimeOrder,
-    /// A series gained its first in-range samples.
+    /// A series of unplottable samples gained its first plottable ones.
     Membership,
     /// A new sample with an unplottable x (a kind-4 marker).
     Unplottable,

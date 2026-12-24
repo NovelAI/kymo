@@ -23,6 +23,12 @@ class Image:
                 mpo (a multi-picture JPEG) is stored as jpeg, whether named
                 here or detected in raw bytes. An image in a format the CDN
                 does not serve is dropped with a warning.
+
+    A 2D array of whole numbers (a class mask, say) keeps its values, as an
+    8-bit image when they are all below 256 (uint16 is always 16-bit) and a
+    16-bit one up to 65535; with values outside that it is dropped with a
+    warning.
+    jpg and webp hold 8 bits: a 16-bit image's values above 255 turn white.
     """
 
     def __init__(self, data: Any, caption: str = "", format: str = "png"):

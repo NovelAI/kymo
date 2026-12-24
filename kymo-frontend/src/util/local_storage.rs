@@ -15,14 +15,6 @@ pub fn get_migrating(key: &str, legacy_key: &str) -> Option<String> {
     get(key).or_else(|| get(legacy_key))
 }
 
-fn retire_after_write<E>(write: Result<(), E>, retire: impl FnOnce()) -> bool {
-    if write.is_err() {
-        return false;
-    }
-    retire();
-    true
-}
-
 /// Store a value; `false` when storage is unavailable or the browser refused
 /// the write (quota, security). Callers that retire legacy state must check it.
 pub fn set(key: &str, value: &str) -> bool {
@@ -33,12 +25,11 @@ pub fn set(key: &str, value: &str) -> bool {
 /// confirms the write. A quota/security failure must leave rollback state
 /// intact rather than deleting the sole durable copy.
 pub fn set_migrating(key: &str, legacy_key: &str, value: &str) -> bool {
-    let Some(storage) = storage() else {
-        return false;
-    };
-    retire_after_write(storage.set_item(key, value), || {
-        let _ = storage.remove_item(legacy_key);
-    })
+    let stored = set(key, value);
+    if stored {
+        remove(legacy_key);
+    }
+    stored
 }
 
 pub fn remove(key: &str) -> bool {
@@ -50,27 +41,6 @@ pub fn remove(key: &str) -> bool {
 /// (storage unavailable or refused), so callers do not report a reset that did
 /// not stick.
 pub fn remove_migrating(key: &str, legacy_key: &str) -> bool {
-    let Some(storage) = storage() else {
-        return false;
-    };
-    let canonical = storage.remove_item(key).is_ok();
-    let legacy = storage.remove_item(legacy_key).is_ok();
-    canonical && legacy
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use super::retire_after_write;
-
-    #[test]
-    fn legacy_state_is_retired_only_after_a_confirmed_write() {
-        let retired = Cell::new(false);
-        assert!(!retire_after_write(Err::<(), _>("quota"), || retired.set(true)));
-        assert!(!retired.get());
-
-        assert!(retire_after_write(Ok::<_, &str>(()), || retired.set(true)));
-        assert!(retired.get());
-    }
+    // `&`, so a failed removal doesn't skip the other.
+    remove(key) & remove(legacy_key)
 }

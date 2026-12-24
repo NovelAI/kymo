@@ -2,8 +2,11 @@
 
 State written by a pre-rename bundle must still apply, an ordinary visit must
 leave it untouched (rollback keeps working), and the first real edit must
-write the kymo_* key and retire the legacy one. Needs a project with at least
-two runs and one section (the browser-e2e fixture).
+write the kymo_* key and retire the legacy one. The run selection alone is
+converted on the first visit: it named the shown runs, and kymo_hidden_runs_*
+the hidden ones, so that a run which starts later is visible; the legacy value
+stays until the first change all the same. Needs a project with at least two
+runs and one section (the browser-e2e fixture).
 """
 
 import argparse
@@ -60,7 +63,7 @@ def run_fences(page: Page, origin: str) -> None:
     first, second = runs[0], runs[1]
     second_marker = row(page, second).locator(".run-marker-input")
     legacy_selection = f"mkdb2_selected_runs_v2_{PROJECT}"
-    selection_key = f"kymo_selected_runs_v2_{PROJECT}"
+    hidden_key = f"kymo_hidden_runs_{PROJECT}"
     sections = section_ids(page)
 
     # A v2 diff exercises the post-AI-1383 format through the legacy key.
@@ -111,10 +114,12 @@ def run_fences(page: Page, origin: str) -> None:
             f"legacy v2 section order was not applied: {order}"
         )
 
-    # 2. An ordinary visit is a pure read: nothing written, nothing retired.
+    # 2. An ordinary visit is a pure read: nothing written but the converted run selection, nothing retired.
     page.reload(wait_until="domcontentloaded")
     open_project(page, origin)
     after_visit = storage(page)
+    hidden = json.loads(after_visit.pop(hidden_key))
+    assert sorted(hidden) == sorted(runs[1:]), hidden
     assert all(after_visit.get(k) == v for k, v in legacy.items()), (
         f"a read-only visit changed legacy state: {after_visit}"
     )
@@ -129,7 +134,7 @@ def run_fences(page: Page, origin: str) -> None:
         render_turn(page)
         saved = storage(page)
         assert saved.get(legacy_selection) == legacy[legacy_selection]
-        assert selection_key not in saved
+        assert sorted(json.loads(saved[hidden_key])) == sorted(runs[1:])
 
     # A Trash pick shares the marker drag state but never edits chart visibility.
     page.locator("#sidebar-trash-trigger").press("Enter")
@@ -153,7 +158,7 @@ def run_fences(page: Page, origin: str) -> None:
     page.get_by_title("Switch to dark mode").click()
     assert migrated("kymo_theme", "mkdb2_theme")["kymo_theme"] == "dark"
 
-    # Press updates the marker immediately. Release commits the selection.
+    # Press updates the marker immediately. Release commits the change.
     second_marker.hover()
     page.mouse.down()
     try:
@@ -161,8 +166,8 @@ def run_fences(page: Page, origin: str) -> None:
         expect_selection_untouched()
     finally:
         page.mouse.up()
-    selection = migrated(selection_key, legacy_selection)
-    assert sorted(json.loads(selection[selection_key])) == sorted([first, second])
+    after_show = migrated(hidden_key, legacy_selection)
+    assert sorted(json.loads(after_show[hidden_key])) == sorted(runs[2:])
 
     page.locator(f'.section[data-section-id="{sections[0]}"] .section-header').click(
         position={"x": 60, "y": 8}

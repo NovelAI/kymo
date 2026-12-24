@@ -994,7 +994,7 @@ class WatchdogServiceStub:
     durable or exactly-once lifecycle event log.
 
     Server -> watchdog notifications are at-most-once, fire-and-forget hints for
-    explicit lifecycle events only (created, terminated, or restored). Trash
+    explicit lifecycle events only (started, terminated, or restored). Trash
     removal is reconciled from the authoritative ListRuns snapshot instead of
     emitting one event per run in an uncapped bulk operation.
     Derived state transitions (RUNNING -> STUCK -> UNRESPONSIVE -> PRESUMED_DEAD)
@@ -1025,7 +1025,7 @@ class WatchdogServiceServicer:
     durable or exactly-once lifecycle event log.
 
     Server -> watchdog notifications are at-most-once, fire-and-forget hints for
-    explicit lifecycle events only (created, terminated, or restored). Trash
+    explicit lifecycle events only (started, terminated, or restored). Trash
     removal is reconciled from the authoritative ListRuns snapshot instead of
     emitting one event per run in an uncapped bulk operation.
     Derived state transitions (RUNNING -> STUCK -> UNRESPONSIVE -> PRESUMED_DEAD)
@@ -1065,7 +1065,7 @@ class WatchdogService:
     durable or exactly-once lifecycle event log.
 
     Server -> watchdog notifications are at-most-once, fire-and-forget hints for
-    explicit lifecycle events only (created, terminated, or restored). Trash
+    explicit lifecycle events only (started, terminated, or restored). Trash
     removal is reconciled from the authoritative ListRuns snapshot instead of
     emitting one event per run in an uncapped bulk operation.
     Derived state transitions (RUNNING -> STUCK -> UNRESPONSIVE -> PRESUMED_DEAD)

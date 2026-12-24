@@ -453,6 +453,7 @@ class LocalEndpointTests(unittest.TestCase):
             stderr="warning: could not open a browser\n",
         )
         with (
+            mock.patch.dict(os.environ, {"KYMO_LOCAL_ENSURE_TIMEOUT": "17"}),
             mock.patch.object(
                 local_runtime.shutil, "which", return_value="/runtime/bin/kymo"
             ),
@@ -465,7 +466,6 @@ class LocalEndpointTests(unittest.TestCase):
                     "project",
                     "run",
                     expected_installation_uuid=INSTALLATION_UUID,
-                    timeout=17,
                 )
 
         self.assertEqual(opened, url)
@@ -485,6 +485,7 @@ class LocalEndpointTests(unittest.TestCase):
         )
         self.assertNotIn(SERVER_BEARER, repr(command))
         self.assertFalse(run.call_args.kwargs["close_fds"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 17)
 
     def test_open_disambiguates_ids_equal_to_launcher_options(self):
         completed = subprocess.CompletedProcess(

@@ -128,17 +128,16 @@ impl ExpSlider {
         }
     }
 
-    /// The label, slider and number box editing `value`, with ids from `name`. The box writes typed whole values at once, capped at [`SMOOTHING_MAX`], and leaves those below the minimum for its commit to raise, since each write re-renders it: raised on its first digit, a typed 1500 would end as 2000, and a typed 0150 as 1150.
+    /// The label, slider and number box editing `value`, with ids from `name`.
     fn inputs(
         self,
         name: &str,
         text: &str,
         value: f64,
-        mut write: impl FnMut(u32) + Copy + 'static,
+        write: impl FnMut(u32) + Copy + 'static,
     ) -> Element {
         let pending = self.rest.read().is_some();
         let (position, shown) = display(self.min, *self.thumb.read(), pending, value);
-        let min = self.min;
         rsx! {
             label { id: "{OPTIONS_ID_PREFIX}-{name}-label", r#for: "{OPTIONS_ID_PREFIX}-{name}", "{text}" }
             div { class: "slider-input-row",
@@ -153,24 +152,46 @@ impl ExpSlider {
                     onchange: move |_| self.flush(write),
                     onpointerup: move |_| self.flush(write),
                 }
-                input {
+                NumberBox {
                     id: "{OPTIONS_ID_PREFIX}-{name}",
-                    r#type: "number",
                     class: "slider-input-number",
-                    min: "{min}",
-                    max: "{SMOOTHING_MAX}",
-                    value: "{shown}",
-                    oninput: move |event: Event<FormData>| match event.value().parse::<u32>() {
-                        Ok(value) if value >= min => write(value.min(SMOOTHING_MAX)),
-                        _ => {}
-                    },
-                    // A commit rounds and clamps what typing couldn't take (2.5, -5, 1e4) and redraws a box left empty, so the box never keeps a value the chart doesn't use.
-                    onchange: move |event: Event<FormData>| match event.value().parse::<f64>() {
-                        Ok(value) => write(value.round().clamp(f64::from(min), f64::from(SMOOTHING_MAX)) as u32),
-                        Err(_) => needs_update(),
-                    },
+                    min: self.min,
+                    max: SMOOTHING_MAX,
+                    value: shown,
+                    onwrite: write,
                 }
             }
+        }
+    }
+}
+
+/// A whole-number box editing `value`. It writes typed whole values at once, capped at `max`, and leaves those below `min` for its commit to raise, since each write re-renders it: raised on its first digit, a typed 1500 would end as 2000, and a typed 0150 as 1150.
+#[component]
+pub fn NumberBox(
+    id: String,
+    class: Option<&'static str>,
+    min: u32,
+    max: u32,
+    value: u32,
+    onwrite: EventHandler<u32>,
+) -> Element {
+    rsx! {
+        input {
+            id: "{id}",
+            r#type: "number",
+            class,
+            min: "{min}",
+            max: "{max}",
+            value: "{value}",
+            oninput: move |event: Event<FormData>| match event.value().parse::<u32>() {
+                Ok(value) if value >= min => onwrite.call(value.min(max)),
+                _ => {}
+            },
+            // A commit rounds and clamps what typing couldn't take (2.5, -5, 1e4) and redraws a box left empty, so the box never keeps a value the dashboard doesn't use.
+            onchange: move |event: Event<FormData>| match event.value().parse::<f64>() {
+                Ok(value) => onwrite.call(value.round().clamp(f64::from(min), f64::from(max)) as u32),
+                Err(_) => needs_update(),
+            },
         }
     }
 }
@@ -429,17 +450,12 @@ pub fn AxisFields(
         {chips_for("log_y")}
         Field { overridden: o.max_runs != anchor.max_runs, help: crate::help::MAX_RUNS, onreset: move |_| draft.write().max_runs = anchor.max_runs,
             label { r#for: "{OPTIONS_ID_PREFIX}-max-runs", "Max runs" }
-            input {
+            NumberBox {
                 id: "{OPTIONS_ID_PREFIX}-max-runs",
-                r#type: "number",
-                min: "0",
-                max: "64",
-                value: "{o.max_runs}",
-                oninput: move |event: Event<FormData>| {
-                    if let Ok(value) = event.value().parse::<u32>() {
-                        draft.write().max_runs = value.min(64);
-                    }
-                },
+                min: 0,
+                max: 64,
+                value: o.max_runs,
+                onwrite: move |value| draft.write().max_runs = value,
             }
         }
         {chips_for("max_runs")}

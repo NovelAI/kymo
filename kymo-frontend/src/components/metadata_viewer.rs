@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
@@ -7,6 +8,7 @@ use serde_json::Value;
 use crate::components::copy_text::CopyText;
 use crate::components::icons::{CaretDownIcon, CaretRightIcon};
 use crate::grpc::proto::{RunInfo, RunStatus};
+use crate::state::panel_cache::Store;
 use crate::state::trash::compact_duration;
 use crate::util::{local_time, primary};
 
@@ -87,15 +89,42 @@ pub(crate) struct MetadataColumn {
     pub(crate) ignore_server_timing_in_diff: bool,
 }
 
+thread_local! {
+    /// The panel's key -> the branches the user closed, so a table whose panel body unmounted off screen comes back with them closed.
+    static CLOSED_BRANCHES: RefCell<Store<BTreeSet<String>>> = RefCell::new(Store::new(2048));
+}
+
+/// The JSON Pointers of the branches a panel's [`MetadataViewer`] shows closed, for the gallery to hold: the table itself unmounts whenever a manifest is refetched.
+pub(crate) fn use_closed_branches(persist_key: &str) -> Signal<BTreeSet<String>> {
+    let closed = use_signal(|| {
+        CLOSED_BRANCHES
+            .with(|c| c.borrow_mut().get(persist_key))
+            .unwrap_or_default()
+    });
+    let persist_key = persist_key.to_string();
+    use_effect(move || {
+        let closed = closed.read();
+        CLOSED_BRANCHES.with_borrow_mut(|cache| {
+            // Every gallery comes here: one with none closed takes no place from another's.
+            if closed.is_empty() {
+                cache.remove(&persist_key);
+            } else {
+                cache.put(persist_key.clone(), closed.clone());
+            }
+        });
+    });
+    closed
+}
+
 /// Table-based metadata viewer with per-run columns and diff highlighting.
 #[component]
 pub fn MetadataViewer(
     columns: Vec<MetadataColumn>,
     /// When true, hide rows whose values match across all runs (and any branches whose subtree contains no diffs). Comparison is meaningful only with two or more runs, so single-run views retain every key.
     diff_only: bool,
+    /// From [`use_closed_branches`].
+    closed: Signal<BTreeSet<String>>,
 ) -> Element {
-    let collapsed = use_signal(BTreeSet::<String>::new);
-
     let all_keys = column_keys(&columns);
     if all_keys.is_empty() {
         return rsx! { div { class: "metadata-empty", "No metadata" } };
@@ -123,7 +152,7 @@ pub fn MetadataViewer(
                     }
                 }
                 tbody {
-                    {render_rows(&display_keys, &columns, "", 0, collapsed)}
+                    {render_rows(&display_keys, &columns, "", 0, closed)}
                 }
             }
         }
@@ -202,7 +231,7 @@ fn render_rows(
     columns: &[MetadataColumn],
     parent_path: &str,
     depth: usize,
-    mut collapsed: Signal<BTreeSet<String>>,
+    mut closed: Signal<BTreeSet<String>>,
 ) -> Element {
     let indent = 8 + depth * 12;
 
@@ -232,7 +261,7 @@ fn render_rows(
                 let path = child_pointer(parent_path, key);
                 let cells = empty_object_cells(columns, &path);
                 let tints = cells.iter().any(Option::is_some).then(|| difference_tints(&cells));
-                let is_collapsed = collapsed.read().contains(&path);
+                let is_closed = closed.read().contains(&path);
                 let toggle_path = path.clone();
 
                 rsx! {
@@ -244,15 +273,15 @@ fn render_rows(
                                 r#type: "button",
                                 class: "metadata-branch-toggle",
                                 style: "padding-left: {indent}px;",
-                                aria_expanded: !is_collapsed,
+                                aria_expanded: !is_closed,
                                 onmousedown: primary(move |_| {
-                                    let mut set = collapsed.write();
+                                    let mut set = closed.write();
                                     if !set.remove(&toggle_path) {
                                         set.insert(toggle_path.clone());
                                     }
                                 }),
                                 span { class: "metadata-arrow",
-                                    if is_collapsed { CaretRightIcon {} } else { CaretDownIcon {} }
+                                    if is_closed { CaretRightIcon {} } else { CaretDownIcon {} }
                                 }
                                 "{key}"
                             }
@@ -267,8 +296,8 @@ fn render_rows(
                             }
                         }
                     }
-                    if !is_collapsed {
-                        {render_rows(children, columns, &path, depth + 1, collapsed)}
+                    if !is_closed {
+                        {render_rows(children, columns, &path, depth + 1, closed)}
                     }
                 }
             },
@@ -728,12 +757,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_closed_branches_occupy_the_panel_cache() {
+        fn gallery((expected, close): (bool, bool)) -> Element {
+            let mut closed = use_closed_branches("panel");
+            assert_eq!(closed.peek().contains("/config"), expected);
+            if close {
+                closed.write().insert("/config".into());
+            } else {
+                closed.write().clear();
+            }
+            rsx! {}
+        }
+        for (before, after) in [(false, false), (false, true), (true, false)] {
+            let mut dom = VirtualDom::new_with_props(gallery, (before, after));
+            dom.rebuild_in_place();
+            dom.process_events();
+            assert_eq!(
+                CLOSED_BRANCHES.with_borrow_mut(|cache| cache.get("panel").is_some()),
+                after
+            );
+        }
+    }
+
+    /// A table with no branch closed.
+    fn table((columns, diff_only): (Vec<MetadataColumn>, bool)) -> Element {
+        let closed = use_signal(BTreeSet::new);
+        rsx! { MetadataViewer { columns, diff_only, closed } }
+    }
+
     /// What a table renders, in document order: each tinted cell's `background` style, and each copyable value's `title`.
     fn rendered(columns: Vec<MetadataColumn>, diff_only: bool) -> Vec<String> {
-        shown(VirtualDom::new_with_props(
-            MetadataViewer,
-            MetadataViewerProps { columns, diff_only },
-        ))
+        shown(VirtualDom::new_with_props(table, (columns, diff_only)))
     }
 
     /// What a VirtualDom's first render shows, as `rendered` reads a table.
@@ -770,13 +825,9 @@ mod tests {
         ]);
         let (tint, blank) = (crate::help::METADATA_TINT, crate::help::METADATA_BLANK);
         // The table's note; the config row: the empty run's tinted `{}` only (the rows under it say which keys a run lacks); then the lr and other rows.
-        let props = MetadataViewerProps {
-            columns: runs,
-            diff_only: false,
-        };
         assert_eq!(
             attributes(
-                VirtualDom::new_with_props(MetadataViewer, props),
+                VirtualDom::new_with_props(table, (runs, false)),
                 |name, _| name == "data-help"
             ),
             [
@@ -835,10 +886,10 @@ mod tests {
                 ]
             );
         }
-        // Collapsed, the config row still shows the empty run's tinted `{}`; its children are hidden, and the absent run's other follows.
+        // Closed, the config row still shows the empty run's tinted `{}`; its children are hidden, and the absent run's other follows.
         let panel = |runs: Vec<MetadataColumn>| {
-            let collapsed = use_signal(|| BTreeSet::from(["/config".to_string()]));
-            render_rows(&column_keys(&runs), &runs, "", 0, collapsed)
+            let closed = use_signal(|| BTreeSet::from(["/config".to_string()]));
+            render_rows(&column_keys(&runs), &runs, "", 0, closed)
         };
         assert_eq!(
             shown(VirtualDom::new_with_props(panel, runs)),
@@ -855,7 +906,7 @@ mod tests {
                 ("two", json!({"config": {"lr": 1}})),
                 ("three", json!({"config": {}})),
             ];
-            rsx! { MetadataViewer { columns: columns(branch[..shown.get()].to_vec()), diff_only: false } }
+            table((columns(branch[..shown.get()].to_vec()), false))
         }
         // The third run makes `{}` the config row's plurality and a blank the lr row's, so run one's `{}` and its blank lr cell lose their tints.
         let shown = std::rc::Rc::new(std::cell::Cell::new(2));

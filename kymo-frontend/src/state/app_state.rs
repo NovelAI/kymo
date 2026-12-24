@@ -16,26 +16,6 @@ use crate::util::{set_if_changed, warn};
 
 const DISPLAY_RUN_CACHE_CAP: usize = 2_048;
 
-/// The runs that leave as the run list goes from `old` to `new`, and `selected` without them and with the runs that join. Every selected run is in `old`.
-fn run_list_change(
-    old: &[RunInfo],
-    new: &[RunInfo],
-    mut selected: HashSet<String>,
-) -> (Vec<RunInfo>, HashSet<String>) {
-    // Every new id; the old ones are crossed off below, leaving the runs that joined.
-    let mut new_ids: HashSet<&str> = new.iter().map(|run| run.run_id.as_str()).collect();
-    let mut removed = Vec::new();
-    for run in old {
-        if new_ids.remove(run.run_id.as_str()) {
-            continue;
-        }
-        selected.remove(&run.run_id);
-        removed.push(run.clone());
-    }
-    selected.extend(new_ids.into_iter().map(String::from));
-    (removed, selected)
-}
-
 fn merge_display_runs(cache: &mut Vec<RunInfo>, seen: &[RunInfo]) {
     let seen_keys = seen
         .iter()
@@ -180,7 +160,7 @@ impl ExplicitRunMetadata {
     }
 }
 
-/// Merge the display-metadata sources in precedence order. Freshness, not convenience, sets the order: the active list is re-read whole on every rise of the project version it doesn't already cover; explicit metadata is a point lookup keyed to that same generation; the direct-run record is a point lookup the same rises refresh, so it ties with the list (the run page's navbar prefers it: `resolve_page_run`); the FIFO cache is stale by construction — it only remembers rows that have already left a fresher source.
+/// Merge the display-metadata sources in precedence order. Freshness, not convenience, sets the order: the active list is re-read whole on every rise of the project version it doesn't already cover; explicit metadata is a point lookup keyed to that same generation; the direct-run record is a point lookup the same rises refresh, so it ties with the list (the run page's navbar prefers it: `resolve_page_run`); the FIFO cache is stale by construction — it remembers rows as they left a fresher source, or as a run page looked them up.
 ///
 /// The FIFO must stay last. It remembers runs as they leave the active list,
 /// so ranking it above the direct-run record let a remembered pre-rename row
@@ -247,8 +227,8 @@ pub fn request_refresh(mut refresh: Signal<u64>) {
 pub struct DashboardState {
     pub project_id: Signal<String>,
     pub runs: Signal<Vec<RunInfo>>,
-    /// Bounded, display-only metadata remembered INCIDENTALLY: rows observed
-    /// leaving the active list or a Trash view. It names saved Specific
+    /// Bounded, display-only metadata remembered INCIDENTALLY: rows as they
+    /// left the active list or were opened on a run page. It names saved Specific
     /// panels after a run leaves discovery, but never participates in binding
     /// resolution. Saved `Specific` bindings have their own store below — this
     /// one is best-effort and evicts under pressure.
@@ -268,8 +248,11 @@ pub struct DashboardState {
     pub runs_project_version: CopyValue<Option<u64>>,
     /// Latest connection/event-loss resync. Zero means the first connection is not ready. Run lists, direct lookups, metric discovery and chart caches share this invalidation generation.
     pub resync_gen: Signal<u64>,
-    pub selected_runs: Signal<HashSet<String>>, // keyed by run_id (UUID)
-    pub current_run: Signal<Option<String>>,    // run_id (UUID)
+    /// The run ids the user hid. Every other run is shown, so one that starts later is, and a hidden one stays hidden through Trash.
+    pub hidden_runs: Signal<HashSet<String>>,
+    /// `hidden_runs` as last loaded or saved, so what differs is a change this tab has yet to save (`components/sidebar.rs`).
+    pub saved_hidden_runs: CopyValue<HashSet<String>>,
+    pub current_run: Signal<Option<String>>, // run_id (UUID)
     /// Point lookup for a direct run route. Deleted records live here, never
     /// in `runs`, so they can label a view-only page without leaking into
     /// project discovery or All-run bindings.
@@ -298,7 +281,6 @@ pub struct DashboardState {
     /// The pristine auto-generated layout for the current metric set.
     /// `layout_config` = this + the user's persisted `LayoutDiff`.
     pub base_layout: Signal<Option<LayoutConfig>>,
-    pub layout_generation: Signal<u64>,
     pub color_version: Signal<u64>,
     /// The maximized chart as of its maximize or its latest applied edit ([`Self::edit_rect`]). The overlay and the chart panel read the live layout's copy, so this only shows while the layout doesn't hold the rect: a `?chart=` link that lands ahead of the metrics sweep, or a chart that left the layout while maximized (its panel then closes).
     pub maximized: Signal<Option<RectConfig>>,
@@ -329,7 +311,7 @@ pub struct DashboardState {
     display_runs: Memo<Rc<Vec<RunInfo>>>,
     /// [`Self::display_runs()`]'s identities plus every settled explicit-run entry (Present or Absent alike): the runs this page can NAME. Backs the panel readiness rule (components/metric_rect.rs) so thousands of panels each check their few refs against a set instead of scanning the run list.
     known_runs: Memo<Rc<HashSet<ExplicitRunKey>>>,
-    /// [`Self::view_context()`], built once per change of the page, selection or run list rather than once per resolving panel, and equal contexts notify no one.
+    /// [`Self::view_context()`], built once per change of the page, the hidden runs or the run list rather than once per resolving panel, and equal contexts notify no one.
     view_context: Memo<Rc<ViewContext>>,
 }
 
@@ -340,7 +322,7 @@ impl DashboardState {
         let display_run_cache = Signal::new(Vec::new());
         let explicit_run_metadata = Signal::new(BTreeMap::new());
         let direct_run = Signal::new(DirectRunLoad::Idle);
-        let selected_runs = Signal::new(HashSet::new());
+        let hidden_runs = Signal::new(HashSet::new());
         let current_run = Signal::new(None);
         let display_runs = Memo::new(move || {
             let direct = direct_run.read();
@@ -359,7 +341,7 @@ impl DashboardState {
                 &display_run_cache.read(),
             ))
         });
-        // The project's run ids, rebuilt only when its run list changes; every selection change's view context shares them.
+        // The project's run ids, rebuilt only when its run list changes; the view contexts share them.
         let run_ids = Memo::new(move || {
             runs.read()
                 .iter()
@@ -386,14 +368,15 @@ impl DashboardState {
                 Rc::new(ViewContext::new(
                     project_id.read().clone(),
                     current_run.read().clone(),
-                    &selected_runs.read(),
+                    &hidden_runs.read(),
                     run_ids.read().clone(),
                 ))
             }),
             runs_loaded: Signal::new(false),
             runs_project_version: CopyValue::new(None),
             resync_gen: Signal::new(0),
-            selected_runs,
+            hidden_runs,
+            saved_hidden_runs: CopyValue::new(HashSet::new()),
             current_run,
             direct_run,
             direct_run_refresh: Signal::new(0),
@@ -403,7 +386,6 @@ impl DashboardState {
             metrics_gen: Signal::new(std::collections::HashMap::new()),
             layout_config: Signal::new(None),
             base_layout: Signal::new(None),
-            layout_generation: Signal::new(0),
             color_version: Signal::new(0),
             maximized: Signal::new(None),
             options_panel: Signal::new(None),
@@ -430,24 +412,18 @@ impl DashboardState {
         ))
     }
 
-    /// Make `runs` the run list. A run that left it leaves the selection and is remembered for display; a new one is selected. It peeks, as the refresh that calls it must not subscribe to the list it writes.
+    /// Make `runs` the run list, and remember for display the runs that left it. It peeks, as the refresh that calls it must not subscribe to the list it writes.
     pub fn replace_runs(mut self, runs: Vec<RunInfo>) {
         let old = self.runs.peek();
         // Catches any field's change, liveness `status` included.
         if *old == runs {
             return;
         }
-        // Most refreshes change a status or a name, not which runs are listed.
-        if !old
+        let listed: HashSet<&str> = runs.iter().map(|run| run.run_id.as_str()).collect();
+        let left = old
             .iter()
-            .map(|run| &run.run_id)
-            .eq(runs.iter().map(|run| &run.run_id))
-        {
-            let (removed, selected) =
-                run_list_change(&old, &runs, self.selected_runs.peek().clone());
-            self.remember_display_runs(&removed);
-            set_if_changed(self.selected_runs, selected);
-        }
+            .filter(|run| !listed.contains(run.run_id.as_str()));
+        self.remember_display_runs(&left.cloned().collect::<Vec<_>>());
         // Release the peek before writing the signal.
         drop(old);
         self.runs.set(runs);
@@ -499,7 +475,7 @@ impl DashboardState {
         self.known_runs.read().clone()
     }
 
-    /// What bindings resolve against: the page's project, its direct run, the sidebar selection and the active run ids. Subscribes the caller.
+    /// What bindings resolve against: the page's project, its Shown Runs and the active run ids. Subscribes the caller.
     pub fn view_context(&self) -> Rc<ViewContext> {
         self.view_context.read().clone()
     }
@@ -541,23 +517,23 @@ impl DashboardState {
         f: impl FnOnce(&mut LayoutDiff, &LayoutConfig) -> bool,
     ) -> bool {
         let project_id = self.project_id.peek().clone();
-        let base = self.base_layout.peek().clone();
+        let base = self.base_layout.peek();
         // Mid-session corruption (another tab running a different build?):
         // drop this one edit and surface the recovery page.
         let Some(mut diff) = load_diff_or_route(&project_id, "edit dropped") else {
             return false;
         };
         // Ahead of the metrics sweep (a panel opened early), an edit goes against the empty base: one needing a discovered chart finds nothing to edit, the rest saves, and the sweep's layout, which reads the diff after it, shows it.
-        let changed = match &base {
+        let changed = match base.as_ref() {
             Some(base) => f(&mut diff, base),
             None => f(&mut diff, &LayoutConfig::auto_generate(&[])),
         };
         if changed {
             diff.save(&project_id);
         }
-        if let Some(base) = base {
+        if let Some(base) = base.as_ref() {
             let mut layout_signal = self.layout_config;
-            layout_signal.set(Some(diff.apply(&base)));
+            layout_signal.set(Some(diff.apply(base)));
         }
         changed
     }
@@ -830,21 +806,14 @@ impl DashboardState {
         self.record_edit(|diff, base| diff.delete_rect(base, id));
     }
 
-    /// Reset the project to pure auto-generation: clear the saved diff and
-    /// both layout signals together, and bump the generation so the loader
-    /// regenerates.
+    /// Reset the project to pure auto-generation: clear the saved diff, and show the base alone. Ahead of the metrics sweep there is none yet, and the sweep reads the cleared diff when it lands.
     pub fn reset_layout(&self) {
-        let project_id = self.project_id.peek().clone();
-        LayoutDiff::clear(&project_id);
+        LayoutDiff::clear(&self.project_id.peek());
         // The user discarded every customization, so an open editor's next write must not bring its values back.
         let mut panel = self.options_panel;
         panel.set(None);
         let mut layout = self.layout_config;
-        layout.set(None);
-        let mut base = self.base_layout;
-        base.set(None);
-        let mut generation = self.layout_generation;
-        *generation.write() += 1;
+        layout.set(self.base_layout.peek().clone());
     }
 }
 
@@ -859,17 +828,6 @@ mod display_run_tests {
             run_name: run_name.to_string(),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn a_run_list_change_deselects_runs_that_left_and_selects_new_ones() {
-        let list = |ids: &[&str]| ids.iter().map(|id| run("p", id, id)).collect::<Vec<_>>();
-        // a is hidden and stays so, b leaves, d is new.
-        let selected = HashSet::from(["b", "c"].map(String::from));
-        assert_eq!(
-            run_list_change(&list(&["c", "b", "a"]), &list(&["d", "c", "a"]), selected),
-            (list(&["b"]), HashSet::from(["d", "c"].map(String::from)))
-        );
     }
 
     #[test]
@@ -988,7 +946,7 @@ mod refresh_floor_tests {
     }
 }
 
-/// Clear a shared `loading` flag a dropped fetch left set: stuck true it strands the spinner and freezes the version bridge. Fetch bodies call it first; a render that mounts no leaf calls it because no leaf body will.
+/// Clear a shared `loading` flag a dropped fetch left set: stuck true it strands the spinner and freezes the version bridge. Fetch bodies call it first, and a leaf whose flag its panel owns calls it as it unmounts.
 pub fn heal_loading(loading: Signal<bool>) {
     set_if_changed(loading, false);
 }

@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use kymo_server::retired_env::RETIRED_HOSTED_ENV;
+use kymo_server::retired_env::{REMOVED_HOSTED_ENV, RETIRED_HOSTED_ENV};
 
 #[test]
 fn retired_server_names_fail_before_startup_even_when_blank_and_masked() {
@@ -29,21 +29,14 @@ fn retired_server_names_fail_before_startup_even_when_blank_and_masked() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("CDN_ROOT is no longer supported; use KYMO_CDN_ROOT"));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_kymo-server"))
-        .env_clear()
-        .env("MKDB2_RUN_REAPER_INTERVAL_SECONDS", "")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("MKDB2_RUN_REAPER_INTERVAL_SECONDS is no longer supported"));
-
-    let output = Command::new(env!("CARGO_BIN_EXE_kymo-server"))
-        .env_clear()
-        .env("KYMO_RUN_REAPER_INTERVAL_SECONDS", "")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("KYMO_RUN_REAPER_INTERVAL_SECONDS is not supported"));
+    for (name, _) in REMOVED_HOSTED_ENV {
+        let output = Command::new(env!("CARGO_BIN_EXE_kymo-server"))
+            .env_clear()
+            .env(name, "")
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{name} was accepted");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("{name} is no longer supported; remove it")));
+    }
 }

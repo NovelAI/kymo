@@ -24,6 +24,7 @@
 //! The socket URL carries the dashboard's wire revision as `?rev=` (none counts as 1). Below MIN_FRONTEND_WIRE_REVISION every request frame is answered with Unavailable(RELOAD_REQUIRED), nothing is dispatched and nothing is pushed (ws_rpc.rs).
 
 use std::sync::{Arc, LazyLock};
+use std::time::SystemTime;
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -399,7 +400,7 @@ impl DirtyVersions {
         self.resync |= ev.resync;
     }
 
-    /// A hidden tab does not need an exact replay of every entity that changed while it was away. Drop the potentially unbounded detail and ask it for one authoritative snapshot when it becomes visible again.
+    /// Past [`QUIET_DETAIL`] a hidden tab gets no replay of what changed: drop the detail and ask it for one authoritative snapshot when it becomes visible again.
     fn retain_only_resync(&mut self) {
         *self = Self {
             resync: true,
@@ -497,6 +498,14 @@ const MAX_IN_FLIGHT: usize = 64;
 /// runs' flushes stagger inside a second — they merge into one frame.
 const EVENT_COALESCE_MS: u64 = 1_000;
 
+/// How long a hidden tab's changes are kept, to go out as one frame when it is shown, so that switching away and back refetches only what moved. Past it the tab resyncs instead: that bounds what a tab hidden for days holds here, and corrects its page clock, which can stop while a laptop sleeps.
+const QUIET_DETAIL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether a tab hidden since then resyncs. Wall time, since an `Instant` stops while the machine sleeps and a local stack sleeps with its tab; a clock set back meanwhile resyncs too.
+fn detail_expired(quiet: Option<SystemTime>) -> bool {
+    quiet.is_some_and(|since| since.elapsed().map_or(true, |hidden| hidden > QUIET_DETAIL))
+}
+
 /// Every socket is pinged: an idle one otherwise carries no bytes, and a proxy with an idle timeout (nginx's default is 60 s) closes it. Browsers answer pings natively, even for hidden tabs.
 const KEEPALIVE_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
 /// Only local sockets are dropped after this much silence: they hold the stack up, so a peer that vanished without a close (a dropped SSH tunnel, a sleeping laptop) must be noticed. Dropping a silent hosted socket would only make every tab reconnect and resync after a sleep.
@@ -550,9 +559,8 @@ async fn handle_socket(
     // id-0 frame per EVENT_COALESCE_MS with only what changed.
     let mut events = svc.run_events.subscribe();
     let mut dirty = DirtyVersions::default();
-    // quiet=true (a hidden tab): stop emitting push frames and retain only
-    // a resync marker (DirtyVersions::retain_only_resync).
-    let mut quiet = false;
+    // Since when the tab has been quiet (hidden): no push frame goes out, and changes keep merging for QUIET_DETAIL.
+    let mut quiet: Option<SystemTime> = None;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(EVENT_COALESCE_MS));
     // Delay, not Skip: a late tick reschedules a full period, so one connection's frames stay at least a period apart while the first event after quiet still flushes at once (Skip can emit two frames milliseconds apart). This is per-connection rate limiting only: cache correctness rides on series_cache's bump gate, never on this spacing, which proved unsound across sockets.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -561,6 +569,10 @@ async fn handle_socket(
             msg = stream.next() => {
                 let Some(Ok(msg)) = msg else { break };
                 last_heard = tokio::time::Instant::now();
+                // The message that shows the tab checks here, and each ping's pong, so that no expired detail is replayed, or kept while nothing else changes.
+                if detail_expired(quiet) {
+                    dirty.retain_only_resync();
+                }
                 let Message::Binary(buf) = msg else {
                     continue; // pings are answered by axum; text frames are ignored
                 };
@@ -588,12 +600,10 @@ async fn handle_socket(
                         continue;
                     }
                     match proto::PushControlRequest::decode(body) {
-                        Ok(req) => {
-                            quiet = req.quiet;
-                            if quiet {
-                                dirty.retain_only_resync();
-                            }
+                        Ok(req) if req.quiet => {
+                            quiet.get_or_insert_with(SystemTime::now);
                         }
+                        Ok(_) => quiet = None,
                         Err(e) => tracing::warn!("ws: bad push-control frame: {e}"),
                     }
                     continue;
@@ -632,14 +642,15 @@ async fn handle_socket(
             Some(_) = tasks.join_next() => {}
             ev = events.recv(), if !refused => {
                 match ev {
-                    Ok(ev) if !quiet => dirty.add(ev),
-                    // Quiet: the detail will be superseded by the snapshot requested on unhide. Lagged: this receiver dropped events; tell the client to resync now rather than at its one-minute PollVersions backstop.
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => dirty.resync = true,
+                    Ok(_) if detail_expired(quiet) => dirty.retain_only_resync(),
+                    Ok(ev) => dirty.add(ev),
+                    // This receiver dropped events; tell the client to resync now rather than at its one-minute PollVersions backstop.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => dirty.resync = true,
                     // Closed: unreachable (the sender lives on the service for the process lifetime).
                     Err(_) => {}
                 }
             }
-            _ = tick.tick(), if !dirty.is_empty() && !quiet => {
+            _ = tick.tick(), if !dirty.is_empty() && quiet.is_none() => {
                 // A full writer queue keeps the changes for a later tick instead of stalling this loop, which would leave the peer's frames and the silence deadline unpolled.
                 let permit = match tx.try_reserve() {
                     Ok(permit) => permit,
@@ -806,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_mode_discards_detail_and_retains_a_resync() {
+    fn an_expired_quiet_drops_detail_and_retains_a_resync() {
         let mut dirty = DirtyVersions::default();
         dirty.add(crate::events::VersionEvent {
             runs: vec![("run".to_string(), 9)],
@@ -823,6 +834,10 @@ mod tests {
         };
         assert_eq!(dirty.take_event(), resync_only);
         assert!(dirty.is_empty());
+        let now = SystemTime::now();
+        assert!(!detail_expired(None) && !detail_expired(Some(now)));
+        assert!(detail_expired(Some(now - 2 * QUIET_DETAIL)));
+        assert!(detail_expired(Some(now + QUIET_DETAIL)), "a clock set back");
     }
 
     #[test]
@@ -1315,6 +1330,26 @@ mod tests {
         assert!(push.len() > DEFLATE_MIN_BYTES, "{}", push.len());
         let event = proto::RunVersionsEvent::decode(&push[5..]).unwrap();
         assert_eq!(event.run_versions.len(), 200);
+        // A hidden tab's changes merge until it is shown, then go out in one frame that asks for no resync. The reply to 12 shows the socket read the quiet.
+        send(&mut ws2, encode_request(11, control, &quiet, false)).await;
+        send(&mut ws2, encode_request(12, keys, &compressed, true)).await;
+        assert_eq!(receive(&mut ws2).await, [12, 0, 0, 0, 0]);
+        events
+            .send(crate::events::VersionEvent {
+                global: Some(7),
+                ..Default::default()
+            })
+            .unwrap();
+        events.send(push_event(3)).unwrap();
+        // Both reach the socket while the tab is hidden.
+        crate::wait_until(|| events.is_empty()).await;
+        let shown = proto::PushControlRequest { quiet: false }.encode_to_vec();
+        send(&mut ws2, encode_request(13, control, &shown, false)).await;
+        let push = receive(&mut ws2).await;
+        let event = proto::RunVersionsEvent::decode(&push[5..]).unwrap();
+        assert_eq!(event.global_version, 7);
+        assert_eq!(event.run_versions.len(), 3);
+        assert!(!event.resync);
 
         let mut ws = connect("/grpc-ws").await;
         // /grpc-ws: the frozen encoding, byte for byte.

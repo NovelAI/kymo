@@ -339,9 +339,9 @@ pub fn UPlotChart(
                             }
                         }
                         // A server marker at the same slot says strictly more than the synthesized clip circle and wins.
-                        for (mi, &i) in s.nan_indices.iter().enumerate() {
+                        for (i, kind) in s.markers() {
                             if let Some(slot) = marker.get_mut(i as usize) {
-                                *slot = s.nan_kinds.get(mi).copied().unwrap_or(1) as f64;
+                                *slot = f64::from(kind);
                             }
                         }
                         all_series.push(marker);

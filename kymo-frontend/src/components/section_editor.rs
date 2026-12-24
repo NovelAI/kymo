@@ -1,6 +1,8 @@
 use dioxus::prelude::*;
 
-use crate::components::options_editor::{ChartOptionsForm, EditorSection, OPTIONS_ID_PREFIX};
+use crate::components::options_editor::{
+    ChartOptionsForm, EditorSection, NumberBox, OPTIONS_ID_PREFIX,
+};
 use crate::components::options_panel::OptionsPanel;
 use crate::state::layout_config::{RectOptions, MAX_SECTION_COLUMNS};
 use crate::state::{DashboardState, SectionConfig};
@@ -155,32 +157,23 @@ pub fn SectionEditor(return_focus_id: String, config: SectionConfig) -> Element 
 
                 div { class: "binding-field",
                     label { r#for: "{OPTIONS_ID_PREFIX}-columns", "Columns" }
-                    input {
+                    NumberBox {
                         id: "{OPTIONS_ID_PREFIX}-columns",
-                        r#type: "number",
-                        min: "1",
-                        max: "{MAX_SECTION_COLUMNS}",
-                        value: "{draft_max_columns}",
-                        oninput: move |e: Event<FormData>| {
-                            if let Ok(v) = e.value().parse::<u32>() {
-                                draft_max_columns.set(v.clamp(1, MAX_SECTION_COLUMNS));
-                            }
-                        },
+                        min: 1,
+                        max: MAX_SECTION_COLUMNS,
+                        value: draft_max_columns(),
+                        onwrite: move |columns| draft_max_columns.set(columns),
                     }
                 }
 
                 div { class: "binding-field", "data-help": crate::help::ROWS_PER_PAGE,
                     label { r#for: "{OPTIONS_ID_PREFIX}-rows-per-page", "Rows / page" }
-                    input {
+                    NumberBox {
                         id: "{OPTIONS_ID_PREFIX}-rows-per-page",
-                        r#type: "number",
-                        min: "0",
-                        value: "{draft_rows_per_page}",
-                        oninput: move |e: Event<FormData>| {
-                            if let Ok(v) = e.value().parse::<u32>() {
-                                draft_rows_per_page.set(v);
-                            }
-                        },
+                        min: 0,
+                        max: u32::MAX,
+                        value: draft_rows_per_page(),
+                        onwrite: move |rows| draft_rows_per_page.set(rows),
                     }
                 }
 

@@ -507,7 +507,7 @@ if(keepZoom)zoomX(u,keepZoom.lo,keepZoom.hi,keepZoom.userzoom);
 // the current uPlot instance so a config rebuild cannot leave those listeners
 // using the first build's x-range column offsets or log transform.
 u.__kymo_zoom={zr:zoomRefetch,readoutXShift:readoutXShift,xrBase:hasXr?xrBase:null,axis:isLogX?(zoomRefetch&&readoutXShift?AXIS_LOG1P:AXIS_LOG):AXIS_LINEAR};
-// Whether run i has a point anywhere in the data: in its first column (its raw samples, else its envelope's min edge, else its line, since smoothing can leave the line empty under a drawn envelope) or its markers. It has none where a custom x joins it to nothing, and in a smoothed step zoom where only the smoother's margin holds its samples.
+// Whether run i has a point anywhere in the data: in its first column (its raw samples, else its envelope's min edge, else its line, since smoothing can leave the line empty under a drawn envelope) or its markers. It has none where a custom x joins it to nothing.
 let hasPoints=i=>sampleEnd(u,1+i*sampleStride,1)<u.data[0].length||nanCols>0&&markerSlots(u)[i].length>0;
 u.__kymo_hl={runs:runIds,names:runNames,rs:rawStride,hasPoints};
 // applyHl's retag reaches the tip through the instance; the tip node outlives rebuilds, so a recreated u re-adopts it.

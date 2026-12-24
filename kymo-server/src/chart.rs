@@ -261,10 +261,10 @@ pub(crate) const SAVGOL_FLOOR_R: [f64; 3] = [5.0 / 7.0, 5.0 / 7.0, 805.0 / 572.0
 /// R = ∫K² of each EMA order's kernel at its current x, which [`Floor`] widens its time constant by. Triangular has no width.
 pub(crate) const EMA_FLOOR_R: [f64; 3] = [0.5, 1.25, 33.0 / 16.0];
 
-/// The widest floor of a step chart whose emitted x lie in `lo..=hi`: a narrower span only refines the grid (a finer linear width, a deeper log ladder), so this bounds the fetch margins a zoom's smoothers need. Zero at target 0, which never downsamples, and over a range that can hold no emitted x.
+/// The widest floor of a step chart whose emitted x lie in `lo..=hi`: a narrower span only refines the grid (a finer linear width, a deeper log ladder), so this bounds what a zoom's margins can cover before its axis is known. Zero at target 0, which never downsamples, and over a range that can hold no emitted x.
 pub(crate) fn zoom_floor(lo: f64, hi: f64, spec: GridSpec) -> Floor {
     debug_assert!(spec.is_step_axis, "a step axis's ladder (shifted at 0)");
-    // A log axis emits no x below 0, so the range is clamped there; one reaching 0 may hold it, and the ladder then runs in log(x + 1) from 0's cell, the widest floor such a zoom can need.
+    // A log axis emits no x below 0; a range reaching 0 may hold it, and the ladder then runs in log(x + 1) from 0's cell, the widest floor such a zoom can need.
     let lo = if spec.log_buckets { lo.max(0.0) } else { lo };
     if spec.target == 0 || hi < lo {
         return Floor::default();
@@ -272,7 +272,7 @@ pub(crate) fn zoom_floor(lo: f64, hi: f64, spec: GridSpec) -> Floor {
     Floor::of(make_grid_from(lo, hi, spec).kind)
 }
 
-/// The axis decision over each series' emitted x, which [`shared_chart`] builds on and the delta planner compares. Prepare makes it once, for a smoothed step or time chart's [`Floor`] too.
+/// The axis decision over each series' emitted x, which [`shared_chart`] builds on and the delta planner compares. Prepare makes it once, for a smoothed step or time chart's [`Floor`] too, before a smoothed step zoom reads its margins.
 pub(crate) enum AxisDecision {
     /// No plottable point.
     Empty,

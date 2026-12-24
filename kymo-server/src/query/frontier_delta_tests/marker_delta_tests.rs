@@ -199,9 +199,9 @@ fn anchorless_negative_series_updates_its_count_while_continuing() {
     }
 }
 
-/// A continuing run with no plottable x whose held rows lie only in the smoothing warmup margin gains its first in-range unplottable sample. Its marker appears on column 0 while every column is numerically unchanged, so no prefix can be reused.
+/// A run whose held rows lie only in the smoothing margin, so that it formed no series, logs its first sample in the zoom, an unplottable one: it ships complete, its marker on column 0, beside the other run's kept prefix.
 #[test]
-fn anchorless_marker_appearance_answers_full() {
+fn anchorless_marker_appearance_ships_the_run_complete() {
     let held_a = rows_shaped(3, |i| 97 + i, |i| 5 + i);
     let grown_a = rows_shaped(4, |i| 97 + i, |i| if i == 3 { -1 } else { 5 + i });
     let axis = rows_shaped(6, |i| 100 + i, |i| i + 1);
@@ -215,22 +215,15 @@ fn anchorless_marker_appearance_answers_full() {
         request.step_min = Some(100);
         request.smoothing = smoothing(algorithm, 5, std::f64::consts::LOG2_E, 1);
         let held = build(&request, &[held_a.clone(), axis.clone()]);
-        let held_model = inflate_full(&held);
-        assert_eq!(
-            held.series.len(),
-            2,
-            "{algorithm:?}: the margin-only run is held"
-        );
-        assert_eq!(held_model.x_values.len(), 6);
-        assert!(held_model.series[0].nan_indices.is_empty());
-        assert_eq!(held_model.series[0].xnan_count, 0);
+        assert_eq!(held.series.len(), 1, "{algorithm:?}");
 
         let current = [grown_a.clone(), axis.clone()];
         let truth = inflate_full(&build(&request, &current));
         assert_eq!(truth.series[0].nan_indices, vec![0]);
         assert_eq!(truth.series[0].nan_kinds, vec![4]);
         assert_eq!(truth.series[0].xnan_count, 1);
-        assert_full_response(&request, &held, &current, None);
+        let out = checked_delta(&request, &held, &current, false);
+        assert_eq!(out.splice_from_cached, vec![-1, 0], "{algorithm:?}");
     }
 }
 

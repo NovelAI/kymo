@@ -15,6 +15,6 @@ pub use client::{cdn_keys_request_fits, GrpcClient};
 pub use gen::proto;
 pub use ws::{
     connection, connection_changed, is_stale, merge_versions, not_sent, raise, set_page_visibility,
-    subscribe_push, wait_until_page_visible,
+    subscribe_push, wait_until_page_returns, wait_until_page_visible,
 };
 pub use ws_rpc::RELOAD_REQUIRED;

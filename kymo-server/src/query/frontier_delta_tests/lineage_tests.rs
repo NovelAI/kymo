@@ -501,8 +501,8 @@ fn cache_lineage_covers_warmup_and_conservatively_rejects_outside_rewrites() {
     request.step_min = Some(100);
     request.step_max = Some(200);
     request.smoothing = smoothing(Algorithm::Ema, 0, std::f64::consts::LOG2_E, 0);
-    let p = chart_params(&request);
-    assert!(p.fetch_min > 0 && p.fetch_min < 100);
+    let (fetch_min, _) = chart_params(&request).fetch_range(chart::Floor::default());
+    assert!(fetch_min > 0 && fetch_min < 100);
     let original = rows(250, 3);
     let held = build(&request, std::slice::from_ref(&original));
     let mut outside = original.as_ref().clone();
@@ -516,8 +516,8 @@ fn cache_lineage_covers_warmup_and_conservatively_rejects_outside_rewrites() {
     assert!(!out.delta);
     assert!(eq(&inflate_full(&out), &inflate_full(&held)));
     let mut warmup = original.as_ref().clone();
-    warmup[(p.fetch_min + 1) as usize].value = 999.0;
-    warmup[(p.fetch_min + 1) as usize].inserted_ms += 1;
+    warmup[(fetch_min + 1) as usize].value = 999.0;
+    warmup[(fetch_min + 1) as usize].inserted_ms += 1;
     assert_full_response(
         &request,
         &held,
