@@ -281,6 +281,8 @@ def run_fences(page) -> None:
     )
     page.locator(".sidebar-trash-cancel").press("Enter")
     page.wait_for_function(f"!({IN_BULK})", timeout=10_000)
+    # Cancelling hands focus to the Trash button a frame or more later, which would take it from a menu opened before.
+    expect(page.locator("#sidebar-trash-trigger")).to_be_focused()
 
     shared_run_menu(page, armed_row, painted_row)
 
