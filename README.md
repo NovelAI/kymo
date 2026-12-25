@@ -15,9 +15,7 @@ You will run your own backend, since I'm too lazy to make money hosting. Two opt
 - **Local mode** (recommended) runs the backend on your machine. `pip install "kymo[local]"`
 - **Hosted mode** logs to a server which you must separately set up; see [self-hosting](docs/self-hosting.md). `pip install kymo`
 
-Python 3.10+. Linux x86-64 or Apple Silicon Mac, no Windows support. Local mode installs PostgreSQL and ClickHouse (about 1 GB). On Linux it needs an x86-64-v3 CPU (including AVX2) with PCLMULQDQ.
-
-If you might go back to an older kymo, [back up](docs/local-deployment.md#data-locations-deletion-and-backup) first. Even `kymo.init` can trigger a one-way database upgrade.
+Python 3.10+. Linux x86-64 or Apple Silicon Mac, no Windows support. Local mode installs PostgreSQL and ClickHouse (about 1 GB).
 
 ## Usage
 

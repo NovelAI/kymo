@@ -1,7 +1,5 @@
 Install with `pip install "kymo[local]"`, or `pip install kymo` if there will be a separate server. For an intro, see the [kymo README](https://github.com/NovelAI/kymo#readme).
 
-Local mode runs on Apple Silicon Macs and on Linux with an x86-64-v3 CPU and PCLMULQDQ. If you might return to an older kymo, [back up](https://github.com/NovelAI/kymo/blob/main/docs/local-deployment.md#data-locations-deletion-and-backup) before the newer version first installs or starts the stack. Even `kymo.init` can trigger a one-way database upgrade.
-
 ## Commands
 
 ```text
