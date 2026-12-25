@@ -87,6 +87,8 @@ function browser({ writeText, exec = "success", modal = false } = {}) {
       assert.ok(area.value.length, "empty payload still gets a nonempty textarea selection");
       if (exec === "throw") throw new Error("copy denied");
       if (exec === "false") return false;
+      // What browsers do when the textarea couldn't take focus.
+      if (exec === "no-event") return true;
       const event = {
         defaultPrevented: false,
         clipboardData: {
@@ -114,8 +116,9 @@ function browser({ writeText, exec = "success", modal = false } = {}) {
   } : {};
   return {
     state,
-    run: text => copy(text, window, document, navigator),
+    run: async text => { state.copied = await copy(text, window, document, navigator); },
     check({ ok, text, fallbacks = 1, writes = [] }) {
+      assert.equal(state.copied, ok, "the promise says whether it copied");
       assert.deepEqual(state.writes, writes);
       assert.equal(state.commands, fallbacks);
       assert.equal(state.areas.length, fallbacks);
@@ -184,7 +187,7 @@ for (const exec of ["success", "false", "throw"]) {
   late.check({ ok: exec === "success", text, writes: [text] });
 }
 
-for (const exec of ["false", "throw"]) {
+for (const exec of ["false", "throw", "no-event"]) {
   const failed = browser({ exec });
   await failed.run(text);
   failed.check({ ok: false, text });
@@ -214,6 +217,7 @@ for (const outcome of ["reject", "resolve"]) {
   await old;
   assert.equal(shared.state.clipboard, "new", "an old retry must not overwrite a newer copy");
   assert.equal(shared.state.commands, 0, "superseded fallback is skipped");
+  assert.equal(shared.state.copied, outcome === "resolve", "a superseded copy reports its own outcome");
   cases += 1;
 }
 

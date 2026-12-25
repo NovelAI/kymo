@@ -4,10 +4,13 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
+use gloo_timers::callback::Timeout;
 use wasm_bindgen::JsCast;
 
 use crate::components::copy_text::CopyText;
-use crate::components::icons::{CaretDownIcon, CaretLeftIcon, CaretRightIcon, CaretUpIcon};
+use crate::components::icons::{
+    CaretDownIcon, CaretLeftIcon, CaretRightIcon, CaretUpIcon, CopyIcon,
+};
 use crate::components::metadata_viewer::{use_closed_branches, MetadataViewer};
 use crate::components::metric_rect::{CdnRunData, CdnSourceId};
 use crate::route::Route;
@@ -15,7 +18,7 @@ use crate::state::app_state::CdnManifestClass;
 use crate::state::layout_config::CdnDisplayMode;
 use crate::state::panel_cache::Store;
 use crate::state::visibility::RETRY_WAIT;
-use crate::util::{primary, set_if_changed};
+use crate::util::{clipboard, primary, set_if_changed};
 
 thread_local! {
     /// persist_key -> the step the user navigated to, so a gallery scrolled out of the band (its panel body unmounts, see metric_rect.rs) comes back on the same step. Only explicit navigation writes it — an untouched gallery keeps the default jump-to-latest on remount.
@@ -546,7 +549,7 @@ async fn fetch_manifest(cdn_key: &str, deadline_ms: u32) -> Result<Fetched, (Str
     let url = crate::runtime::cdn_url(cdn_key);
     let abort =
         AbortOnDrop(web_sys::AbortController::new().map_err(|e| (format!("{e:?}"), false))?);
-    let _deadline = gloo_timers::callback::Timeout::new(deadline_ms, {
+    let _deadline = Timeout::new(deadline_ms, {
         let abort = abort.0.clone();
         move || abort.abort()
     });
@@ -1172,7 +1175,7 @@ fn GalleryLightbox(
                 let dialog = event.as_web_event().unchecked_into::<web_sys::HtmlDialogElement>();
                 // Shown in the flush that inserts it, so no key meets it as a plain dialog. PREVIEW_KEYS_JS (main.rs) recovers a real Firefox window's later, eventless focus loss.
                 let _ = dialog.show_modal();
-                // The dialog itself (Chromium picks the first button, ignoring autofocus on the dialog), and nothing in it ever takes focus: a control that turns disabled, or a caption the next image lacks, would drop focus to <body>, leaving the keys to PREVIEW_KEYS_JS.
+                // The dialog itself (Chromium picks the first button, ignoring autofocus on the dialog), and nothing in it ever takes focus: a control that turns disabled, or goes with a caption the next image lacks, would drop focus to <body>, leaving the keys to PREVIEW_KEYS_JS.
                 let _ = dialog.focus();
             },
             // Esc: closed here first (the default action then finds it closed), as nothing behind a modal dialog can take focus; then the last shown image's thumbnail takes it, so Tab and Enter carry on from there. With none drawn (a step loading), close restores the opener if it survives. A pointer close leaves focus alone: Safari would ring the thumbnail.
@@ -1230,7 +1233,8 @@ fn GalleryLightbox(
                     }
                 }
                 if let Some(caption) = item.and_then(|item| item.caption.as_ref()) {
-                    CopyText { text: caption.clone(), class: "cdn-lightbox-caption", focusable: false, wrap: true }
+                    // Keyed by its text, so another caption starts at its top without a check mark, and the same one, on another image or step, keeps its place and mark.
+                    LightboxCaption { key: "{caption}", text: caption.clone() }
                 }
                 span { class: "cdn-lightbox-step",
                     {previous_step}
@@ -1246,6 +1250,48 @@ fn GalleryLightbox(
                 if let Some((place, total)) = position {
                     span { class: "cdn-lightbox-position", "{place} / {total}" }
                 }
+            }
+        }
+    }
+}
+
+/// The preview's caption, and a button that copies it and shows a check mark for a moment once it has. The gallery's captions copy on a click (`CopyText`); this one is read, scrolled and selected.
+#[component]
+fn LightboxCaption(text: String) -> Element {
+    // The check mark's timer; the mark shows while it runs.
+    let mut copied = use_signal(|| None::<Timeout>);
+    let copied_text = text.clone();
+    let mut copy = primary(move |_| {
+        let copying = clipboard::write_text(&copied_text);
+        spawn(async move {
+            let done = copying.await.is_ok_and(|ok| ok.is_truthy());
+            copied.set(done.then(|| Timeout::new(1_500, move || copied.set(None))));
+        });
+    });
+    let copied = copied.read().is_some();
+    rsx! {
+        div { class: "cdn-lightbox-caption-row",
+            span {
+                class: "cdn-lightbox-caption",
+                // With more to show, it takes the wheel, which the preview would cancel, and keeps it at its ends (overscroll-behavior in kymo.css).
+                onwheel: move |e: Event<WheelData>| {
+                    let caption = e.as_web_event().target().unwrap().unchecked_into::<web_sys::Element>();
+                    if caption.scroll_height() > caption.client_height() {
+                        e.stop_propagation();
+                    }
+                },
+                "{text}"
+            }
+            button {
+                class: "cdn-lightbox-nav icon-button",
+                title: "Copy caption",
+                aria_label: if copied { "Caption copied" } else { "Copy caption" },
+                onmousedown: move |e: Event<MouseData>| {
+                    // Focus stays on the dialog.
+                    e.prevent_default();
+                    copy(e);
+                },
+                CopyIcon { copied }
             }
         }
     }

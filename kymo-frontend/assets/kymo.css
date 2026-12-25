@@ -21,6 +21,7 @@
     /* Axis ticks stroke this too (AI-1384: ticks and gridlines stay one color). */
     --chart-grid: #333;
     --chart-axis: #888;
+    --scrollbar-track: var(--bg1);
     --scrollbar-thumb: var(--bg3);
     --scrollbar-thumb-hover: #5f668c;
     /* The light theme's dark fill needs a larger factor for the same visible brighten. */
@@ -89,12 +90,12 @@ h1 { font-size: var(--font-size-24); }
 
 /* === Scrollbar === */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-track { background: var(--bg1); }
+::-webkit-scrollbar-track { background: var(--scrollbar-track); }
 ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); }
 ::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
 /* Firefox has no thumb hover, so its thumb always takes the hover color. */
 @supports not selector(::-webkit-scrollbar-thumb) {
-    * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb-hover) var(--bg1); }
+    * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb-hover) var(--scrollbar-track); }
 }
 
 /* === Range Sliders === */
@@ -1772,8 +1773,11 @@ input::placeholder { color: var(--text-placeholder); }
     place-items: center;
     gap: var(--spacing-sm);
     padding: var(--spacing-md);
-    /* The backdrop is dark in both themes, so its text, disabled arrows and the caption's hover outline take the dark theme's colour. */
+    /* The backdrop is dark in both themes, so its text and disabled arrows take the dark theme's colour, and the caption's scrollbar the arrows' white. */
     --text-disabled: #FFFFFFA0;
+    --scrollbar-track: transparent;
+    --scrollbar-thumb: #FFFFFF48;
+    --scrollbar-thumb-hover: #FFFFFF80;
     color: var(--text-disabled);
     cursor: pointer;
 }
@@ -1822,8 +1826,20 @@ input::placeholder { color: var(--text-placeholder); }
 
 .cdn-lightbox-run { font-weight: 600; max-height: 2lh; }
 
-/* A prompt-length caption would squeeze the image out: four lines, the rest in its tooltip. */
-.cdn-lightbox-caption .fade-overflow { max-height: 4lh; }
+/* The copy button stands beside the caption, so it stays put while the text scrolls. */
+.cdn-lightbox-caption-row {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-xs);
+}
+
+/* A prompt-length caption would squeeze the image out, so it scrolls; the half line shows that there is more where the scrollbar hides until used. Not auto: WebKit first drew the text up to 10px under the scrollbar, then wrapped it anew at the next redraw. */
+.cdn-lightbox-caption {
+    white-space: pre-wrap;
+    max-height: 4.5lh;
+    overflow: hidden scroll;
+    overscroll-behavior: contain;
+}
 
 .cdn-lightbox-step {
     display: inline-flex;
@@ -1831,7 +1847,7 @@ input::placeholder { color: var(--text-placeholder); }
     gap: var(--spacing-xs);
 }
 
-.cdn-lightbox-step .cdn-lightbox-nav { padding: 2px var(--spacing-xs); font-size: inherit; }
+.cdn-lightbox-info .cdn-lightbox-nav { padding: 2px var(--spacing-xs); font-size: inherit; }
 
 /* === Full-page messages === */
 .not-found, .settings-error {

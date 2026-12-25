@@ -30,12 +30,6 @@ pub(crate) fn CopyText(
     display: Option<String>,
     /// The text's explanation for the ? button (util/help.js): gallery captions carry one; a metadata table says it once itself.
     help: Option<&'static str>,
-    /// Whether Tab and clicks can focus it.
-    #[props(default = true)]
-    focusable: bool,
-    /// Wraps onto several lines (kymo.css .fade-lines) instead of staying on one; the caller's class caps the height.
-    #[props(default)]
-    wrap: bool,
 ) -> Element {
     let display = display.as_deref().unwrap_or(&text);
     let mut pressed_on_selection = use_signal(|| false);
@@ -43,7 +37,7 @@ pub(crate) fn CopyText(
     rsx! {
         span {
             role: "button",
-            tabindex: focusable.then_some(0),
+            tabindex: 0,
             class: "copy-text {class}",
             title: "{display}",
             "data-help": help,
@@ -63,7 +57,7 @@ pub(crate) fn CopyText(
                     let _ = selection.remove_all_ranges();
                 }
                 if selection.is_collapsed() {
-                    clipboard::write_text(&text);
+                    let _ = clipboard::write_text(&text);
                 }
             },
             onkeydown: move |event: Event<KeyboardData>| {
@@ -71,11 +65,11 @@ pub(crate) fn CopyText(
                     event.prevent_default();
                     event.stop_propagation();
                     if !event.is_auto_repeating() {
-                        clipboard::write_text(&keyboard_text);
+                        let _ = clipboard::write_text(&keyboard_text);
                     }
                 }
             },
-            span { class: if wrap { "fade-overflow fade-lines" } else { "fade-overflow" }, span { "{display}" } }
+            span { class: "fade-overflow", span { "{display}" } }
         }
     }
 }

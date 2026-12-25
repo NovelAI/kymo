@@ -652,7 +652,7 @@ fn RunMenu(show_run_ordinals: bool) -> Element {
                 autofocus: true,
                 onmousedown: primary(move |_| {
                     if let Some(run) = target_run() {
-                        crate::util::clipboard::write_text(&run.run_name);
+                        let _ = crate::util::clipboard::write_text(&run.run_name);
                     }
                     hide_run_menu();
                 }),

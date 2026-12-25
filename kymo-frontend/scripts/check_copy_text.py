@@ -22,6 +22,7 @@ ORIGIN = "http://copy-probe.test"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 TEXT = "  alpha bravo charlie\r\ndelta\tEND  "
 CAPTION = "  caption bravo charlie\r\ndelta\tEND  "
+LONG_CAPTIONS = [" ".join([word] * 600) for word in ("long", "next")]
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
@@ -187,6 +188,8 @@ class Fixture:
                     "items": [
                         {"resource": "probe/pixel.png", "caption": CAPTION},
                         {"resource": "probe/pixel.png", "caption": "second caption"},
+                        {"resource": "probe/pixel.png", "caption": LONG_CAPTIONS[0]},
+                        {"resource": "probe/pixel.png", "caption": LONG_CAPTIONS[1]},
                         {"resource": "probe/pixel.png", "caption": ""},
                         {"resource": "probe/pixel.png"},
                     ],
@@ -504,20 +507,63 @@ def caption_navigation(page):
 
 
 def preview_checks(page):
-    """The full-size preview's caption copies too, and leaves the preview open with its keys working."""
+    """The full-size preview's caption is text to read, scroll and select, and its button copies it."""
     page.locator(".cdn-image-item img").first.click()
     preview = page.locator(".cdn-lightbox")
     caption = preview.locator(".cdn-lightbox-caption")
-    pointer_copy(page, caption, CAPTION)
-    selection_checks(page, caption, CAPTION)
-    expect(preview).to_be_focused()
+    button = preview.locator('button[title="Copy caption"]')
+
+    def button_copy(value):
+        before = len(copies(page))
+        button.hover()
+        page.mouse.down()
+        wait_for_copy(page, before)
+        page.mouse.up()
+        assert copies(page)[before:] == [value]
+        expect(button).to_have_attribute("aria-label", "Caption copied")
+        # The presses that move the preview must not have to bring focus back.
+        expect(preview).to_be_focused()
+
+    assert "\n" in caption.inner_text(), "the caption's line break doesn't show"
+    # Clicks, a double-clicked word included, copy nothing.
+    before = copies(page)
+    caption.click()
+    page.mouse.dblclick(**char_point(caption, 10))
+    assert page.evaluate("getSelection().toString()").strip()
+    caption.click()
+    assert copies(page) == before
+    button_copy(CAPTION)
+    # The check mark goes, and a copy that fails shows none.
+    expect(button).to_have_attribute("aria-label", "Copy caption")
+    page.evaluate(
+        "copyProbe.exec = document.execCommand; document.execCommand = () => false"
+    )
+    button.click()
+    page.wait_for_timeout(100)
+    # Not expect(), which would wait a wrong check mark out.
+    assert button.get_attribute("aria-label") == "Copy caption"
+    page.evaluate("document.execCommand = copyProbe.exec")
     page.keyboard.press("ArrowRight")
     expect(caption).to_have_text("second caption")
-    pointer_copy(page, caption, "second caption")
-    # Past the empty caption to the image without one, which unmounts the one just clicked.
+    button_copy("second caption")
+    # A long caption scrolls and copies whole, and the next one starts at its top, not yet copied.
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_have_text(LONG_CAPTIONS[0])
+    # Clicked, not hovered: browsers can make a scroller focusable, and button_copy checks that the preview kept focus.
+    caption.click()
+    page.mouse.wheel(0, 60)
+    expect(caption).not_to_have_js_property("scrollTop", 0)
+    button_copy(LONG_CAPTIONS[0])
+    expect(caption).not_to_have_js_property("scrollTop", 0)
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_have_text(LONG_CAPTIONS[1])
+    expect(caption).to_have_js_property("scrollTop", 0)
+    assert button.get_attribute("aria-label") == "Copy caption"
+    # Past the empty caption to the image without one.
     page.keyboard.press("ArrowRight")
     page.keyboard.press("ArrowRight")
     expect(caption).to_have_count(0)
+    expect(button).to_have_count(0)
     expect(preview).to_be_focused()
     page.keyboard.press("Escape")
     expect(preview).to_have_count(0)
