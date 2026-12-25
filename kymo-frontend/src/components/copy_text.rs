@@ -3,17 +3,13 @@ use dioxus::web::WebEventExt;
 
 use crate::util::clipboard;
 
-fn text_is_selected() -> bool {
-    web_sys::window()
-        .and_then(|window| window.get_selection().ok().flatten())
-        .is_some_and(|selection| !selection.is_collapsed())
+fn selection() -> Option<web_sys::Selection> {
+    web_sys::window()?.get_selection().ok().flatten()
 }
 
 /// Chromium and WebKit keep a selection until after a click on its text dismisses it.
 fn press_hits_selection(x: f64, y: f64) -> bool {
-    let Some(selection) =
-        web_sys::window().and_then(|window| window.get_selection().ok().flatten())
-    else {
+    let Some(selection) = selection() else {
         return false;
     };
     !selection.is_collapsed()
@@ -34,6 +30,12 @@ pub(crate) fn CopyText(
     display: Option<String>,
     /// The text's explanation for the ? button (util/help.js): gallery captions carry one; a metadata table says it once itself.
     help: Option<&'static str>,
+    /// Whether Tab and clicks can focus it.
+    #[props(default = true)]
+    focusable: bool,
+    /// Wraps onto several lines (kymo.css .fade-lines) instead of staying on one; the caller's class caps the height.
+    #[props(default)]
+    wrap: bool,
 ) -> Element {
     let display = display.as_deref().unwrap_or(&text);
     let mut pressed_on_selection = use_signal(|| false);
@@ -41,7 +43,7 @@ pub(crate) fn CopyText(
     rsx! {
         span {
             role: "button",
-            tabindex: 0,
+            tabindex: focusable.then_some(0),
             class: "copy-text {class}",
             title: "{display}",
             "data-help": help,
@@ -55,13 +57,12 @@ pub(crate) fn CopyText(
             },
             // Release activation lets text-selection gestures finish without replacing the clipboard; a click that dismisses a selection still copies.
             onclick: move |_| {
+                let Some(selection) = selection() else { return };
                 // Dismiss first so the copy fallback cannot restore the selection.
                 if pressed_on_selection.take() {
-                    if let Some(selection) = web_sys::window().and_then(|window| window.get_selection().ok().flatten()) {
-                        let _ = selection.remove_all_ranges();
-                    }
+                    let _ = selection.remove_all_ranges();
                 }
-                if !text_is_selected() {
+                if selection.is_collapsed() {
                     clipboard::write_text(&text);
                 }
             },
@@ -74,7 +75,7 @@ pub(crate) fn CopyText(
                     }
                 }
             },
-            span { class: "fade-overflow", span { "{display}" } }
+            span { class: if wrap { "fade-overflow fade-lines" } else { "fade-overflow" }, span { "{display}" } }
         }
     }
 }

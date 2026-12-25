@@ -299,7 +299,7 @@ The confirmations state the scope too: `Delete section "{name}" and its panels? 
 | Full-size preview up/down arrows | Skip | — | Arrows over and under the picture: the next and previous step. | `src/components/cdn_gallery.rs:1169,1183–1184` |
 | Full-size preview keyboard controls | Skip | — | The arrow keys do what the on-screen arrows do; Esc closing a dialog is conventional. | `src/components/cdn_gallery.rs:1224–1264` |
 | Full-size preview backdrop click | Skip | — | Familiar dismissal. | `src/components/cdn_gallery.rs:1240–1241` |
-| Full-size preview caption | Skip | — | Deliberately plain selectable text, unlike gallery captions: it does not copy on click. | `src/components/cdn_gallery.rs:1277–1283` |
+| Full-size preview caption | Skip | — | Copies on click like the gallery captions, whose note says so; ? is out of reach while the preview is open. | `GalleryLightbox` in `src/components/cdn_gallery.rs` |
 | File-name links | Skip | — | Visible filenames are conventional links; ordinary browser behavior suffices. | `src/components/cdn_gallery.rs:1341–1367` |
 | Native audio/video play, pause, seek, volume, fullscreen | Skip | — | Browser-standard controls. Starting one player pauses the others, evident when it happens. | `src/components/cdn_gallery.rs:1368–1390`; `src/main.rs:41–44` |
 | Gallery pending/upload/retry states | Existing copy | — | Inline status already names pending, failed and retrying sources. | `src/components/cdn_gallery.rs:216,1019–1029` |

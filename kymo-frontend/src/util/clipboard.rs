@@ -1,13 +1,10 @@
-use dioxus::prelude::*;
+use wasm_bindgen::JsValue;
 
-use super::js_bridge::js_string;
-
-/// Copies within the user gesture: the script starts synchronously, and its channel closes when the script ends, so no caller needs its reply.
+/// Copies within the user gesture: the script runs synchronously up to its first `await`.
 pub(crate) fn write_text(text: &str) {
-    let js = format!(
-        "const text = {};\n{}",
-        js_string(text),
-        include_str!("clipboard.js")
+    let copy = js_sys::Function::new_with_args(
+        "text",
+        concat!("(async () => {\n", include_str!("clipboard.js"), "\n})();"),
     );
-    document::eval(&js);
+    let _ = copy.call1(&JsValue::NULL, &JsValue::from_str(text));
 }

@@ -1772,8 +1772,9 @@ input::placeholder { color: var(--text-placeholder); }
     place-items: center;
     gap: var(--spacing-sm);
     padding: var(--spacing-md);
-    /* The backdrop is dark in both themes, so its text takes the dark theme's colours. */
-    color: #FFFFFFA0;
+    /* The backdrop is dark in both themes, so its text, disabled arrows and the caption's hover outline take the dark theme's colour. */
+    --text-disabled: #FFFFFFA0;
+    color: var(--text-disabled);
     cursor: pointer;
 }
 
@@ -1804,7 +1805,6 @@ input::placeholder { color: var(--text-placeholder); }
     padding: var(--spacing-md) var(--spacing-xs);
     font-size: var(--font-size-16);
 }
-.cdn-lightbox-nav:disabled { color: #FFFFFF48; }
 .cdn-lightbox-nav:enabled:hover { background: rgba(255, 255, 255, 0.24); }
 
 .cdn-lightbox-info {
@@ -1823,7 +1823,7 @@ input::placeholder { color: var(--text-placeholder); }
 .cdn-lightbox-run { font-weight: 600; max-height: 2lh; }
 
 /* A prompt-length caption would squeeze the image out: four lines, the rest in its tooltip. */
-.cdn-lightbox-caption { max-height: 4lh; }
+.cdn-lightbox-caption .fade-overflow { max-height: 4lh; }
 
 .cdn-lightbox-step {
     display: inline-flex;

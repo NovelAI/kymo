@@ -1111,7 +1111,7 @@ fn GalleryLightbox(
         Some(LightboxMove::Step(step)) => on_step.call(step),
         None => {}
     };
-    // A press on a control, with any button, neither closes the lightbox nor takes focus from it (a focused control that became disabled would drop focus to <body>, out of reach of the keys); a disabled control still swallows the press.
+    // A press on a control, with any button, neither closes the lightbox nor takes focus from it; a disabled control still swallows the press.
     let control = |to: &Option<LightboxMove>, label: &str, key: &str, icon: Element| {
         let mut act = primary({
             let to = to.clone();
@@ -1172,7 +1172,7 @@ fn GalleryLightbox(
                 let dialog = event.as_web_event().unchecked_into::<web_sys::HtmlDialogElement>();
                 // Shown in the flush that inserts it, so no key meets it as a plain dialog. PREVIEW_KEYS_JS (main.rs) recovers a real Firefox window's later, eventless focus loss.
                 let _ = dialog.show_modal();
-                // The dialog itself, not a control (Chromium picks the first button, ignoring autofocus on the dialog): a focused control that turns disabled drops focus out from under the keys.
+                // The dialog itself (Chromium picks the first button, ignoring autofocus on the dialog), and nothing in it ever takes focus: a control that turns disabled, or a caption the next image lacks, would drop focus to <body>, leaving the keys to PREVIEW_KEYS_JS.
                 let _ = dialog.focus();
             },
             // Esc: closed here first (the default action then finds it closed), as nothing behind a modal dialog can take focus; then the last shown image's thumbnail takes it, so Tab and Enter carry on from there. With none drawn (a step loading), close restores the opener if it survives. A pointer close leaves focus alone: Safari would ring the thumbnail.
@@ -1201,7 +1201,7 @@ fn GalleryLightbox(
             },
             onkeydown: move |e: Event<KeyboardData>| {
                 let to = match e.key() {
-                    // Nothing in here takes focus, so Tab (and Shift+Tab) would only move it out from under the keys.
+                    // Tab (and Shift+Tab) would move focus onto the nav buttons.
                     Key::Tab => &None,
                     _ if !unmodified(e.modifiers()) => return,
                     Key::ArrowLeft => &left,
@@ -1222,18 +1222,15 @@ fn GalleryLightbox(
             {next_image}
             div {
                 class: "cdn-lightbox-info",
-                // Selecting the caption must not dismiss.
+                // Selecting or copying the caption must not dismiss.
                 onmousedown: move |e| e.stop_propagation(),
                 if let Some(run) = run {
                     span { class: "cdn-lightbox-run fade-overflow fade-lines", style: "color: {run.color};", title: "{run.label}",
                         span { "{run.label}" }
                     }
                 }
-                // Plain text, not CopyText: a focused caption that unmounts (the next image has none) would leave focus on <body>, out of reach of the keys.
                 if let Some(caption) = item.and_then(|item| item.caption.as_ref()) {
-                    span { class: "cdn-lightbox-caption fade-overflow fade-lines", title: "{caption}",
-                        span { "{caption}" }
-                    }
+                    CopyText { text: caption.clone(), class: "cdn-lightbox-caption", focusable: false, wrap: true }
                 }
                 span { class: "cdn-lightbox-step",
                     {previous_step}

@@ -66,7 +66,7 @@ class Fixture:
             "});"
             "const originalExec = document.execCommand.bind(document);"
             "document.execCommand = (...args) => {"
-            " const ok = copyProbe.denyExec ? false : originalExec(...args);"
+            " const ok = originalExec(...args);"
             " copyProbe.commands.push({ok, active: navigator.userActivation?.isActive});"
             " return ok;"
             "};"
@@ -188,6 +188,7 @@ class Fixture:
                         {"resource": "probe/pixel.png", "caption": CAPTION},
                         {"resource": "probe/pixel.png", "caption": "second caption"},
                         {"resource": "probe/pixel.png", "caption": ""},
+                        {"resource": "probe/pixel.png"},
                     ],
                 }
             route.fulfill(json=manifest, headers=headers)
@@ -265,7 +266,6 @@ def char_point(target, offset):
 
 def selection_checks(page, target, value):
     page.bring_to_front()
-    page.locator(".metadata-key-cell").filter(has_text="original").click()
     # Chromium autoscrolls a selection drag within 20px of a scroller's edge, where scroll_into_view_if_needed can leave the target.
     target.evaluate("element => element.scrollIntoView({block: 'center'})")
     clear_selection(page)
@@ -503,6 +503,26 @@ def caption_navigation(page):
     )
 
 
+def preview_checks(page):
+    """The full-size preview's caption copies too, and leaves the preview open with its keys working."""
+    page.locator(".cdn-image-item img").first.click()
+    preview = page.locator(".cdn-lightbox")
+    caption = preview.locator(".cdn-lightbox-caption")
+    pointer_copy(page, caption, CAPTION)
+    selection_checks(page, caption, CAPTION)
+    expect(preview).to_be_focused()
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_have_text("second caption")
+    pointer_copy(page, caption, "second caption")
+    # Past the empty caption to the image without one, which unmounts the one just clicked.
+    page.keyboard.press("ArrowRight")
+    page.keyboard.press("ArrowRight")
+    expect(caption).to_have_count(0)
+    expect(preview).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(preview).to_have_count(0)
+
+
 def run_checks(browser: Browser, args):
     for mode in ("SelectIndex", "GroupByRun", "Interleaved"):
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
@@ -547,6 +567,9 @@ def run_checks(browser: Browser, args):
                     page.locator('.cdn-caption[aria-label="Copy empty text"]').first,
                     "",
                 )
+            # Its ArrowRight walks one run's images in turn only in this mode.
+            if mode == "GroupByRun":
+                preview_checks(page)
             fixture.assert_clean()
         finally:
             page.close()
