@@ -189,6 +189,7 @@ class Fixture:
                         {"resource": "probe/pixel.png", "caption": CAPTION},
                         {"resource": "probe/pixel.png", "caption": "second caption"},
                         {"resource": "probe/pixel.png", "caption": LONG_CAPTIONS[0]},
+                        {"resource": "probe/pixel.png", "caption": LONG_CAPTIONS[0]},
                         {"resource": "probe/pixel.png", "caption": LONG_CAPTIONS[1]},
                         {"resource": "probe/pixel.png", "caption": ""},
                         {"resource": "probe/pixel.png"},
@@ -532,7 +533,16 @@ def preview_checks(page):
     assert page.evaluate("getSelection().toString()").strip()
     caption.click()
     assert copies(page) == before
+    # A selection dragged backwards keeps its direction.
+    ends = "() => { const s = getSelection(); return [s.anchorOffset, s.focusOffset]; }"
+    page.mouse.move(**char_point(caption, 15))
+    page.mouse.down()
+    page.mouse.move(**char_point(caption, 5), steps=8)
+    page.mouse.up()
+    anchor, focus = page.evaluate(ends)
+    assert anchor > focus
     button_copy(CAPTION)
+    assert page.evaluate(ends) == [anchor, focus]
     # The check mark goes, and a copy that fails shows none.
     expect(button).to_have_attribute("aria-label", "Copy caption")
     page.evaluate(
@@ -546,7 +556,7 @@ def preview_checks(page):
     page.keyboard.press("ArrowRight")
     expect(caption).to_have_text("second caption")
     button_copy("second caption")
-    # A long caption scrolls and copies whole, and the next one starts at its top, not yet copied.
+    # A long caption scrolls and copies whole. The same one on the next image keeps its place and check mark, and another starts at its top without one.
     page.keyboard.press("ArrowRight")
     expect(caption).to_have_text(LONG_CAPTIONS[0])
     # Clicked, not hovered: browsers can make a scroller focusable, and button_copy checks that the preview kept focus.
@@ -554,6 +564,11 @@ def preview_checks(page):
     page.mouse.wheel(0, 60)
     expect(caption).not_to_have_js_property("scrollTop", 0)
     button_copy(LONG_CAPTIONS[0])
+    position = preview.locator(".cdn-lightbox-position")
+    shown = position.inner_text()
+    page.keyboard.press("ArrowRight")
+    expect(position).not_to_have_text(shown)
+    assert button.get_attribute("aria-label") == "Caption copied"
     expect(caption).not_to_have_js_property("scrollTop", 0)
     page.keyboard.press("ArrowRight")
     expect(caption).to_have_text(LONG_CAPTIONS[1])

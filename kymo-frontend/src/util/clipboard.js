@@ -4,7 +4,8 @@ window.__kymo_textCopyAttempt = attempt;
 const fallback = () => {
   const active = document.activeElement;
   const selection = window.getSelection();
-  const ranges = Array.from({length: selection.rangeCount}, (_, i) => selection.getRangeAt(i).cloneRange());
+  // Not its ranges, which lose the direction of a backwards drag.
+  const {anchorNode, anchorOffset, focusNode, focusOffset} = selection;
   const area = document.createElement('textarea');
   // WebKit requires a nonempty selection even when the copy event supplies an empty string.
   area.value = text || ' ';
@@ -28,7 +29,7 @@ const fallback = () => {
     area.remove();
     active?.focus({preventScroll: true});
     selection.removeAllRanges();
-    for (const range of ranges) selection.addRange(range);
+    if (anchorNode) selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
   }
 };
 try {

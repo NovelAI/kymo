@@ -10,12 +10,8 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const copy = new AsyncFunction("text", "window", "document", "navigator", source);
 let cases = 0;
 
-function range(id) {
-  return { id, cloneRange: () => range(id) };
-}
-
 // Without `writeText`, plain HTTP: no navigator.clipboard.
-function browser({ writeText, exec = "success", modal = false } = {}) {
+function browser({ writeText, exec = "success", modal = false, selected = true } = {}) {
   const state = {
     nodes: [],
     areas: [],
@@ -24,13 +20,14 @@ function browser({ writeText, exec = "success", modal = false } = {}) {
     restoredFocus: 0,
     clipboard: "previous clipboard",
   };
+  // A backwards drag, unless nothing is selected.
+  const dragged = selected ? ["caption", 15, "caption", 10] : [null, 0, null, 0];
   const selection = {
-    ranges: [range("first"), range("second")],
-    get rangeCount() { return this.ranges.length; },
-    getRangeAt(index) { return this.ranges[index]; },
-    removeAllRanges() { this.ranges = []; },
-    addRange(value) { this.ranges.push(value); },
+    setBaseAndExtent(...ends) { [this.anchorNode, this.anchorOffset, this.focusNode, this.focusOffset] = ends; },
+    get ends() { return [this.anchorNode, this.anchorOffset, this.focusNode, this.focusOffset]; },
+    removeAllRanges() { this.setBaseAndExtent(null, 0, null, 0); },
   };
+  selection.setBaseAndExtent(...dragged);
   const active = {
     focus(options) {
       assert.deepEqual(options, { preventScroll: true });
@@ -65,7 +62,7 @@ function browser({ writeText, exec = "success", modal = false } = {}) {
         },
         select() {
           assert.equal(document.activeElement, this);
-          selection.ranges = [range("textarea")];
+          selection.setBaseAndExtent("textarea", 0, "textarea", 1);
         },
         setSelectionRange(start, end) {
           assert.equal(start, 0);
@@ -125,7 +122,7 @@ function browser({ writeText, exec = "success", modal = false } = {}) {
       assert.deepEqual(state.nodes, [], "temporary textarea is removed");
       assert.equal(state.restoredFocus, fallbacks);
       assert.equal(document.activeElement, active);
-      assert.deepEqual(selection.ranges.map(value => value.id), ["first", "second"]);
+      assert.deepEqual(selection.ends, dragged, "the selection keeps its ends and direction");
       assert.equal(state.clipboard, ok ? text : "previous clipboard");
       cases += 1;
     },
@@ -138,7 +135,7 @@ for (const text of payloads) {
   await secure.run(text);
   secure.check({ ok: true, text, fallbacks: 0, writes: [text] });
 
-  const http = browser();
+  const http = browser({ selected: false });
   const pending = http.run(text);
   assert.equal(http.state.commands, 1, "HTTP fallback runs before yielding the user gesture");
   await pending;

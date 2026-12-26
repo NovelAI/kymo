@@ -1258,7 +1258,7 @@ fn GalleryLightbox(
 /// The preview's caption, and a button that copies it and shows a check mark for a moment once it has. The gallery's captions copy on a click (`CopyText`); this one is read, scrolled and selected.
 #[component]
 fn LightboxCaption(text: String) -> Element {
-    // The check mark's timer; the mark shows while it runs.
+    // The check mark's timer; the mark shows while it runs. Limit: of two overlapping copies (not over plain HTTP), an older one failing last ends it early.
     let mut copied = use_signal(|| None::<Timeout>);
     let copied_text = text.clone();
     let mut copy = primary(move |_| {
