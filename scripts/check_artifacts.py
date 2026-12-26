@@ -27,18 +27,11 @@ def allowlist() -> set[str]:
     return {line.split("#", 1)[0].strip().lower() for line in lines} - {""}
 
 
-def host_allowed(host: str, hosts: set[str], binary: bool) -> bool:
+def host_allowed(host: str, hosts: set[str]) -> bool:
     host = host.lower().rsplit("@", 1)[-1].split(":", 1)[0].strip(".")
     if not re.fullmatch(r"[a-z0-9.-]*[a-z0-9]", host):
         return True
-    if host in hosts or any(pattern.startswith("*.") and host.endswith(pattern[1:]) for pattern in hosts):
-        return True
-    if not binary:
-        return False
-    # In a binary's string table, dotless "hosts" are byte noise (a scheme followed by "H9"), and a real host can run into the next string ("storage.googleapis.comno").
-    return "." not in host or any(
-        "." in pattern and host.startswith(pattern) and host[len(pattern)] not in ".-" for pattern in hosts if not pattern.startswith("*.")
-    )
+    return host in hosts or any(pattern.startswith("*.") and host.endswith(pattern[1:]) for pattern in hosts)
 
 
 def members(path: Path) -> dict[str, bytes]:
@@ -51,10 +44,10 @@ def members(path: Path) -> dict[str, bytes]:
 
 def scan(name: str, data: bytes, hosts: set[str], shipped_docs: set[str]) -> list[str]:
     text = "\n".join(s.decode() for s in STRINGS.findall(data))
-    # License texts and maturin's SBOM name third-party sites by design.
-    urls = [] if "/licenses/" in name or name.endswith(".cyclonedx.json") else URL.finditer(text)
-    binary = b"\0" in data[:8192]
-    failures = [f"{name}: URL host {m.group(1)!r} is not on scripts/url-allowlist.txt" for m in urls if not host_allowed(m.group(1), hosts, binary)]
+    # License texts and maturin's SBOM name third-party sites by design. In a binary, the compiler cuts strings and the linker runs them together, so hosts can't be read reliably; the wheels are built from the public tree, whose own gate checked its URLs.
+    skip_urls = "/licenses/" in name or name.endswith(".cyclonedx.json") or b"\0" in data[:8192]
+    urls = [] if skip_urls else URL.finditer(text)
+    failures = [f"{name}: URL host {m.group(1)!r} is not on scripts/url-allowlist.txt" for m in urls if not host_allowed(m.group(1), hosts)]
     failures += [f"{name}: cites unshipped docs/{m.group(1)}" for m in DOC_PATH.finditer(text) if m.group(1) not in shipped_docs]
     failures += [f"{name}: absolute path {m.group(0)!r}" for m in HOME_PATH.finditer(text) if m.group(0) not in ALLOWED_HOME_PATHS]
     return sorted(set(failures))
